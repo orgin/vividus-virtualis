@@ -178,6 +178,7 @@ enum { CAP_COMMON = 1, CAP_NOTIFY = 2, CAP_ISR = 3, CAP_DEVICE = 4, CAP_SHM = 8,
 #define RESP_OK_DISPLAY_INFO 0x1101
 #define RESP_OK_EDID 0x1104
 #define RESP_ERR_FIRST 0x1200
+#define RESP_ERR_INVALID_RESOURCE_ID 0x1203
 #define FLAG_FENCE 1
 #define HDR 24
 
@@ -1129,6 +1130,34 @@ static void removeLeftovers(void) {
     LOG(1, "takeover: removed %lu leftover contexts and resources\n", n);
 }
 
+/* 1.15: sends a command that creates resource id (RESOURCE_CREATE_3D or _BLOB). If the host
+   already has a resource of that id, a previous session left it there and the takeover's scan
+   did not reach it (it stops after LEFTOVER_GAP unknown ids, and ids are not always dense: a
+   resource made while a large block below it was in use stays above a gap once the block is
+   freed). Every id this library does not hold is such a leftover (nothing else on the guest
+   talks to the device), so it is removed and the command sent again. Before 1.15 every later
+   create picked the same lowest free id and failed (and QEMU 11.0.1 crashed soon after).
+   Mutex held. */
+static int createCmd(uint8 *req, uint32 len, uint32 id) {
+    uint32 errors = base->hostErrors, last = base->lastHostError;
+    int rc = simpleCmd(req, len);
+    if (rc != VGPU_ERR_HOST || base->lastHostError != RESP_ERR_INVALID_RESOURCE_ID) {
+        return rc;
+    }
+    uint8 unref[HDR + 8];
+    header(unref, CMD_RESOURCE_UNREF, 0);
+    put32(unref + HDR, id);
+    put32(unref + HDR + 4, 0);
+    if (simpleCmd(unref, HDR + 8) != VGPU_OK || (rc = simpleCmd(req, len)) != VGPU_OK) {
+        return rc == VGPU_OK ? VGPU_ERR_HOST : rc;
+    }
+    base->hostErrors = errors; /* handled: not a host error */
+    base->lastHostError = last;
+    base->leftovers++;
+    LOG(1, "removed leftover resource %lu (left on the host by an earlier session)\n", id);
+    return VGPU_OK;
+}
+
 static int32 readEnvNum(CONST_STRPTR name, int32 dflt) {
     char buf[12];
     if (IDOS->GetVar(name, buf, sizeof(buf), GVF_GLOBAL_ONLY) > 0) {
@@ -1913,7 +1942,7 @@ static int32 createRes(struct VGPUSession *s, uint32 ctx, const struct VGPUResou
     for (int i = 0; i < 12; i++) {
         put32(req + HDR + 4 * i, w[i]);
     }
-    if ((rc = simpleCmd(req, HDR + 48)) != VGPU_OK) {
+    if ((rc = createCmd(req, HDR + 48, id)) != VGPU_OK) {
         IExec->FreeVec(r);
         goto out;
     }
@@ -2155,7 +2184,7 @@ static int32 APICALL m_CreateBlobBuffer(struct VividusIFace *Self, struct VGPUSe
     put32(cb + HDR + 12, 0 /* no guest pages */);
     put64(cb + HDR + 16, blobId);
     put64(cb + HDR + 24, size);
-    if ((rc = simpleCmd(cb, HDR + 32)) != VGPU_OK) {
+    if ((rc = createCmd(cb, HDR + 32, id)) != VGPU_OK) {
         LOG(1, "blob: RESOURCE_CREATE_BLOB failed (%ld)\n", (int32)rc);
         IExec->FreeVec(r);
         goto out;
