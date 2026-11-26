@@ -16,9 +16,6 @@ virtio-gpu. vividus.library is also what a virgl driver in Mesa needs for OpenGL
 GPU, but no released mesa.library uses it: kas1e's `mesa.library` has no virgl driver and is not
 compatible with Vividus.
 
-Earlier names (before 2026-11-26): virtiogpu.library, virtualgpu.chip, the VirtualGPU board and
-monitor, ENV:VirtioGPU, vgputest.
-
 ## The probe (`probe/probe.c`)
 
 The first test of the device, in five stages:
