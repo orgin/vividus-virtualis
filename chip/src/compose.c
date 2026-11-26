@@ -149,6 +149,15 @@ static uint32 composeHook(struct Hook *h, APTR obj, struct LayerComposeMsg *m) {
     if (outer) {
         v->composing = me; /* its WaitBlitter calls are the compositor's: we learn the area below */
     }
+    if (m && m->Action == LCM_COMPOSE && v->asyncFlush && v->scanRes) {
+        /* 1.11: the compositor is about to write into the screen, and graphics.library takes the
+           soft pointer off while it writes near it. An update the board sent before (without
+           waiting) may not have been read by the host yet: the host would read the screen with
+           the pointer off (the pointer flickered over GL windows: whole in 70% of the host's
+           pictures). Wait until the host has read it; while composing is set the flush task
+           sends no new update (flush.c). */
+        v->IVGPU->Wait(v->session, v->scanRes, 100);
+    }
     uint32 rc = IUtility->CallHookPkt(w->orig, obj, m);
     if (outer && v->composing == me) {
         v->composing = NULL;

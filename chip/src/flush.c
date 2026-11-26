@@ -579,6 +579,12 @@ static void flushTask(void) {
             v->fullPending = 2;
         }
         uint32 second = v->refreshUs ? 1000000 / v->refreshUs : 60;
+        if (v->composing) {
+            /* 1.11: the compositor is writing into the screen (the soft pointer may be off):
+               the host would read it later, half drawn. Next tick. */
+            VGC_COUNT(21);
+            continue;
+        }
         if (v->share && v->share->presenting) {
             /* a direct present is between its write and the pointer's repair: the screen is
                not whole now. The library wakes us when it is (library 1.7), else next tick. */
