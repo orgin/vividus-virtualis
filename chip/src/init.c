@@ -1,0 +1,480 @@
+/*
+ * init.c -- HardwareInit: vividus.library session, the host's display, board memory,
+ * BoardInfo and the screen modes.
+ *
+ * Runs during graphics.library's start-up (before DOS and timer.device): no DOS calls.
+ */
+#include "vgc.h"
+#include <proto/exec.h>
+#include <stdarg.h>
+
+struct VGC *g_vgc;
+extern struct ExecIFace *g_IExec;
+
+/* screen modes offered besides the host's (EDID) ones */
+static const struct {
+    UWORD w, h;
+} modes[] = {{640, 480},   {800, 600},   {1024, 768},  {1280, 720},  {1280, 800},  {1280, 1024},
+             {1440, 900},  {1600, 900},  {1600, 1200}, {1680, 1050}, {1920, 1080}, {1920, 1200},
+             {2560, 1440}};
+
+static const struct {
+    int modeClass;
+    UBYTE depth;
+} depths[] = {{MC_CHUNKY, 8}, {MC_HICOLOR, 16}, {MC_TRUEALPHA, 32}};
+
+void vgc_Log(const char *fmt, ...) {
+    (void)fmt; /* LOG() is a macro over DebugPrintF; this keeps the prototype */
+}
+
+static BOOL resolutionExists(struct BoardInfo *bi, UWORD w, UWORD h) {
+    struct ExecIFace *IExec = g_IExec;
+    for (struct Node *n = IExec->GetHead((struct List *)&bi->ResolutionsList); n; n = IExec->GetSucc(n)) {
+        struct Resolution *r = (struct Resolution *)n;
+        if (r->Width == w && r->Height == h) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static uint32 countRes(struct BoardInfo *bi) {
+    struct ExecIFace *IExec = g_IExec;
+    uint32 n = 0;
+    for (struct Node *x = IExec->GetHead((struct List *)&bi->ResolutionsList); x; x = IExec->GetSucc(x)) {
+        n++;
+    }
+    return n;
+}
+
+static char *putNum(char *p, uint32 v) {
+    char d[10];
+    int n = 0;
+    do {
+        d[n++] = '0' + v % 10;
+        v /= 10;
+    } while (v);
+    while (n) {
+        *p++ = d[--n];
+    }
+    return p;
+}
+
+/* One screen size with a ModeInfo per depth (8, 16, 32 bits). Timing: CVT reduced blanking at
+   60 Hz; the virtio-gpu has no timing, but graphics.library and the refresh tick use it. */
+static void addMode(struct BoardInfo *bi, UWORD w, UWORD h, uint32 slot) {
+    struct ExecIFace *IExec = g_IExec;
+    if (w == 0 || h == 0 || w > 4096 || h > 4096 || slot > 15 || resolutionExists(bi, w, h)) {
+        return;
+    }
+    struct Resolution *res = IExec->AllocVecTags(sizeof(*res), AVT_Type, MEMF_SHARED, AVT_ClearWithValue, 0, TAG_DONE);
+    if (res == NULL) {
+        return;
+    }
+    res->P96ID[0] = 'R';
+    res->P96ID[1] = 'T';
+    res->P96ID[2] = 'G';
+    res->P96ID[3] = '-';
+    res->P96ID[4] = '0' + bi->BoardNum % 10;
+    res->P96ID[5] = ':';
+    char *p = res->Name;
+    for (const char *s = "VGPU:"; *s; s++) {
+        *p++ = *s;
+    }
+    p = putNum(p, w);
+    *p++ = 'x';
+    p = putNum(p, h);
+    *p = 0;
+    res->Node.ln_Name = res->P96ID;
+    /* graphics.library puts the pixel format in the low 16 bits (0x1000 CLUT, 0x1100
+       RGB16PC, 0x1303 BGRA32): the resolution's index goes in bits 16-19 (as other OS4
+       drivers' IDs show: 0x50001000, 0x50011000, ...) */
+    res->DisplayID = 0x50000000 | ((slot & 0xF) << 16);
+    res->Width = w;
+    res->Height = h;
+    res->Flags = P96F_FAMILY;
+    res->BoardInfo = bi;
+    const UWORD hTotal = w + 160, vTotal = h + 23;
+    int made = 0;
+    for (unsigned d = 0; d < sizeof(depths) / sizeof(depths[0]); d++) {
+        struct ModeInfo *mi = IExec->AllocVecTags(sizeof(*mi), AVT_Type, MEMF_SHARED, AVT_ClearWithValue, 0, TAG_DONE);
+        if (mi == NULL) {
+            continue;
+        }
+        mi->Width = w;
+        mi->Height = h;
+        mi->Depth = depths[d].depth;
+        mi->Flags = GMF_HPOLARITY | GMF_VPOLARITY;
+        mi->HorTotal = hTotal;
+        mi->HorBlankSize = hTotal - w;
+        mi->HorSyncStart = 48;
+        mi->HorSyncSize = 32;
+        mi->VerTotal = vTotal;
+        mi->VerBlankSize = vTotal - h;
+        mi->VerSyncStart = 3;
+        mi->VerSyncSize = 6;
+        mi->PixelClock = (uint32)hTotal * vTotal * 60;
+        mi->clock = 1;
+        mi->clock_div = 1;
+        res->Modes[depths[d].modeClass] = mi;
+        made++;
+    }
+    if (!made) {
+        IExec->FreeVec(res);
+        return;
+    }
+    IExec->AddTail((struct List *)&bi->ResolutionsList, (struct Node *)res);
+}
+
+/* The detailed timing descriptors of the EDID base block (54, 72, 90, 108) */
+static void readEdid(struct VGC *v, const struct VGPUDisplay *d) {
+    if (d->edidSize < 128) {
+        return;
+    }
+    for (int o = 54; o <= 108 && v->edidModes < 16; o += 18) {
+        const uint8 *t = d->edid + o;
+        if (t[0] == 0 && t[1] == 0) {
+            continue; /* not a timing */
+        }
+        UWORD w = t[2] | ((t[4] & 0xF0) << 4);
+        UWORD h = t[5] | ((t[7] & 0xF0) << 4);
+        if (w && h) {
+            v->edidW[v->edidModes] = w;
+            v->edidH[v->edidModes] = h;
+            v->edidModes++;
+        }
+    }
+}
+
+static BOOL openLibrary(struct VGC *v) {
+    struct ExecIFace *IExec = v->IExec;
+    struct Library *lib = IExec->OpenLibrary("vividus.library", 1);
+    if (lib == NULL) {
+        /* in the Kickstart but not started yet (boot, before ramlib) */
+        struct Resident *r = IExec->FindResident("vividus.library");
+        if (r) {
+            IExec->InitResident(r, 0);
+            lib = IExec->OpenLibrary("vividus.library", 1);
+        }
+    }
+    if (lib == NULL) {
+        IExec->DebugPrintF("[vividus.chip] vividus.library missing (it must be in the Kickstart)\n");
+        return FALSE;
+    }
+    if (lib->lib_Version == 1 && lib->lib_Revision < 5) {
+        IExec->DebugPrintF("[vividus.chip] vividus.library %ld.%ld too old (1.5 needed)\n",
+                           (int32)lib->lib_Version, (int32)lib->lib_Revision);
+        IExec->CloseLibrary(lib);
+        return FALSE;
+    }
+    v->vgpuBase = lib;
+    v->IVGPU = (struct VividusIFace *)IExec->GetInterface(lib, "main", 1, NULL);
+    if (v->IVGPU == NULL) {
+        return FALSE;
+    }
+    /* 1.6: which task is presenting straight into the screen (its WaitBlitter is not drawing
+       we must upload); before 1.6 every WaitBlitter counts */
+    v->share = lib->lib_Version > 1 || lib->lib_Revision >= 6 ? v->IVGPU->GetDisplayShare() : NULL;
+    v->shareDirty = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 7);
+    /* 1.13: updates without waiting for the host's answer (ENV is not readable this early) */
+    v->asyncFlush = lib->lib_Version > 1 || lib->lib_Revision >= 13;
+#ifdef VGC_SYNCFLUSH
+    v->asyncFlush = 0; /* test builds: the old waiting flush */
+#endif
+    if (v->asyncFlush) {
+        IExec->DebugPrintF("[vividus.chip] screen updates without waiting for the host\n");
+    }
+    /* 1.12: GL presents without waiting into bitmaps in board memory; this board waits for them
+       (vgc_GpuWait, from WaitBlitter and FreeCardMem) */
+    v->sharePresents = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 12);
+    if (v->sharePresents) {
+        v->share->driverWaitsPresents = 1;
+    }
+    v->composeHooks = 1;
+    int32 rc = v->IVGPU->OpenSession(&v->session);
+    if (rc != VGPU_OK) {
+        IExec->DebugPrintF("[vividus.chip] no session (error %ld): no usable virtio-gpu-gl\n", rc);
+        return FALSE;
+    }
+    rc = v->IVGPU->CreateContext(v->session, "vividus.chip", &v->ctx);
+    if (rc != VGPU_OK) {
+        IExec->DebugPrintF("[vividus.chip] no 3D context (error %ld)\n", rc);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Board memory in the device's host-visible memory: the whole region up to BOARD_SHARED_MAX,
+   halved until it maps. The buffer lives as long as the board (the library refuses to drop a
+   blob that backs resources, and removes it last after a warm reboot). */
+static BOOL sharedMemory(struct VGC *v) {
+    struct ExecIFace *IExec = v->IExec;
+    struct Library *lib = v->vgpuBase;
+    uint64 region = 0;
+    if ((lib->lib_Version == 1 && lib->lib_Revision < 10) ||
+        v->IVGPU->GetParam(v->session, VGPU_PARAM_HOST_VISIBLE, &region) != VGPU_OK || region < 16 * 1024 * 1024) {
+        return FALSE;
+    }
+    uint32 size = region > BOARD_SHARED_MAX ? BOARD_SHARED_MAX : (uint32)region & ~(1024 * 1024 - 1);
+    for (; size >= 16 * 1024 * 1024; size /= 2) {
+        uint32 h = 0, info = 0;
+        if (v->IVGPU->CreateBlobBuffer(v->session, v->ctx, size, VIRGL_BIND_SHADER_BUFFER | VIRGL_BIND_SAMPLER_VIEW,
+                                       VIRGL_RESOURCE_FLAG_MAP_PERSISTENT | VIRGL_RESOURCE_FLAG_MAP_COHERENT,
+                                       &h) != VGPU_OK) {
+            continue;
+        }
+        uint8 *m = v->IVGPU->MapBlob(v->session, h, &info);
+        if (m == NULL) {
+            v->IVGPU->DestroyResource(v->session, h);
+            continue;
+        }
+        uint32 *w = (uint32 *)m;
+        for (uint32 i = 0; i < size / 4; i += 8) { /* the host does not clear it */
+            w[i] = w[i + 1] = w[i + 2] = w[i + 3] = w[i + 4] = w[i + 5] = w[i + 6] = w[i + 7] = 0;
+        }
+        v->mem = m;
+        v->memSize = size;
+        v->memBlob = h;
+        IExec->DebugPrintF("[vividus.chip] board memory shared with the host: %ld of %ld MB (host caching %ld)\n",
+                           size >> 20, (uint32)(region >> 20), info);
+        return TRUE;
+    }
+    IExec->DebugPrintF("[vividus.chip] host-visible memory (%ld MB) not usable: board memory in RAM\n",
+                       (uint32)(region >> 20));
+    return FALSE;
+}
+
+BOOL vgc_InitBoard(struct BoardInfo *bi) {
+    struct ExecIFace *IExec = g_IExec ? g_IExec : vgc_MainIExec();
+    g_IExec = IExec;
+    struct VGC *v = IExec->AllocVecTags(sizeof(*v), AVT_Type, MEMF_SHARED, AVT_ClearWithValue, 0, TAG_DONE);
+    if (v == NULL) {
+        return FALSE;
+    }
+    v->IExec = IExec;
+    v->bi = bi;
+    v->pci = BI_AT(bi, BI_PCIDEVICEPTR, struct PCIDevice *);
+    v->refreshUs = 16667;
+    v->allocLock = IExec->AllocSysObjectTags(ASOT_MUTEX, ASOMUTEX_Recursive, FALSE, TAG_DONE);
+    v->stateLock = IExec->AllocSysObjectTags(ASOT_MUTEX, ASOMUTEX_Recursive, FALSE, TAG_DONE);
+    if (!v->allocLock || !v->stateLock || !openLibrary(v)) {
+        return FALSE;
+    }
+    struct VGPUDisplay *d = IExec->AllocVecTags(sizeof(*d), AVT_Type, MEMF_SHARED, AVT_ClearWithValue, 0, TAG_DONE);
+    if (d && v->IVGPU->GetDisplay(v->session, 0, d) == VGPU_OK) {
+        v->hostW = d->width;
+        v->hostH = d->height;
+        readEdid(v, d);
+    }
+    if (d) {
+        IExec->FreeVec(d);
+    }
+    IExec->DebugPrintF("[vividus.chip] host display %ldx%ld, %ld EDID modes\n", v->hostW, v->hostH, v->edidModes);
+
+    /* board memory: with library 1.10 and QEMU's blob=true,hostmem=N, one mapped host buffer
+       (the host GPU reaches it without transfers); else one locked,
+       contiguous block of RAM. Either way every bitmap in it is one DMA range. */
+    if (!sharedMemory(v))
+    for (v->memSize = BOARD_MEM_SIZE; v->memSize >= 16 * 1024 * 1024 && v->mem == NULL; v->memSize /= 2) {
+        v->mem = IExec->AllocVecTags(v->memSize, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
+                                     AVT_Alignment, 4096, AVT_ClearWithValue, 0, TAG_DONE);
+        if (v->mem) {
+            break;
+        }
+    }
+    if (v->mem == NULL) {
+        IExec->DebugPrintF("[vividus.chip] no board memory\n");
+        return FALSE;
+    }
+    vgc_GpuInit(v); /* sets allocSize; the GPU's 2D on shared board memory */
+    g_vgc = v;
+
+    /* the BoardInfo (PCIGraphics.card has filled it with defaults for its own cards) */
+    bi->BoardName = (STRPTR)VGC_BOARDNAME;
+    bi->BoardType = BT_VIVIDUS;
+    bi->PaletteChipType = 0;
+    bi->GraphicsControllerType = 0;
+    bi->MoniSwitch = 1;
+    bi->BitsPerCannon = 8;
+    bi->MemoryClock = 200000000;
+    const char *vbi = "Vividus.vbi";
+    unsigned i = 0;
+    for (; i < sizeof(bi->VBIName) - 1 && vbi[i]; i++) {
+        bi->VBIName[i] = vbi[i];
+    }
+    for (; i < sizeof(bi->VBIName); i++) {
+        bi->VBIName[i] = 0;
+    }
+    bi->RegisterBase = NULL;
+    bi->MemoryIOBase = NULL;
+    bi->MemoryBase = v->mem;
+    bi->MemorySize = v->allocSize;
+    BI_AT(bi, BI_MEMORYSPACEBASE, APTR) = v->mem;
+    BI_AT(bi, BI_MEMORYSPACESIZE, ULONG) = v->allocSize;
+    BI_AT(bi, BI_PCIVENDOR, UWORD) = 0x1AF4;
+    BI_AT(bi, BI_PCIDEVICE, UWORD) = 0x1050;
+    /* CPU draws into board memory directly (GRANTDIRECTACCESS): no dirty areas are known, only
+       that drawing happens (WaitBlitter); see flush.c. The pointer is the OS's soft sprite: the
+       host's cursor plane drifts from where AmigaOS puts clicks. */
+#ifndef VGC_DIRECTACCESS
+    /* the regime of AmigaOS's RadeonRX driver: a blitter and no direct access. graphics.library
+       draws through the board's 2D functions (exact rectangles, our fast copies) and keeps
+       windows' bitmaps and the compositor's back buffer in board memory; it composites
+       through slot 50 (display.c). -DVGC_DIRECTACCESS: the older regime (graphics.library
+       draws everything with the CPU, the board only sees WaitBlitter) */
+    bi->Flags = BIF_BLITTER | BIF_NOMASKBLITS | BIF_NOC2PBLITS | BIF_INDISPLAYCHAIN | BIF_HARDWARESPRITE |
+                BIF_VBLANKINTERRUPT;
+#else
+    bi->Flags = BIF_GRANTDIRECTACCESS | BIF_NOMASKBLITS | BIF_NOC2PBLITS | BIF_INDISPLAYCHAIN | BIF_HARDWARESPRITE |
+                BIF_VBLANKINTERRUPT;
+#endif
+    bi->RGBFormats = RGBFF_CLUT | RGBFF_R5G6B5PC | RGBFF_A8R8G8B8;
+    bi->SoftSpriteFlags = RGBFF_CLUT | RGBFF_R5G6B5PC | RGBFF_A8R8G8B8;
+    bi->ChipFlags = 0;
+    bi->CardFlags = 0;
+    bi->RGBFormat = RGBFB_A8R8G8B8;
+    bi->Depth = 32;
+    bi->Mask = 0xFFFFFFFF;
+    bi->Border = 0;
+    for (int m = 0; m < MAXMODES; m++) {
+        bi->MaxHorValue[m] = bi->MaxVerValue[m] = bi->MaxHorResolution[m] = bi->MaxVerResolution[m] = 0;
+        bi->PixelClockCount[m] = 0;
+    }
+    const int classes[] = {MC_CHUNKY, MC_HICOLOR, MC_TRUEALPHA};
+    for (int c = 0; c < 3; c++) {
+        bi->MaxHorValue[classes[c]] = bi->MaxVerValue[classes[c]] = 4096;
+        bi->MaxHorResolution[classes[c]] = bi->MaxVerResolution[classes[c]] = 4096;
+        bi->PixelClockCount[classes[c]] = 1;
+    }
+    bi->MaxMemorySize = v->allocSize;
+    bi->MaxChunkSize = v->allocSize;
+    vgc_SetFunctions(bi);
+    if (v->share) {
+        v->share->pointerRect = bi->MouseRect; /* the soft pointer: direct presents keep off it */
+    }
+
+    /* modes: the host's size and EDID ones first, then the table */
+    /* at most 16 resolutions (DisplayID bits 16-19); the index is the count so far */
+    addMode(bi, v->hostW, v->hostH, countRes(bi));
+    for (uint32 e = 0; e < v->edidModes; e++) {
+        addMode(bi, v->edidW[e], v->edidH[e], countRes(bi));
+    }
+    for (unsigned m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+        addMode(bi, modes[m].w, modes[m].h, countRes(bi));
+    }
+    uint32 slot = countRes(bi);
+    IExec->DebugPrintF("[vividus.chip] board ready: %ld MB board memory (%s) at %p, %ld screen sizes\n",
+                       v->memSize >> 20, v->memBlob ? "host-visible" : "RAM", v->mem, slot);
+    return TRUE;
+}
+
+/* ---- no C library ----
+   The copies are unrolled 8 words per iteration: under QEMU's emulation the loop overhead of
+   a word-at-a-time copy doubles its cost, and the blitter regime's large blits (composited
+   windows into the back buffer, the back buffer onto the screen) all run through here. */
+static void copyUp(uint32 *dw, const uint32 *sw, unsigned long words) {
+    /* 1.4: in doubles: lfd/stfd move 8 bytes as they are, and under emulation the cost is per
+       instruction: 2-3x faster in board memory, 1.1-1.3x in RAM (tools/copybench). The
+       compositor's copies (a GL window into the back buffer, that onto the screen) were 37% of
+       the guest's samples during Seascape. Each block is loaded before it is stored, so a
+       forward copy over an overlap (memmove with d < s) stays right. */
+    double *d = (double *)dw;
+    const double *s = (const double *)sw;
+    unsigned long m = words >> 1;
+    for (; m >= 8; m -= 8, d += 8, s += 8) {
+        double a = s[0], b = s[1], c = s[2], e = s[3], f = s[4], g = s[5], h = s[6], i = s[7];
+        d[0] = a, d[1] = b, d[2] = c, d[3] = e, d[4] = f, d[5] = g, d[6] = h, d[7] = i;
+    }
+    while (m--) {
+        *d++ = *s++;
+    }
+    if (words & 1) {
+        *(uint32 *)d = *(const uint32 *)s;
+    }
+}
+
+/* source 2 bytes off the destination's word alignment (16-bit pixels at odd x): whole aligned
+   source words, neighbouring halves joined (big-endian). Reads at most the rest of the aligned
+   word holding the last source byte. */
+static void copyUpHalf(uint32 *dw, const uint8 *ss, unsigned long words) {
+    const uint32 *sw = (const uint32 *)(ss - 2);
+    uint32 prev = *sw++;
+    for (; words >= 4; words -= 4, dw += 4, sw += 4) {
+        uint32 a = sw[0], b = sw[1], c = sw[2], e = sw[3];
+        dw[0] = (prev << 16) | (a >> 16);
+        dw[1] = (a << 16) | (b >> 16);
+        dw[2] = (b << 16) | (c >> 16);
+        dw[3] = (c << 16) | (e >> 16);
+        prev = e;
+    }
+    while (words--) {
+        uint32 a = *sw++;
+        *dw++ = (prev << 16) | (a >> 16);
+        prev = a;
+    }
+}
+
+void *memcpy(void *d, const void *s, unsigned long n) {
+    uint8 *dd = d;
+    const uint8 *ss = s;
+    uint32 rel = ((uint32)dd ^ (uint32)ss) & 3;
+    if (rel == 0 || (rel == 2 && n >= 8)) {
+        while (n && ((uint32)dd & 3)) { /* to a word boundary of the destination */
+            *dd++ = *ss++;
+            n--;
+        }
+        if (rel == 0) {
+            copyUp((uint32 *)dd, (const uint32 *)ss, n >> 2);
+        } else {
+            copyUpHalf((uint32 *)dd, ss, n >> 2);
+        }
+        dd += n & ~3UL;
+        ss += n & ~3UL;
+        n &= 3;
+    }
+    while (n--) {
+        *dd++ = *ss++;
+    }
+    return d;
+}
+
+void *memmove(void *d, const void *s, unsigned long n) {
+    uint8 *dd = d;
+    const uint8 *ss = s;
+    if (dd <= ss || dd >= ss + n) {
+        return memcpy(d, s, n);
+    }
+    dd += n;
+    ss += n;
+    if ((((uint32)dd | (uint32)ss | n) & 3) == 0) {
+        unsigned long words = n >> 2;
+        if (words & 1) { /* the odd word at the end first */
+            dd -= 4, ss -= 4;
+            *(uint32 *)dd = *(const uint32 *)ss;
+        }
+        double *dw = (double *)dd; /* in doubles, as copyUp */
+        const double *sw = (const double *)ss;
+        unsigned long m = words >> 1;
+        for (; m >= 8; m -= 8) {
+            dw -= 8, sw -= 8;
+            double a = sw[0], b = sw[1], c = sw[2], e = sw[3], f = sw[4], g = sw[5], h = sw[6], i = sw[7];
+            dw[0] = a, dw[1] = b, dw[2] = c, dw[3] = e, dw[4] = f, dw[5] = g, dw[6] = h, dw[7] = i;
+        }
+        while (m--) {
+            *--dw = *--sw;
+        }
+        return d;
+    }
+    while (n--) {
+        *--dd = *--ss;
+    }
+    return d;
+}
+
+void *memset(void *d, int c, unsigned long n) {
+    uint8 *dd = d;
+    while (n--) {
+        *dd++ = (uint8)c;
+    }
+    return d;
+}

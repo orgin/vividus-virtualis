@@ -1,0 +1,3974 @@
+/*
+ * vividus.library: QEMU's virtio-gpu with virgl (3D) for AmigaOS 4.
+ *
+ * Built without a C library (-nostdlib): own memset/memcpy/strlen below.
+ *
+ * Layout:
+ *   device   PCI, the BAR5 fix, virtio start-up or takeover of a live device
+ *   queue    the control queue: requests with descriptor chains from DMA lists, interrupts
+ *   commands virtio-gpu commands (sync or fenced)
+ *   methods  the interface
+ *
+ * Everything the device reads or writes is little-endian: rings and commands via the put/get
+ * helpers, registers via byte-reversed loads and stores.
+ */
+#include <exec/exec.h>
+#include <exec/interfaces.h>
+#include <exec/resident.h>
+#include <exec/exectags.h>
+#include <exec/interrupts.h>
+#include <dos/dos.h>
+#include <dos/var.h>
+#include <devices/timer.h>
+#include <expansion/pci.h>
+#include <graphics/gfx.h>
+#include <graphics/rastport.h>
+#include <graphics/clip.h>
+#include <graphics/layers.h>
+#include <intuition/intuition.h>
+#include <intuition/screens.h>
+#include <intuition/intuitionbase.h>
+#include <interfaces/intuition.h>
+#include <interfaces/layers.h>
+#include <interfaces/exec.h>
+#include <interfaces/dos.h>
+#include <interfaces/expansion.h>
+#include <interfaces/graphics.h>
+#include <interfaces/timer.h>
+#include <interfaces/utility.h>
+#include <interfaces/vividus.h>
+#include "vividus_rev.h"
+
+#define LIBNAME VIVIDUS_NAME
+
+struct ExecIFace *IExec;
+static struct DOSIFace *IDOS;
+static struct PCIIFace *IPCI;
+static struct GraphicsIFace *IGraphics;
+static struct TimerIFace *ITimer;
+static struct IntuitionIFace *IIntuition;
+static struct LayersIFace *ILayers;
+static struct Library *IntuitionBase, *LayersBase;
+static struct UtilityIFace *IUtility;
+static struct Library *UtilityBase;
+static struct Library *DOSBase, *ExpansionBase, *GfxBase;
+static const char verstag[] __attribute__((used)) = VERSTAG;
+
+/* ---- small C library -------------------------------------------------------------------- */
+
+void *memcpy(void *d, const void *s, unsigned long n) {
+    uint8 *dd = d;
+    const uint8 *ss = s;
+    while (n--) {
+        *dd++ = *ss++;
+    }
+    return d;
+}
+void *memset(void *d, int c, unsigned long n) {
+    uint8 *dd = d;
+    while (n--) {
+        *dd++ = (uint8)c;
+    }
+    return d;
+}
+static uint32 strLen(const char *s) {
+    uint32 n = 0;
+    while (s[n]) {
+        n++;
+    }
+    return n;
+}
+
+/* ---- little-endian access ---------------------------------------------------------------- */
+
+static inline uint32 rd32le(volatile void *p) {
+    uint32 v;
+    __asm__ volatile("lwbrx %0,0,%1\n\teieio" : "=r"(v) : "r"(p) : "memory");
+    return v;
+}
+static inline uint16 rd16le(volatile void *p) {
+    uint32 v;
+    __asm__ volatile("lhbrx %0,0,%1\n\teieio" : "=r"(v) : "r"(p) : "memory");
+    return (uint16)v;
+}
+static inline uint8 rd8(volatile void *p) {
+    uint8 v = *(volatile uint8 *)p;
+    __asm__ volatile("eieio" ::: "memory");
+    return v;
+}
+static inline void wr32le(volatile void *p, uint32 v) {
+    __asm__ volatile("stwbrx %0,0,%1\n\teieio" : : "r"(v), "r"(p) : "memory");
+}
+static inline void wr16le(volatile void *p, uint16 v) {
+    __asm__ volatile("sthbrx %0,0,%1\n\teieio" : : "r"((uint32)v), "r"(p) : "memory");
+}
+static inline void wr8(volatile void *p, uint8 v) {
+    *(volatile uint8 *)p = v;
+    __asm__ volatile("eieio" ::: "memory");
+}
+static inline void put16(volatile void *p, uint16 v) { *(volatile uint16 *)p = __builtin_bswap16(v); }
+static inline void put32(volatile void *p, uint32 v) { *(volatile uint32 *)p = __builtin_bswap32(v); }
+static inline void put64(volatile void *p, uint64 v) {
+    put32(p, (uint32)v);
+    put32((volatile uint8 *)p + 4, (uint32)(v >> 32));
+}
+static inline uint16 get16(const volatile void *p) { return __builtin_bswap16(*(const volatile uint16 *)p); }
+static inline uint32 get32(const volatile void *p) { return __builtin_bswap32(*(const volatile uint32 *)p); }
+static inline void barrier(void) { __asm__ volatile("sync" ::: "memory"); }
+
+/* ---- virtio and virtio-gpu definitions --------------------------------------------------- */
+
+#define VIRTIO_VENDOR 0x1AF4
+#define VIRTIO_GPU_ID 0x1050
+enum { CAP_COMMON = 1, CAP_NOTIFY = 2, CAP_ISR = 3, CAP_DEVICE = 4, CAP_SHM = 8, CAP_MAX = 9 };
+
+#define CC_DFSELECT 0x00
+#define CC_DF 0x04
+#define CC_GFSELECT 0x08
+#define CC_GF 0x0C
+#define CC_STATUS 0x14
+#define CC_QSELECT 0x16
+#define CC_QSIZE 0x18
+#define CC_QMSIX 0x1A
+#define CC_QENABLE 0x1C
+#define CC_QNOTIFYOFF 0x1E
+#define CC_QDESC 0x20
+#define CC_QDRIVER 0x28
+#define CC_QDEVICE 0x30
+#define CC_QRESET 0x3A
+#define ST_ACKNOWLEDGE 1
+#define ST_DRIVER 2
+#define ST_DRIVER_OK 4
+#define ST_FEATURES_OK 8
+#define ST_NEEDS_RESET 64
+#define ST_FAILED 128
+#define F_VIRGL 0             /* bit in the low word */
+#define F_EDID 1
+#define F_RESOURCE_BLOB 3   /* 1.9: blob resources (QEMU blob=true) */
+#define F_VERSION_1 (32 - 32) /* bits in the high word */
+#define F_RING_RESET (40 - 32)
+#define DESC_F_NEXT 1
+#define DESC_F_WRITE 2
+
+#define CMD_GET_DISPLAY_INFO 0x0100
+#define CMD_RESOURCE_UNREF 0x0102
+#define CMD_SET_SCANOUT 0x0103
+#define CMD_RESOURCE_FLUSH 0x0104
+#define CMD_GET_EDID 0x010a
+#define CMD_RESOURCE_ATTACH_BACKING 0x0106
+#define CMD_RESOURCE_DETACH_BACKING 0x0107
+#define CMD_GET_CAPSET_INFO 0x0108
+#define CMD_GET_CAPSET 0x0109
+#define CMD_CTX_CREATE 0x0200
+#define CMD_CTX_DESTROY 0x0201
+#define CMD_CTX_ATTACH_RESOURCE 0x0202
+#define CMD_CTX_DETACH_RESOURCE 0x0203
+#define CMD_RESOURCE_CREATE_3D 0x0204
+#define CMD_TRANSFER_TO_HOST_3D 0x0205
+#define CMD_TRANSFER_FROM_HOST_3D 0x0206
+#define CMD_SUBMIT_3D 0x0207
+#define CMD_RESOURCE_CREATE_BLOB 0x010c
+#define CMD_RESOURCE_MAP_BLOB 0x0208
+#define CMD_RESOURCE_UNMAP_BLOB 0x0209
+#define RESP_OK_MAP_INFO 0x1106
+#define RESP_OK_NODATA 0x1100
+#define RESP_OK_CAPSET_INFO 0x1102
+#define RESP_OK_CAPSET 0x1103
+#define RESP_OK_DISPLAY_INFO 0x1101
+#define RESP_OK_EDID 0x1104
+#define RESP_ERR_FIRST 0x1200
+#define FLAG_FENCE 1
+#define HDR 24
+
+#define QSIZE 256
+#define RING_DESC 0x0000
+#define RING_AVAIL 0x1000
+#define RING_USED 0x2000
+#define RING_BYTES 0x3000
+
+#define MAX_CTX 64
+#define MAX_RES 16384
+#define MAX_WAITERS 32
+#define MAX_CAPSETS 4
+/* request pool (1.3): reused request/response buffers instead of three locked allocations and
+   a DMA mapping per command */
+#define POOL_SMALL 4096   /* request bytes, class 1 */
+#define POOL_LARGE 65536  /* class 2 (command streams) */
+#define POOL_RESP 256     /* response bytes of a pooled request */
+#define POOL_KEEP_SMALL 32
+#define POOL_KEEP_LARGE 8
+/* waiting: spin this long for a quick answer before sleeping on the interrupt */
+#define SPIN_US 100
+#define LEFTOVER_GAP 256 /* takeover: stop the resource scan after this many unknown ids */
+/* 1.10: blobs take their ids from the top. Textures whose backing lies in a mapped blob hold
+   it on the host (QEMU's DMA map references the memory region), and unmapping a held blob
+   stops QEMU's command queue until the region is free: so blobs go last, at takeover too. */
+#define BLOB_FIRST (MAX_RES - 64)
+
+/* ---- state ------------------------------------------------------------------------------- */
+
+struct Req {
+    struct Req *next; /* in flight */
+    uint16 head, ndesc;
+    uint8 *buf;       /* request, then (in its own block) the response */
+    uint32 len;
+    uint8 *resp;
+    uint32 respLen;
+    uint64 fence;
+    struct Task *waiter;
+    uint32 sigmask;
+    volatile uint32 done;
+    uint32 async; /* reaped by anyone; nobody waits for it */
+    /* pooled requests: buffers of fixed size, allocated once, physical addresses known */
+    struct Req *poolNext;
+    uint8 *poolBuf, *poolResp;
+    uint32 poolClass, bufPhys, respPhys;
+};
+
+struct Res {
+    struct MinNode node; /* in its session */
+    struct VGPUSession *session;
+    uint32 id, ctx;      /* ctx: attached to (0 none) */
+    struct VGPUResourceParams p;
+    uint8 *backing;
+    uint32 size;
+    struct DMAEntry *dma;
+    uint32 ndma;
+    uint64 lastFence;
+    uint32 readBack;     /* a transfer from the host is pending: invalidate the cache after it */
+    uint32 foreign;      /* 1.5: the backing is the caller's memory (CreateResourceOn) */
+    uint32 blob;         /* 1.9: a host blob (CreateBlobBuffer): no backing */
+    uint32 mapOffset, mapSize; /* 1.9: where MapBlob put it in the host memory region (mapSize 0: not mapped) */
+    uint32 mapInfo;      /* 1.9: the host's caching of the mapping (RESOURCE_MAP_BLOB's answer) */
+    uint32 pview;        /* 1.11: attached to the present context with a sampler view (gpuPresent) */
+};
+
+struct VGPUSession {
+    struct MinNode node;
+    struct MinList resources;
+    uint64 contexts; /* bit n: context n + 1 */
+    struct Task *owner;
+    /* presentation: an off-screen bitmap in video memory, friend of the last RastPort's */
+    struct BitMap *presentBm;
+    uint32 presentW, presentH;
+    APTR presentLock; /* the bitmap stays locked to the board while it exists (1.3) */
+    uint32 presentAddr, presentBpr;
+    /* 1.4: boards whose driver cannot lock a bitmap to the board (some board drivers):
+       the host copies into this locked RAM instead, WritePixelArray puts it on the RastPort */
+    APTR presentRam;
+    uint32 presentPixf;
+    /* 1.6: the soft pointer's square, copied out of the screen after a direct present */
+    uint8 *ptrBuf;
+    uint32 ptrBufSize;
+    /* 1.8: the DMA mapping of the rows of a window's off-screen bitmap the frames go to
+       (presentOffscreen): kept while they stay the same; never released at session end
+       (the window may be gone: a lock count left on pages that may be freed) */
+    uint8 *offAddr;
+    uint32 offLen, offN, offCap;
+    struct DMAEntry *offList;
+    struct BitMap *offBm; /* the bitmap and its memory the mapping belongs to */
+    APTR offBase;
+    /* the asynchronous present still in flight (1.3): its requests, then where to blit it */
+    volatile int pending;
+    struct Req *pq[5];
+    int pn, plast, prc;
+    struct Layer *pLayer;
+    struct Screen *pScreen;
+    int32 pdx, pdy;
+    uint32 pw, ph;
+    struct Task *finTask; /* waiting in presentFinish */
+    uint32 finMask;
+    /* 1.12: the asynchronous GPU present's snapshot of the frame (a texture of the client's
+       context) and the fence of the last such present */
+    uint32 snap;
+    uint64 lastPresentFence;
+};
+
+struct Capset {
+    uint32 id, version, size;
+    uint8 *data;
+};
+
+struct VGPUBase {
+    struct Library lib;
+    BPTR seglist;
+    APTR mutex;
+    struct MinList sessions;
+    int ready, broken;
+    struct PCIDevice *pci;
+    int locked;
+    volatile uint8 *common, *notify, *isr, *devcfg;
+    uint32 notifyMult;
+    /* queue */
+    uint8 *ring;
+    uint32 ringPhys;
+    volatile uint8 *desc, *avail, *used, *qnotify;
+    uint16 availIdx, lastUsed, freeHead, numFree;
+    uint16 nextDesc[QSIZE];
+    struct Req *slot[QSIZE];
+    struct Req *inFlight;
+    /* interrupts */
+    struct Interrupt irq;
+    struct Interrupt resetCb; /* 1.5: quiets the device at a reboot */
+    int resetAdded;
+    uint32 irqNum;
+    int irqAdded, pollMode, nudge;
+    uint32 nudgeUs;
+    int holdNotify; /* commandBatch: one notify for the whole batch */
+    volatile uint32 irqCount;
+    /* fences and waiters */
+    uint64 nextFence;
+    volatile uint64 doneFence;
+    struct Task *waitTask[MAX_WAITERS];
+    uint32 waitMask[MAX_WAITERS];
+    /* ids */
+    uint64 ctxUsed;
+    struct Res **res; /* MAX_RES entries, allocated apart: the base must stay under 64 KB */
+    uint32 numRes;
+    /* host */
+    struct Capset caps[MAX_CAPSETS];
+    uint32 numCaps;
+    uint32 started, commands, hostErrors, lastHostError, leftovers, debug;
+    /* request pool, per class (index 1 small, 2 large) */
+    struct Req *poolFree[3];
+    uint32 poolCount[3];
+    /* the present helper (1.3): blits asynchronous presents once the host has copied them */
+    struct Task *helper;
+    uint32 helperNew, helperDone; /* its signals: a present was queued / one was answered */
+    volatile int helperStop;
+    struct Task *helperAckTask;
+    uint32 helperAckMask;
+    uint32 asyncPresents, asyncDropped;
+    /* timing of asynchronous presents (debug >= 2: a summary every 100) */
+    uint64 tQueued, sumFinishWait, sumAnswer, sumBlit, sumQueue;
+    uint32 nTimed;
+    int syncPresent; /* ENV:Vividus/SyncPresent=1: the asynchronous present waits like 1.2 */
+    int edid;        /* 1.5: VIRTIO_GPU_F_EDID negotiated */
+    /* 1.6: the resource on scanout 0 (vividus.chip's screen, backed by the screen bitmap):
+       presents to windows on that screen go straight into the screen (presentDirect) */
+    struct Res *scanRes;
+    struct VGPUDisplayShare share;
+    int noDirect; /* ENV:Vividus/Direct=0: always the 1.5 present */
+    int directMode; /* ENV:Vividus/DirectMode (tests): 1 no scanout update */
+    /* ENV:Vividus/CacheOps=1 (tests; 1.7): cache operations on resource data again. The device is
+       always emulated by the hypervisor on the same CPU and reads and writes guest memory
+       through the CPU's own caches (QEMU's emulation has no cache model; KVM shares the
+       physical caches): they are not needed, and under emulation they cost about 1 ms per
+       MB (8 ms for each full 1920x1080x32 screen update, 4 ms per GL frame read back). */
+    int cacheOps;
+    int noOffscreen; /* ENV:Vividus/Offscreen=0 (tests; 1.8): no presents into off-screen bitmaps */
+    int noReadback;  /* ENV:Vividus/Readback=0 (measurements; 1.11): off-screen presents skip the transfer */
+    /* 1.11: GL frames written by the host GPU into bitmaps in blob board memory (gpuPresent) */
+    int noGpuPresent;   /* ENV:Vividus/GpuPresent=0 (1.12: on by default) */
+    int syncGpuPresent; /* ENV:Vividus/GpuPresent=2: wait for each GPU present */
+    uint32 pctx;        /* the library's own context for it (0: none yet; in no session) */
+    uint32 pReady;      /* its shaders and sampler state exist */
+    uint32 pBlob;       /* the blob bound as its shader buffer */
+    uint32 gpuPresents;
+    /* 1.9 (experimental): the device's host-visible memory (QEMU hostmem=, virtio shared memory
+       region 1), where MapBlob maps blob resources; blob: RESOURCE_BLOB negotiated */
+    uint8 *hostmem;
+    uint32 hostmemSize, blob, nextBlobId;
+    uint32 mapsUsed;
+    struct { uint32 off, size; } maps[64]; /* mapped ranges, sorted by offset */
+    uint32 offPresents;
+    uint32 directPresents, directFallbacks;
+};
+
+static struct VGPUBase *base;
+
+#define LOG(level, ...)                                                                                              \
+    do {                                                                                                             \
+        if ((int32)base->debug >= (level)) {                                                                              \
+            IExec->DebugPrintF("[vividus.library] " __VA_ARGS__);                                                          \
+        }                                                                                                            \
+    } while (0)
+
+/* ---- memory ------------------------------------------------------------------------------ */
+
+static void *allocDma(uint32 size, int contiguous) {
+    return IExec->AllocVecTags(size, AVT_Type, MEMF_SHARED, AVT_Lock, TRUE, AVT_Contiguous, contiguous,
+                               AVT_Alignment, 64, AVT_ClearWithValue, 0, TAG_DONE);
+}
+
+/* ---- the used ring (interrupt or task with interrupts off) ------------------------------- */
+
+static void processUsed(void) {
+    if (base->used == NULL) {
+        return;
+    }
+    while (base->lastUsed != get16(base->used + 2)) {
+        uint32 id = get32(base->used + 4 + 8 * (base->lastUsed % QSIZE));
+        base->lastUsed++;
+        struct Req *r = id < QSIZE ? base->slot[id] : NULL;
+        if (r == NULL) {
+            continue;
+        }
+        base->slot[id] = NULL;
+        if (r->fence > base->doneFence) {
+            base->doneFence = r->fence; /* QEMU retires fences in order */
+        }
+        r->done = 1;
+        if (r->waiter) {
+            IExec->Signal(r->waiter, r->sigmask);
+        }
+    }
+    for (int i = 0; i < MAX_WAITERS; i++) {
+        if (base->waitTask[i]) {
+            IExec->Signal(base->waitTask[i], base->waitMask[i]);
+        }
+    }
+}
+
+static uint32 irqHandler(APTR ctx, struct ExecBase *sysBase, APTR data) {
+    if (base->isr == NULL) {
+        return 0;
+    }
+    uint8 isr = rd8(base->isr); /* reading clears it */
+    if (isr & 3) {
+        base->irqCount++;
+        processUsed();
+    }
+    return 0; /* the line may be shared: let the other servers run too */
+}
+
+static void poll(void) {
+    IExec->Disable();
+    processUsed();
+    IExec->Enable();
+}
+
+/* The device's used index moved past what processUsed has taken (read without Disable: a
+   stale answer only means one more look) */
+static int usedChanged(void) {
+    return base->used != NULL && base->lastUsed != get16(base->used + 2);
+}
+
+/* Libraries that are not there yet when the library starts at boot from the Kickstart (1.5:
+   the display driver opens it during graphics.library's own start-up, before DOS): each is
+   opened on first use, and only once it is in the system's list, so nothing tries to load
+   from disk before DOS runs. */
+static struct Library *openIfThere(CONST_STRPTR name, uint32 version) {
+    struct ExecBase *eb = (struct ExecBase *)IExec->Data.LibBase;
+    IExec->Forbid();
+    struct Node *n = IExec->FindName(&eb->LibList, name);
+    IExec->Permit();
+    return n ? IExec->OpenLibrary(name, version) : NULL;
+}
+
+static void readSettings(void);
+
+static void lateLibs(void) {
+    if (ITimer == NULL) {
+        /* timer.device is resident and never expunged: its interface for GetUpTime, without
+           an I/O request */
+        IExec->Forbid();
+        struct Library *tb = (struct Library *)IExec->FindName(
+            &((struct ExecBase *)IExec->Data.LibBase)->DeviceList, "timer.device");
+        ITimer = tb ? (struct TimerIFace *)IExec->GetInterface(tb, "main", 1, NULL) : NULL;
+        if (ITimer && ITimer->GetUpTime == NULL) {
+            /* at boot timer.device can be in the list before its interface is filled in
+               (a warm reboot showed it: a call through the NULL vector); try again later */
+            IExec->DropInterface((struct Interface *)ITimer);
+            ITimer = NULL;
+        }
+        IExec->Permit();
+    }
+    if (IDOS == NULL && (DOSBase = openIfThere("dos.library", 53)) != NULL) {
+        IDOS = (struct DOSIFace *)IExec->GetInterface(DOSBase, "main", 1, NULL);
+        if (IDOS && base->ready) {
+            readSettings(); /* the device started before DOS: settings now */
+        }
+    }
+    if (IGraphics == NULL && (GfxBase = openIfThere("graphics.library", 54)) != NULL) {
+        IGraphics = (struct GraphicsIFace *)IExec->GetInterface(GfxBase, "main", 1, NULL);
+    }
+    if (IIntuition == NULL && (IntuitionBase = openIfThere("intuition.library", 50)) != NULL) {
+        IIntuition = (struct IntuitionIFace *)IExec->GetInterface(IntuitionBase, "main", 1, NULL);
+    }
+    if (ILayers == NULL && (LayersBase = openIfThere("layers.library", 50)) != NULL) {
+        ILayers = (struct LayersIFace *)IExec->GetInterface(LayersBase, "main", 1, NULL);
+    }
+    if (IUtility == NULL && (UtilityBase = openIfThere("utility.library", 50)) != NULL) {
+        IUtility = (struct UtilityIFace *)IExec->GetInterface(UtilityBase, "main", 1, NULL);
+    }
+}
+
+static uint64 usNow(void) {
+    if (ITimer == NULL) {
+        lateLibs();
+    }
+    if (ITimer == NULL) {
+        /* boot, before timer.device: a stand-in clock that only moves forward */
+        static uint64 fake;
+        return fake += 50;
+    }
+    struct TimeVal tv;
+    ITimer->GetUpTime(&tv);
+    return (uint64)tv.Seconds * 1000000 + tv.Microseconds;
+}
+
+/* About one tick (20 ms): Delay() once DOS runs; before that (boot) a busy wait. */
+static void sleepTick(void) {
+    if (IDOS) {
+        IDOS->Delay(1);
+        return;
+    }
+    if (ITimer) {
+        const uint64 end = usNow() + 20000;
+        while (usNow() < end) {
+        }
+        return;
+    }
+    for (volatile uint32 i = 0; i < 2000000; i++) {
+    }
+}
+
+/* Waits (task context, mutex NOT held) until cond() is true, or timeoutMs has passed (< 0: no
+   limit). First polls a few times (the host often answers within microseconds), then sleeps on
+   sig (the interrupt) and a timer.device request.
+   Nudge: QEMU before 11.0 signals fences only when it polls virglrenderer, which it does after
+   every queue notify and otherwise every 10 ms. While waiting, a notify every millisecond makes
+   it poll (cuts a fence wait from ~22 ms to about a millisecond). QEMU 11 signals fences at
+   once and just ignores the empty notify. ENV:Vividus/Nudge = 0 turns it off. */
+static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeoutMs) {
+    /* spin briefly (the host often answers within microseconds); under emulation each round is
+       slow, so the limit is time, not rounds (1.2 spun 50 rounds: up to 14 ms of busy CPU) */
+    const uint64 spinEnd = usNow() + SPIN_US;
+    for (int spin = 0; spin < 20000; spin++) {
+        if (cond(arg)) {
+            return 1;
+        }
+        /* 1.13: poll() only when the device has answered something new: Disable and Enable
+           are system calls, slow under emulation, and the interrupt does the work anyway.
+           Rounds are cheap now, so the spin is limited by time (up to 1.12 the 50 rounds,
+           each with a poll, took about SPIN_US; 50 cheap ones end within microseconds and
+           every short wait went to the timer) */
+        if (spin == 0 || usedChanged()) {
+            poll();
+        }
+        if (cond(arg)) {
+            return 1;
+        }
+        if (timeoutMs == 0) {
+            return 0;
+        }
+        if (usNow() >= spinEnd) {
+            break;
+        }
+    }
+    struct MsgPort *port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
+    struct TimeRequest *tr = port ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
+                                                              ASOIOR_ReplyPort, port, TAG_DONE)
+                                  : NULL;
+    if (tr == NULL || IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)tr, 0) != 0) {
+        if (tr) {
+            IExec->FreeSysObject(ASOT_IOREQUEST, tr);
+        }
+        if (port) {
+            IExec->FreeSysObject(ASOT_PORT, port);
+        }
+        /* no timer: tick-sized steps */
+        for (int32 ticks = timeoutMs < 0 ? -1 : (timeoutMs + 19) / 20;; ) {
+            if (cond(arg)) {
+                return 1;
+            }
+            poll();
+            if (cond(arg)) {
+                return 1;
+            }
+            if (ticks == 0) {
+                return 0;
+            }
+            sleepTick();
+            if (ticks > 0) {
+                ticks--;
+            }
+        }
+    }
+    const int irqs = !base->pollMode && base->irqCount != 0 && sigmask != 0;
+    const uint32 step = base->nudge ? base->nudgeUs : !irqs ? 1000 : 20000; /* with interrupts: only a safety net */
+    const uint64 end = timeoutMs < 0 ? 0 : usNow() + (uint64)timeoutMs * 1000;
+    const uint32 tsig = 1UL << port->mp_SigBit;
+    int ok = 0;
+    for (;;) {
+        if (cond(arg)) {
+            ok = 1;
+            break;
+        }
+        poll();
+        if (cond(arg)) {
+            ok = 1;
+            break;
+        }
+        if (end && usNow() >= end) {
+            break;
+        }
+        if (base->nudge && base->qnotify) {
+            wr16le(base->qnotify, 0);
+        }
+        tr->Request.io_Command = TR_ADDREQUEST;
+        tr->Time.Seconds = 0;
+        tr->Time.Microseconds = step;
+        IExec->SendIO((struct IORequest *)tr);
+        IExec->Wait((irqs ? sigmask : 0) | tsig);
+        if (!IExec->CheckIO((struct IORequest *)tr)) {
+            IExec->AbortIO((struct IORequest *)tr);
+        }
+        IExec->WaitIO((struct IORequest *)tr);
+    }
+    IExec->CloseDevice((struct IORequest *)tr);
+    IExec->FreeSysObject(ASOT_IOREQUEST, tr);
+    IExec->FreeSysObject(ASOT_PORT, port);
+    return ok;
+}
+
+/* ---- requests ---------------------------------------------------------------------------- */
+
+static int poolPut(struct Req *r) {
+    if (r->poolClass == 0) {
+        return 0;
+    }
+    uint32 c = r->poolClass, keep = c == 1 ? POOL_KEEP_SMALL : POOL_KEEP_LARGE;
+    if (base->poolCount[c] >= keep) {
+        IExec->FreeVec(r->poolBuf);
+        IExec->FreeVec(r->poolResp);
+        IExec->FreeVec(r);
+        return 1;
+    }
+    r->poolNext = base->poolFree[c];
+    base->poolFree[c] = r;
+    base->poolCount[c]++;
+    return 1;
+}
+
+static void freeReq(struct Req *r) {
+    if (poolPut(r)) {
+        return;
+    }
+    if (r->buf) {
+        IExec->EndDMA(r->buf, r->len, DMAF_ReadFromRAM);
+        IExec->FreeVec(r->buf);
+    }
+    if (r->resp) {
+        IExec->EndDMA(r->resp, r->respLen, 0);
+        IExec->FreeVec(r->resp);
+    }
+    IExec->FreeVec(r);
+}
+
+/* Frees a request that was never queued. */
+static void discardReq(struct Req *r) {
+    if (poolPut(r)) {
+        return;
+    }
+    IExec->FreeVec(r->buf);
+    IExec->FreeVec(r->resp);
+    IExec->FreeVec(r);
+}
+
+/* Returns the descriptors of finished requests and frees finished async ones. Mutex held. */
+static void reap(void) {
+    poll();
+    struct Req **pp = &base->inFlight;
+    while (*pp) {
+        struct Req *r = *pp;
+        if (!r->done) {
+            pp = &r->next;
+            continue;
+        }
+        *pp = r->next;
+        uint16 d = r->head;
+        for (int i = 0; i < r->ndesc; i++) {
+            uint16 nx = base->nextDesc[d];
+            base->nextDesc[d] = base->freeHead;
+            base->freeHead = d;
+            base->numFree++;
+            d = nx;
+        }
+        r->ndesc = 0;
+        if (r->async) {
+            uint32 type = get32(r->resp);
+            if (type >= RESP_ERR_FIRST) {
+                base->hostErrors++;
+                base->lastHostError = type;
+                LOG(1, "fenced command failed: 0x%04lx\n", type);
+            }
+            freeReq(r);
+        }
+    }
+}
+
+/* A request of len bytes and a response of respLen bytes. */
+/* Physical address of a locked, contiguous block (it never moves). */
+static uint32 physOf(void *p, uint32 len, uint32 flags) {
+    struct DMAEntry e[1];
+    if (IExec->StartDMA(p, len, flags) != 1) {
+        return 0;
+    }
+    IExec->GetDMAList(p, len, flags, e);
+    IExec->EndDMA(p, len, flags);
+    return (uint32)e[0].PhysicalAddress;
+}
+
+/* A pooled request of class c (mutex held). */
+static struct Req *poolGet(uint32 c) {
+    struct Req *r = base->poolFree[c];
+    if (r) {
+        base->poolFree[c] = r->poolNext;
+        base->poolCount[c]--;
+    } else {
+        uint32 cap = c == 1 ? POOL_SMALL : POOL_LARGE;
+        r = IExec->AllocVecTags(sizeof(struct Req), AVT_ClearWithValue, 0, TAG_DONE);
+        uint8 *b = allocDma(cap, TRUE), *rs = allocDma(POOL_RESP, TRUE);
+        uint32 pb = b ? physOf(b, cap, DMAF_ReadFromRAM) : 0, pr = rs ? physOf(rs, POOL_RESP, 0) : 0;
+        if (r == NULL || pb == 0 || pr == 0) {
+            IExec->FreeVec(b);
+            IExec->FreeVec(rs);
+            IExec->FreeVec(r);
+            return NULL;
+        }
+        r->poolBuf = b;
+        r->poolResp = rs;
+        r->poolClass = c;
+        r->bufPhys = pb;
+        r->respPhys = pr;
+    }
+    uint8 *b = r->poolBuf, *rs = r->poolResp;
+    uint32 cl = r->poolClass, pb = r->bufPhys, pr = r->respPhys;
+    memset(r, 0, sizeof(*r));
+    r->poolBuf = r->buf = b;
+    r->poolResp = r->resp = rs;
+    r->poolClass = cl;
+    r->bufPhys = pb;
+    r->respPhys = pr;
+    return r;
+}
+
+static void poolFreeAll(void) {
+    for (int c = 1; c <= 2; c++) {
+        struct Req *r;
+        while ((r = base->poolFree[c]) != NULL) {
+            base->poolFree[c] = r->poolNext;
+            IExec->FreeVec(r->poolBuf);
+            IExec->FreeVec(r->poolResp);
+            IExec->FreeVec(r);
+        }
+        base->poolCount[c] = 0;
+    }
+}
+
+static struct Req *newReq(uint32 len, uint32 respLen) {
+    if (respLen <= POOL_RESP && len <= POOL_LARGE) {
+        struct Req *p = poolGet(len <= POOL_SMALL ? 1 : 2);
+        if (p) {
+            p->len = len;
+            p->respLen = respLen;
+            return p;
+        }
+    }
+    struct Req *r = IExec->AllocVecTags(sizeof(struct Req), AVT_ClearWithValue, 0, TAG_DONE);
+    if (r == NULL) {
+        return NULL;
+    }
+    r->len = len;
+    r->respLen = respLen;
+    r->buf = allocDma(len, len <= 65536);
+    r->resp = allocDma(respLen, TRUE);
+    if (r->buf == NULL || r->resp == NULL) {
+        if (r->buf) {
+            IExec->FreeVec(r->buf);
+        }
+        if (r->resp) {
+            IExec->FreeVec(r->resp);
+        }
+        IExec->FreeVec(r);
+        return NULL;
+    }
+    return r;
+}
+
+static int notDone(void *a) { return ((struct Req *)a)->done; }
+
+/* Queues the request (mutex held). The request buffer may be scattered; the response must be
+   one piece. */
+/* Puts a request on the ring: n buffer pieces (bufs/lens) then the one-piece response. Mutex held. */
+static int queueDescs(struct Req *r, uint32 n, const uint32 *bufs, const uint32 *lens, uint32 respPhys) {
+    uint32 need = n + 1;
+    for (reap(); base->numFree < need; reap()) {
+        wr16le(base->qnotify, 0); /* a batch may still hold its notify */
+        IExec->MutexRelease(base->mutex);
+        sleepTick();
+        IExec->MutexObtain(base->mutex);
+    }
+    uint16 head = base->freeHead, d = head, last = head;
+    for (uint32 i = 0; i < need; i++) {
+        volatile uint8 *e = base->desc + 16 * d;
+        last = d;
+        if (i < n) {
+            put64(e, (uint32)bufs[i]);
+            put32(e + 8, lens[i]);
+            put16(e + 12, DESC_F_NEXT);
+        } else {
+            put64(e, respPhys);
+            put32(e + 8, r->respLen);
+            put16(e + 12, DESC_F_WRITE);
+        }
+        d = base->nextDesc[d];
+        if (i + 1 < need) {
+            put16(e + 14, d);
+        } else {
+            put16(e + 14, 0);
+        }
+    }
+    (void)last;
+    base->freeHead = d;
+    base->numFree -= need;
+    /* keep nextDesc linking the chain, for reap() */
+    r->head = head;
+    r->ndesc = need;
+    r->done = 0;
+    r->next = base->inFlight;
+    base->inFlight = r;
+    base->slot[head] = r;
+    put16(base->avail + 4 + 2 * (base->availIdx % QSIZE), head);
+    barrier();
+    base->availIdx++;
+    put16(base->avail + 2, base->availIdx);
+    barrier();
+    if (!base->holdNotify) {
+        wr16le(base->qnotify, 0);
+    }
+    base->commands++;
+    return 1;
+}
+
+/* A pooled request: its buffers are contiguous and their addresses known. */
+static int queuePooled(struct Req *r) {
+    IExec->CacheClearE(r->buf, r->len, CACRF_ClearD);
+    IExec->CacheClearE(r->resp, r->respLen, CACRF_InvalidateD);
+    uint32 b = r->bufPhys, l = r->len;
+    return queueDescs(r, 1, &b, &l, r->respPhys);
+}
+
+static int queueReq(struct Req *r) {
+    if (r->poolClass) {
+        return queuePooled(r);
+    }
+    uint32 n = IExec->StartDMA(r->buf, r->len, DMAF_ReadFromRAM);
+    uint32 m = IExec->StartDMA(r->resp, r->respLen, 0);
+    if (n == 0 || m != 1 || n + 1 > QSIZE / 2) {
+        if (n) {
+            IExec->EndDMA(r->buf, r->len, DMAF_ReadFromRAM);
+        }
+        if (m) {
+            IExec->EndDMA(r->resp, r->respLen, 0);
+        }
+        return 0;
+    }
+    struct DMAEntry rl[1];
+    struct DMAEntry *list = IExec->AllocSysObjectTags(ASOT_DMAENTRY, ASODMAE_NumEntries, n, TAG_DONE);
+    if (list == NULL) {
+        IExec->EndDMA(r->buf, r->len, DMAF_ReadFromRAM);
+        IExec->EndDMA(r->resp, r->respLen, 0);
+        return 0;
+    }
+    IExec->GetDMAList(r->buf, r->len, DMAF_ReadFromRAM, list);
+    IExec->GetDMAList(r->resp, r->respLen, 0, rl);
+    uint32 bufs[QSIZE / 2], lens[QSIZE / 2];
+    for (uint32 i = 0; i < n; i++) {
+        bufs[i] = (uint32)list[i].PhysicalAddress;
+        lens[i] = list[i].BlockLength;
+    }
+    IExec->FreeSysObject(ASOT_DMAENTRY, list);
+    return queueDescs(r, n, bufs, lens, (uint32)rl[0].PhysicalAddress);
+}
+
+static void header(uint8 *req, uint32 type, uint32 ctx) {
+    memset(req, 0, HDR);
+    put32(req, type);
+    put32(req + 16, ctx);
+}
+
+/* Sends and waits. Mutex held on entry and exit (released while waiting). Returns the response
+   type; the response is copied to out (outLen bytes) if given. */
+static uint32 commandSync(struct Req *r, void *out, uint32 outLen) {
+    BYTE sig = IExec->AllocSignal(-1);
+    r->waiter = sig >= 0 ? IExec->FindTask(NULL) : NULL;
+    r->sigmask = sig >= 0 ? 1UL << sig : 0;
+    if (sig >= 0) {
+        IExec->SetSignal(0, r->sigmask);
+    }
+    uint32 type = 0;
+    if (queueReq(r)) {
+        IExec->MutexRelease(base->mutex);
+        waitUntil(notDone, r, r->sigmask, -1);
+        IExec->MutexObtain(base->mutex);
+        reap(); /* returns its descriptors (not freed: not async) */
+        IExec->CacheClearE(r->resp, r->respLen, CACRF_InvalidateD);
+        type = get32(r->resp);
+        if (out) {
+            memcpy(out, r->resp, outLen < r->respLen ? outLen : r->respLen);
+        }
+        if (type >= RESP_ERR_FIRST) {
+            base->hostErrors++;
+            base->lastHostError = type;
+            LOG(1, "command 0x%04lx failed: 0x%04lx\n", get32(r->buf), type);
+        }
+        freeReq(r);
+    } else {
+        LOG(1, "could not queue a request of %lu bytes\n", r->len);
+        discardReq(r);
+    }
+    if (sig >= 0) {
+        IExec->FreeSignal(sig);
+    }
+    return type;
+}
+
+/* A simple command: request of len bytes (filled by fill), answer OK_NODATA. */
+static int simpleCmd(uint8 *reqData, uint32 len) {
+    struct Req *r = newReq(len, HDR);
+    if (r == NULL) {
+        return VGPU_ERR_NOMEM;
+    }
+    memcpy(r->buf, reqData, len);
+    uint32 t = commandSync(r, NULL, 0);
+    return t == RESP_OK_NODATA ? VGPU_OK : t == 0 ? VGPU_ERR_NODEVICE : VGPU_ERR_HOST;
+}
+
+/* Queues n unfenced commands back to back with one notify; the last one signals waiter/mask
+   when answered. Returns the index of the last request queued (-1: none); *rc gets
+   VGPU_ERR_NOMEM if a request is missing or could not be queued. Mutex held. */
+static int batchQueue(struct Req **q, int n, struct Task *waiter, uint32 mask, int *rc) {
+    int last = -1;
+    *rc = VGPU_OK;
+    for (int i = 0; i < n; i++) {
+        if (q[i] == NULL) {
+            *rc = VGPU_ERR_NOMEM;
+        }
+    }
+    base->holdNotify = 1;
+    for (int i = 0; *rc == VGPU_OK && i < n; i++) {
+        if (i == n - 1 && mask) {
+            q[i]->waiter = waiter;
+            q[i]->sigmask = mask;
+        }
+        if (queueReq(q[i])) {
+            last = i;
+        } else {
+            *rc = VGPU_ERR_NOMEM;
+        }
+    }
+    base->holdNotify = 0;
+    if (last >= 0) {
+        wr16le(base->qnotify, 0);
+    }
+    return last;
+}
+
+/* Waits until the queued ones (0..last) are answered (normally all are once the last one is:
+   the host handles the control queue in order), checks the answers and uses up every request.
+   Mutex held on entry and exit (released while waiting). */
+static int batchFinish(struct Req **q, int n, int last, int rc) {
+    if (last >= 0) {
+        IExec->MutexRelease(base->mutex);
+        for (int i = 0; i <= last; i++) {
+            waitUntil(notDone, q[i], i == last ? q[i]->sigmask : 0, -1);
+        }
+        IExec->MutexObtain(base->mutex);
+        reap();
+    }
+    for (int i = 0; i < n; i++) {
+        if (q[i] == NULL) {
+            continue;
+        }
+        if (i <= last) {
+            IExec->CacheClearE(q[i]->resp, q[i]->respLen, CACRF_InvalidateD);
+            uint32 t = get32(q[i]->resp);
+            if (t != RESP_OK_NODATA) {
+                rc = VGPU_ERR_HOST;
+                base->hostErrors++;
+                base->lastHostError = t;
+                LOG(1, "command 0x%04lx failed: 0x%04lx\n", get32(q[i]->buf), t);
+            }
+            freeReq(q[i]);
+        } else {
+            discardReq(q[i]);
+        }
+    }
+    return rc;
+}
+
+/* Sends n unfenced commands back to back and waits only for the last answer. Mutex held on
+   entry and exit. Every request is used up. OK when all answered OK_NODATA; a NULL request =
+   out of memory. */
+static int commandBatch(struct Req **q, int n) {
+    BYTE sig = IExec->AllocSignal(-1);
+    uint32 mask = sig >= 0 ? 1UL << sig : 0;
+    if (mask) {
+        IExec->SetSignal(0, mask);
+    }
+    int rc;
+    uint64 tq = usNow();
+    int last = batchQueue(q, n, IExec->FindTask(NULL), mask, &rc);
+    rc = batchFinish(q, n, last, rc);
+    LOG(3, "batch: %lu us\n", (uint32)(usNow() - tq));
+    if (sig >= 0) {
+        IExec->FreeSignal(sig);
+    }
+    return rc;
+}
+
+/* A fenced command that is not waited for. */
+static int fencedCmd(uint8 *reqData, uint32 len, uint64 *fence) {
+    struct Req *r = newReq(len, HDR);
+    if (r == NULL) {
+        return VGPU_ERR_NOMEM;
+    }
+    memcpy(r->buf, reqData, len);
+    r->fence = ++base->nextFence;
+    put32(r->buf + 4, FLAG_FENCE);
+    put64(r->buf + 8, r->fence);
+    r->async = 1;
+    if (!queueReq(r)) {
+        discardReq(r);
+        return VGPU_ERR_NOMEM;
+    }
+    *fence = r->fence;
+    return VGPU_OK;
+}
+
+/* ---- device ------------------------------------------------------------------------------ */
+
+struct VCap {
+    int present;
+    uint8 bar, id;
+    uint32 offset, notifyMult, length;
+};
+
+static int resetDevice(volatile uint8 *cc) {
+    wr8(cc + CC_STATUS, 0);
+    for (int i = 0; i < 100; i++) {
+        if (rd8(cc + CC_STATUS) == 0) {
+            return 1;
+        }
+        sleepTick();
+    }
+    return 0;
+}
+
+static int setUpQueue(void) {
+    volatile uint8 *cc = base->common;
+    wr16le(cc + CC_QSELECT, 0);
+    uint16 max = rd16le(cc + CC_QSIZE);
+    if (max < QSIZE) {
+        LOG(0, "control queue too small (%lu)\n", (uint32)max);
+        return 0;
+    }
+    memset(base->ring, 0, RING_BYTES);
+    for (int i = 0; i < QSIZE; i++) {
+        base->nextDesc[i] = (uint16)((i + 1) % QSIZE);
+        base->slot[i] = NULL;
+    }
+    base->freeHead = 0;
+    base->numFree = QSIZE;
+    base->availIdx = base->lastUsed = 0;
+    put16(base->avail, base->pollMode ? 1 : 0); /* VIRTQ_AVAIL_F_NO_INTERRUPT in poll mode */
+    wr16le(cc + CC_QSIZE, QSIZE);
+    wr16le(cc + CC_QMSIX, 0xFFFF);
+    uint16 noff = rd16le(cc + CC_QNOTIFYOFF);
+    wr32le(cc + CC_QDESC, base->ringPhys + RING_DESC);
+    wr32le(cc + CC_QDESC + 4, 0);
+    wr32le(cc + CC_QDRIVER, base->ringPhys + RING_AVAIL);
+    wr32le(cc + CC_QDRIVER + 4, 0);
+    wr32le(cc + CC_QDEVICE, base->ringPhys + RING_USED);
+    wr32le(cc + CC_QDEVICE + 4, 0);
+    base->qnotify = base->notify + noff * base->notifyMult;
+    wr16le(cc + CC_QENABLE, 1);
+    return 1;
+}
+
+/* Removes contexts and resources a previous session left on the host (after a warm reboot the
+   device is still live). Mutex held. */
+static void removeLeftovers(void) {
+    uint8 req[HDR + 8];
+    uint32 n = 0, saved = base->debug;
+    base->debug = 0; /* the misses are expected */
+    for (uint32 c = 1; c <= MAX_CTX; c++) {
+        header(req, CMD_CTX_DESTROY, c);
+        if (simpleCmd(req, HDR) == VGPU_OK) {
+            n++;
+        }
+    }
+    uint32 gap = 0;
+    for (uint32 id = 1; id < BLOB_FIRST && gap < LEFTOVER_GAP; id++) {
+        header(req, CMD_RESOURCE_UNREF, 0);
+        put32(req + HDR, id);
+        put32(req + HDR + 4, 0);
+        if (simpleCmd(req, HDR + 8) == VGPU_OK) {
+            n++;
+            gap = 0;
+        } else {
+            gap++;
+        }
+    }
+    for (uint32 id = BLOB_FIRST; id < MAX_RES; id++) { /* blobs after everything they back */
+        header(req, CMD_RESOURCE_UNREF, 0);
+        put32(req + HDR, id);
+        put32(req + HDR + 4, 0);
+        if (simpleCmd(req, HDR + 8) == VGPU_OK) {
+            n++;
+        }
+    }
+    base->debug = saved;
+    base->hostErrors = 0;
+    base->lastHostError = 0;
+    base->leftovers = n;
+    LOG(1, "takeover: removed %lu leftover contexts and resources\n", n);
+}
+
+static int32 readEnvNum(CONST_STRPTR name, int32 dflt) {
+    char buf[12];
+    if (IDOS->GetVar(name, buf, sizeof(buf), GVF_GLOBAL_ONLY) > 0) {
+        int32 v = 0;
+        for (char *c = buf; *c >= '0' && *c <= '9'; c++) {
+            v = v * 10 + (*c - '0');
+        }
+        return v;
+    }
+    return dflt;
+}
+
+static int readEnvFlag(CONST_STRPTR name) {
+    char buf[8];
+    if (IDOS->GetVar(name, buf, sizeof(buf), GVF_GLOBAL_ONLY) > 0) {
+        return buf[0] - '0';
+    }
+    return -1;
+}
+
+/* The ENV:Vividus/ settings (needs DOS). */
+static void readSettings(void) {
+    int d = readEnvFlag("Vividus/Debug");
+    base->debug = d < 0 ? 0 : (uint32)d;
+    base->pollMode = readEnvFlag("Vividus/Poll") == 1;
+    base->nudge = readEnvFlag("Vividus/Nudge") != 0;
+    base->nudgeUs = (uint32)readEnvNum("Vividus/NudgeUs", 1000);
+    base->syncPresent = readEnvFlag("Vividus/SyncPresent") == 1;
+    base->noDirect = readEnvFlag("Vividus/Direct") == 0;
+}
+
+/* The settings that may change while running, read again for each new session (DOS needed). */
+static void readSessionSettings(void) {
+    if (IDOS) {
+        int d = readEnvFlag("Vividus/Debug");
+        base->debug = d < 0 ? 0 : (uint32)d;
+        base->syncPresent = readEnvFlag("Vividus/SyncPresent") == 1;
+        base->noDirect = readEnvFlag("Vividus/Direct") == 0;
+        int m = readEnvFlag("Vividus/DirectMode");
+        base->directMode = m < 0 ? 0 : m;
+        base->cacheOps = readEnvFlag("Vividus/CacheOps") == 1;
+        base->noOffscreen = readEnvFlag("Vividus/Offscreen") == 0;
+        base->noReadback = readEnvFlag("Vividus/Readback") == 0;
+        int gp = readEnvFlag("Vividus/GpuPresent");
+        base->noGpuPresent = gp == 0; /* on by default (asynchronous where the driver waits) */
+        base->syncGpuPresent = gp == 2;
+    }
+}
+
+/* Finds and starts the device. Mutex held. */
+static void addResetCallback(void);
+
+static int startDevice(void) {
+    if (base->ready) {
+        return VGPU_OK;
+    }
+    if (base->broken) {
+        return VGPU_ERR_NODEVICE;
+    }
+    base->broken = 1; /* until it works */
+    lateLibs();
+    if (IDOS) {
+        readSettings();
+    } else {
+        /* boot, before DOS: defaults; ENV: is read once DOS runs (lateLibs) */
+        base->debug = 0;
+        base->pollMode = 0;
+        base->nudge = 1;
+        base->nudgeUs = 1000;
+        base->syncPresent = 0;
+    }
+
+    struct PCIDevice *dev =
+        IPCI->FindDeviceTags(FDT_VendorID, VIRTIO_VENDOR, FDT_DeviceID, VIRTIO_GPU_ID, TAG_DONE);
+    if (dev == NULL) {
+        LOG(0, "no virtio-gpu (1af4:1050)\n");
+        return VGPU_ERR_NODEVICE;
+    }
+    base->pci = dev;
+    if (!dev->Lock(PCI_LOCK_EXCLUSIVE)) {
+        LOG(0, "the device is locked by someone else\n");
+        return VGPU_ERR_NODEVICE;
+    }
+    base->locked = 1;
+
+    struct VCap caps[CAP_MAX];
+    memset(caps, 0, sizeof(caps));
+    uint8 ptr = dev->ReadConfigByte(PCI_CAPABILITY_LIST) & 0xFC;
+    for (int i = 0; ptr != 0 && i < 48; i++) {
+        uint8 id = dev->ReadConfigByte(ptr), next = dev->ReadConfigByte(ptr + 1) & 0xFC;
+        if (id == PCI_CAPABILITYID_VENDOR) {
+            uint8 type = dev->ReadConfigByte(ptr + 3);
+            uint8 capId = dev->ReadConfigByte(ptr + 5);
+            if (type < CAP_MAX && !caps[type].present && (type != CAP_SHM || capId == 1 /* host visible */)) {
+                caps[type].present = 1;
+                caps[type].bar = dev->ReadConfigByte(ptr + 4);
+                caps[type].id = capId;
+                caps[type].offset = dev->ReadConfigLong(ptr + 8);
+                caps[type].length = dev->ReadConfigLong(ptr + 12);
+                caps[type].notifyMult = type == CAP_NOTIFY ? dev->ReadConfigLong(ptr + 16) : 0;
+            }
+        }
+        ptr = next;
+    }
+    if (!caps[CAP_COMMON].present || !caps[CAP_NOTIFY].present || !caps[CAP_ISR].present) {
+        LOG(0, "no virtio 1.x capabilities\n");
+        return VGPU_ERR_NODEVICE;
+    }
+    int bar = caps[CAP_COMMON].bar;
+    /* AmigaOS leaves the upper half of the 64-bit BAR at 0xffffffff */
+    uint32 lo = dev->ReadConfigLong(PCI_BASE_ADDRESS_0 + 4 * bar);
+    uint16 cmd = dev->ReadConfigWord(PCI_COMMAND);
+    if ((lo & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64 &&
+        dev->ReadConfigLong(PCI_BASE_ADDRESS_0 + 4 * (bar + 1)) != 0) {
+        dev->WriteConfigWord(PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
+        dev->WriteConfigLong(PCI_BASE_ADDRESS_0 + 4 * (bar + 1), 0);
+    }
+    /* 1.9: the host-visible memory BAR (QEMU hostmem=) is 64-bit too: same fix */
+    if (caps[CAP_SHM].present && caps[CAP_SHM].bar != bar && caps[CAP_SHM].bar < 5) {
+        uint32 hb = caps[CAP_SHM].bar;
+        uint32 hlo = dev->ReadConfigLong(PCI_BASE_ADDRESS_0 + 4 * hb);
+        if ((hlo & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64 &&
+            dev->ReadConfigLong(PCI_BASE_ADDRESS_0 + 4 * (hb + 1)) != 0) {
+            dev->WriteConfigWord(PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
+            dev->WriteConfigLong(PCI_BASE_ADDRESS_0 + 4 * (hb + 1), 0);
+        }
+    }
+    /* INTx stays off until our interrupt server is in and the device's pending interrupt is
+       cleared (1.5): after a warm reboot the device may still hold its line from before, and
+       the interrupt controller can still have the line unmasked from the earlier boot; with
+       no server to read the ISR the interrupt would repeat forever (seen with the display
+       driver at boot) */
+    dev->WriteConfigWord(PCI_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | 0x0400 /* INTx off */);
+    uint32 phys = dev->ReadConfigLong(PCI_BASE_ADDRESS_0 + 4 * bar) & PCI_BASE_ADDRESS_MEM_MASK;
+    struct PCIResourceRange *rr = dev->GetResourceRange(bar);
+    uint32 virt = 0;
+    if (rr != NULL) {
+        if (rr->Physical == phys) {
+            virt = rr->BaseAddress;
+        }
+        dev->FreeResourceRange(rr);
+    }
+    if (virt == 0) {
+        LOG(0, "no CPU mapping for BAR%ld at 0x%08lx\n", (int32)bar, phys);
+        return VGPU_ERR_NODEVICE;
+    }
+    volatile uint8 *win = (volatile uint8 *)virt;
+    base->common = win + caps[CAP_COMMON].offset;
+    base->notify = win + caps[CAP_NOTIFY].offset;
+    base->notifyMult = caps[CAP_NOTIFY].notifyMult;
+    base->isr = win + caps[CAP_ISR].offset;
+    base->devcfg = caps[CAP_DEVICE].present ? win + caps[CAP_DEVICE].offset : NULL;
+    base->hostmem = NULL;
+    base->hostmemSize = 0;
+    if (caps[CAP_SHM].present) {
+        uint32 hb = caps[CAP_SHM].bar;
+        uint32 hphys = dev->ReadConfigLong(PCI_BASE_ADDRESS_0 + 4 * hb) & PCI_BASE_ADDRESS_MEM_MASK;
+        struct PCIResourceRange *hr = dev->GetResourceRange(hb);
+        if (hr != NULL) {
+            if (hr->Physical == hphys && hr->Size >= caps[CAP_SHM].offset + caps[CAP_SHM].length) {
+                base->hostmem = (uint8 *)hr->BaseAddress + caps[CAP_SHM].offset;
+                base->hostmemSize = caps[CAP_SHM].length;
+            }
+            dev->FreeResourceRange(hr);
+        }
+        LOG(1, "host-visible memory: BAR%ld, %lu MB at %p\n", (int32)hb, base->hostmemSize >> 20, base->hostmem);
+    }
+    volatile uint8 *cc = base->common;
+
+    wr32le(cc + CC_DFSELECT, 0);
+    uint32 dlo = rd32le(cc + CC_DF);
+    wr32le(cc + CC_DFSELECT, 1);
+    uint32 dhi = rd32le(cc + CC_DF);
+    if (!(dlo & (1 << F_VIRGL)) || !(dhi & (1 << F_VERSION_1))) {
+        LOG(0, "no virgl (3D) on this virtio-gpu\n");
+        return VGPU_ERR_NODEVICE;
+    }
+
+    base->ring = allocDma(RING_BYTES, TRUE);
+    if (base->ring == NULL || IExec->StartDMA(base->ring, RING_BYTES, 0) != 1) {
+        return VGPU_ERR_NOMEM;
+    }
+    struct DMAEntry e;
+    IExec->GetDMAList(base->ring, RING_BYTES, 0, &e);
+    base->ringPhys = (uint32)e.PhysicalAddress;
+    base->desc = base->ring + RING_DESC;
+    base->avail = base->ring + RING_AVAIL;
+    base->used = base->ring + RING_USED;
+
+    /* Interrupts first, so the first commands can already use them. */
+    base->irqNum = dev->MapInterrupt();
+    if (!base->pollMode) {
+        base->irq.is_Node.ln_Type = NT_INTERRUPT;
+        base->irq.is_Node.ln_Pri = 0;
+        base->irq.is_Node.ln_Name = (STRPTR)LIBNAME;
+        base->irq.is_Data = base;
+        base->irq.is_Code = (VOID(*)())irqHandler;
+        base->irqAdded = IExec->AddIntServer(base->irqNum, &base->irq);
+        if (!base->irqAdded) {
+            LOG(0, "no interrupt server on %lu: polling\n", base->irqNum);
+            base->pollMode = 1;
+        }
+    }
+    rd8(base->isr); /* clears what is pending from before */
+    if (!base->pollMode) {
+        dev->WriteConfigWord(PCI_COMMAND, dev->ReadConfigWord(PCI_COMMAND) & ~0x0400 /* INTx on */);
+    }
+
+    uint8 st = rd8(cc + CC_STATUS);
+    wr32le(cc + CC_GFSELECT, 1);
+    uint32 ghi = rd32le(cc + CC_GF);
+    if (st != 0 && (st & ST_DRIVER_OK) && !(st & (ST_NEEDS_RESET | ST_FAILED)) && (ghi & (1 << F_RING_RESET))) {
+        /* Taken over from an earlier session (OS4's reboot does not reset the device): reset only
+           the control queue. A device reset can deadlock QEMU (up to 11.2 at least). */
+        wr16le(cc + CC_QSELECT, 0);
+        wr16le(cc + CC_QRESET, 1);
+        int ok = 0; /* the field reads 1 while the reset runs, 0 when it is done (QEMU: at once) */
+        for (int i = 0; i < 100 && !ok; i++) {
+            ok = rd16le(cc + CC_QRESET) == 0;
+            if (!ok) {
+                sleepTick();
+            }
+        }
+        if (!ok || !setUpQueue()) {
+            LOG(0, "queue reset failed\n");
+            return VGPU_ERR_NODEVICE;
+        }
+        rd8(base->isr);
+        wr32le(cc + CC_GFSELECT, 0); /* the features the earlier start negotiated */
+        uint32 gf = rd32le(cc + CC_GF);
+        base->edid = (gf >> F_EDID) & 1;
+        base->blob = base->hostmem && ((gf >> F_RESOURCE_BLOB) & 1);
+        base->started = 2;
+        base->ready = 1;
+        addResetCallback();
+        base->broken = 0;
+        LOG(1, "took over the live device (status 0x%02lx)\n", (uint32)st);
+        removeLeftovers();
+    } else {
+        if (st != 0) {
+            LOG(0, "device live without RING_RESET (status 0x%02lx): full reset, QEMU may hang\n", (uint32)st);
+            if (!resetDevice(cc)) {
+                return VGPU_ERR_NODEVICE;
+            }
+            base->started = 3;
+        } else {
+            base->started = 1;
+        }
+        wr8(cc + CC_STATUS, ST_ACKNOWLEDGE);
+        wr8(cc + CC_STATUS, ST_ACKNOWLEDGE | ST_DRIVER);
+        wr32le(cc + CC_GFSELECT, 0);
+        uint32 blobBit = base->hostmem ? (dlo & (1 << F_RESOURCE_BLOB)) : 0;
+        wr32le(cc + CC_GF, (1 << F_VIRGL) | (dlo & (1 << F_EDID)) | blobBit);
+        base->edid = (dlo >> F_EDID) & 1;
+        base->blob = blobBit != 0;
+        wr32le(cc + CC_GFSELECT, 1);
+        wr32le(cc + CC_GF, (1 << F_VERSION_1) | (dhi & (1 << F_RING_RESET)));
+        wr8(cc + CC_STATUS, ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK);
+        if (!(rd8(cc + CC_STATUS) & ST_FEATURES_OK) || !setUpQueue()) {
+            LOG(0, "feature negotiation failed\n");
+            return VGPU_ERR_NODEVICE;
+        }
+        rd8(base->isr);
+        wr8(cc + CC_STATUS, ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
+        base->ready = 1;
+        addResetCallback();
+        base->broken = 0;
+        LOG(1, "device started (features 0x%08lx%08lx)\n", ghi, dlo);
+    }
+
+    /* Capability sets, kept for GetCaps. */
+    uint32 ncap = base->devcfg ? rd32le(base->devcfg + 12) : 0;
+    for (uint32 i = 0; i < ncap && base->numCaps < MAX_CAPSETS; i++) {
+        uint8 req[HDR + 8], resp[HDR + 16];
+        header(req, CMD_GET_CAPSET_INFO, 0);
+        put32(req + HDR, i);
+        put32(req + HDR + 4, 0);
+        struct Req *r = newReq(HDR + 8, HDR + 16);
+        if (r == NULL) {
+            break;
+        }
+        memcpy(r->buf, req, HDR + 8);
+        if (commandSync(r, resp, sizeof(resp)) != RESP_OK_CAPSET_INFO) {
+            continue;
+        }
+        struct Capset *c = &base->caps[base->numCaps];
+        c->id = get32(resp + HDR);
+        c->version = get32(resp + HDR + 4);
+        c->size = get32(resp + HDR + 8);
+        if (c->size == 0 || c->size > 65536) {
+            continue;
+        }
+        c->data = IExec->AllocVecTags(c->size + HDR, AVT_ClearWithValue, 0, TAG_DONE);
+        r = newReq(HDR + 8, HDR + c->size);
+        if (c->data == NULL || r == NULL) {
+            break;
+        }
+        header(r->buf, CMD_GET_CAPSET, 0);
+        put32(r->buf + HDR, c->id);
+        put32(r->buf + HDR + 4, c->version);
+        if (commandSync(r, c->data, HDR + c->size) == RESP_OK_CAPSET) {
+            memcpy(c->data, c->data + HDR, c->size);
+            base->numCaps++;
+            LOG(1, "capset %lu version %lu, %lu bytes\n", c->id, c->version, c->size);
+        } else {
+            IExec->FreeVec(c->data);
+            c->data = NULL;
+        }
+    }
+    return VGPU_OK;
+}
+
+/* At expunge: leave the device live for a takeover, but make it forget our rings. */
+/* A warm reboot (ColdReboot on QEMU's AmigaOne is a software reboot) leaves the device live,
+   and commands still queued complete after it: its interrupt line would be held at the next
+   boot, before any driver of the device runs, and the interrupt repeats forever (seen with
+   the display driver). At the reboot: INTx off (PCI command bit 10) and the pending status
+   cleared, after the device has answered all requests in flight. The next start switches
+   INTx on once its interrupt server is in. (1.5) */
+static uint32 resetCallback(APTR ctx, struct ExecBase *sysBase, APTR data) {
+    /* first let the device answer everything it was given: answers arriving after the
+       reboot would be written into our ring's memory, which then belongs to someone else
+       (the display driver keeps commands in flight all the time) */
+    if (base->used) {
+        for (uint32 i = 0; i < 20000000 && get16(base->used + 2) != base->availIdx; i++) {
+        }
+    }
+    if (base->pci) {
+        base->pci->WriteConfigWord(PCI_COMMAND, base->pci->ReadConfigWord(PCI_COMMAND) | 0x0400);
+    }
+    if (base->isr) {
+        rd8(base->isr);
+    }
+    return 0;
+}
+
+static void addResetCallback(void) {
+    if (!base->resetAdded) {
+        base->resetCb.is_Node.ln_Type = NT_INTERRUPT;
+        base->resetCb.is_Node.ln_Pri = 0;
+        base->resetCb.is_Node.ln_Name = (STRPTR)LIBNAME;
+        base->resetCb.is_Data = base;
+        base->resetCb.is_Code = (VOID(*)())resetCallback;
+        base->resetAdded = IExec->AddResetCallback(&base->resetCb);
+    }
+}
+
+static void stopDevice(void) {
+    if (base->resetAdded) {
+        IExec->RemResetCallback(&base->resetCb);
+        base->resetAdded = 0;
+    }
+    if (base->ready && base->common) {
+        wr32le(base->common + CC_GFSELECT, 1);
+        if (rd32le(base->common + CC_GF) & (1 << F_RING_RESET)) {
+            wr16le(base->common + CC_QSELECT, 0);
+            wr16le(base->common + CC_QRESET, 1);
+        }
+    }
+    if (base->irqAdded) {
+        IExec->RemIntServer(base->irqNum, &base->irq);
+        base->irqAdded = 0;
+    }
+    if (base->ring) {
+        IExec->EndDMA(base->ring, RING_BYTES, 0);
+        IExec->FreeVec(base->ring);
+        base->ring = NULL;
+        base->used = NULL;
+    }
+    for (uint32 i = 0; i < base->numCaps; i++) {
+        IExec->FreeVec(base->caps[i].data);
+    }
+    base->numCaps = 0;
+    if (base->pci) {
+        if (base->locked) {
+            base->pci->Unlock();
+        }
+        IPCI->FreeDevice(base->pci);
+        base->pci = NULL;
+    }
+    base->ready = 0;
+}
+
+/* ---- objects ----------------------------------------------------------------------------- */
+
+static struct Res *findRes(struct VGPUSession *s, uint32 handle) {
+    if (handle == 0 || handle >= MAX_RES) {
+        return NULL;
+    }
+    struct Res *r = base->res[handle];
+    return r && r->session == s ? r : NULL;
+}
+
+static int ctxOwned(struct VGPUSession *s, uint32 ctx) {
+    return ctx >= 1 && ctx <= MAX_CTX && (s->contexts & (1ULL << (ctx - 1)));
+}
+
+static int fenceDone(void *a) { return base->doneFence >= *(uint64 *)a; }
+
+/* Waits for a fence (mutex NOT held). */
+static int waitFence(uint64 fence, int32 timeoutMs) {
+    if (fence == 0 || base->doneFence >= fence) {
+        return VGPU_OK;
+    }
+    if (timeoutMs == 0) {
+        poll();
+        return base->doneFence >= fence ? VGPU_OK : VGPU_ERR_BUSY;
+    }
+    BYTE sig = IExec->AllocSignal(-1);
+    int slot = -1;
+    if (sig >= 0) {
+        IExec->Disable();
+        for (int i = 0; i < MAX_WAITERS; i++) {
+            if (base->waitTask[i] == NULL) {
+                slot = i;
+                base->waitMask[i] = 1UL << sig;
+                base->waitTask[i] = IExec->FindTask(NULL);
+                break;
+            }
+        }
+        IExec->Enable();
+    }
+    int ok = waitUntil(fenceDone, &fence, slot >= 0 ? 1UL << sig : 0, timeoutMs);
+    if (slot >= 0) {
+        IExec->Disable();
+        base->waitTask[slot] = NULL;
+        IExec->Enable();
+    }
+    if (sig >= 0) {
+        IExec->FreeSignal(sig);
+    }
+    return ok ? VGPU_OK : VGPU_ERR_TIMEOUT;
+}
+
+/* Waits until a resource is idle and its read-back data is visible to the CPU. Mutex held. */
+static int resIdle(struct Res *r, int32 timeoutMs) {
+    uint64 f = r->lastFence;
+    IExec->MutexRelease(base->mutex);
+    int rc = waitFence(f, timeoutMs);
+    IExec->MutexObtain(base->mutex);
+    if (rc == VGPU_OK && r->readBack && r->backing) {
+        if (base->cacheOps) {
+            IExec->CacheClearE(r->backing, r->size, CACRF_InvalidateD);
+        }
+        r->readBack = 0;
+    }
+    return rc;
+}
+
+static struct Req *attachReq(uint32 id, struct DMAEntry *list, uint32 n) {
+    uint32 len = HDR + 8 + 16 * n;
+    struct Req *q = newReq(len, HDR);
+    if (q == NULL) {
+        return NULL;
+    }
+    header(q->buf, CMD_RESOURCE_ATTACH_BACKING, 0);
+    put32(q->buf + HDR, id);
+    put32(q->buf + HDR + 4, n);
+    for (uint32 i = 0; i < n; i++) {
+        uint8 *e = q->buf + HDR + 8 + 16 * i;
+        put64(e, (uint32)list[i].PhysicalAddress);
+        put32(e + 8, list[i].BlockLength);
+        put32(e + 12, 0);
+    }
+    return q;
+}
+
+static int attachBacking(uint32 id, struct DMAEntry *list, uint32 n) {
+    struct Req *q = attachReq(id, list, n);
+    if (q == NULL) {
+        return VGPU_ERR_NOMEM;
+    }
+    uint32 t = commandSync(q, NULL, 0);
+    return t == RESP_OK_NODATA ? VGPU_OK : VGPU_ERR_HOST;
+}
+
+/* A request holding a copy of len bytes, answered with OK_NODATA. */
+static struct Req *plainReq(const uint8 *data, uint32 len) {
+    struct Req *q = newReq(len, HDR);
+    if (q) {
+        memcpy(q->buf, data, len);
+    }
+    return q;
+}
+
+static int detachBacking(uint32 id) {
+    uint8 req[HDR + 8];
+    header(req, CMD_RESOURCE_DETACH_BACKING, 0);
+    put32(req + HDR, id);
+    put32(req + HDR + 4, 0);
+    return simpleCmd(req, HDR + 8);
+}
+
+static void unmapBlob(struct Res *r);
+static uint64 submitFenced(uint32 ctx, const uint32 *words, uint32 n);
+static int ctxAttach(uint32 ctx, uint32 id, int attach);
+
+/* 1.10: does a resource's backing lie in this blob's mapping? (see BLOB_FIRST) Mutex held. */
+static int blobInUse(struct Res *b) {
+    if (!b->blob || b->mapSize == 0) {
+        return 0;
+    }
+    uint8 *lo = base->hostmem + b->mapOffset, *hi = lo + b->mapSize;
+    for (uint32 i = 1; i < BLOB_FIRST; i++) {
+        struct Res *r = base->res[i];
+        if (r && r->backing && r->backing < hi && r->backing + r->size > lo) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void destroyRes(struct Res *r) {
+    uint8 req[HDR + 8];
+    resIdle(r, -1);
+    if (r->pview && base->pctx) { /* 1.11: its sampler view in the present context */
+        uint32 w[2] = {__builtin_bswap32((1u << 16) | (6u << 8) | 3u /* DESTROY_OBJECT, SAMPLER_VIEW, 1 word */),
+                       __builtin_bswap32(0x10000 + r->id)};
+        uint64 f = submitFenced(base->pctx, w, 2);
+        if (f) {
+            waitFence(f, 2000);
+        }
+        ctxAttach(base->pctx, r->id, 0);
+        r->pview = 0;
+    }
+    if (base->pctx && base->pBlob == r->id) {
+        ctxAttach(base->pctx, r->id, 0);
+        base->pBlob = 0;
+    }
+    if (r->mapSize) {
+        unmapBlob(r);
+    }
+    if (r->ctx) {
+        header(req, CMD_CTX_DETACH_RESOURCE, r->ctx);
+        put32(req + HDR, r->id);
+        put32(req + HDR + 4, 0);
+        simpleCmd(req, HDR + 8);
+    }
+    if (r->backing) {
+        detachBacking(r->id);
+    }
+    header(req, CMD_RESOURCE_UNREF, 0);
+    put32(req + HDR, r->id);
+    put32(req + HDR + 4, 0);
+    simpleCmd(req, HDR + 8);
+    if (r->backing) {
+        IExec->EndDMA(r->backing, r->size, 0);
+        if (!r->foreign) {
+            IExec->FreeVec(r->backing);
+        }
+    }
+    if (r->dma) {
+        IExec->FreeSysObject(ASOT_DMAENTRY, r->dma);
+    }
+    if (base->scanRes == r) {
+        base->scanRes = NULL;
+    }
+    IExec->Remove((struct Node *)&r->node);
+    base->res[r->id] = NULL;
+    base->numRes--;
+    IExec->FreeVec(r);
+}
+
+static void destroyCtx(uint32 ctx) {
+    uint8 req[HDR];
+    header(req, CMD_CTX_DESTROY, ctx);
+    simpleCmd(req, HDR);
+    base->ctxUsed &= ~(1ULL << (ctx - 1));
+}
+
+static void closeSession(struct VGPUSession *s) {
+    struct Res *r, *next;
+    for (r = (struct Res *)IExec->GetHead((struct List *)&s->resources); r != NULL; r = next) {
+        next = (struct Res *)IExec->GetSucc((struct Node *)&r->node);
+        if (!r->blob) {
+            destroyRes(r);
+        }
+    }
+    while ((r = (struct Res *)IExec->GetHead((struct List *)&s->resources)) != NULL) {
+        if (blobInUse(r)) {
+            /* another session's resource lives in it: left on the host (takeover removes it) */
+            LOG(0, "blob %lu still backs resources of another session: left on the host\n", r->id);
+            IExec->Remove((struct Node *)&r->node);
+            r->session = NULL;
+            continue;
+        }
+        destroyRes(r);
+    }
+    for (uint32 c = 1; c <= MAX_CTX; c++) {
+        if (s->contexts & (1ULL << (c - 1))) {
+            destroyCtx(c);
+        }
+    }
+    if (s->presentLock) {
+        IGraphics->UnlockBitMapFromBoard(s->presentLock, TRUE);
+    }
+    if (s->presentBm) {
+        IGraphics->FreeBitMap(s->presentBm);
+    }
+    if (s->presentRam) {
+        IExec->FreeVec(s->presentRam);
+    }
+    if (s->ptrBuf) {
+        IExec->FreeVec(s->ptrBuf);
+    }
+    if (s->offList) {
+        IExec->FreeVec(s->offList);
+    }
+    IExec->Remove((struct Node *)&s->node);
+    IExec->FreeVec(s);
+}
+
+/* ---- methods ----------------------------------------------------------------------------- */
+
+static int32 APICALL m_OpenSession(struct VividusIFace *Self, struct VGPUSession **out) {
+    *out = NULL;
+    IExec->MutexObtain(base->mutex);
+    lateLibs();
+    readSessionSettings();
+    int rc = startDevice();
+    if (rc == VGPU_OK) {
+        struct VGPUSession *s = IExec->AllocVecTags(sizeof(*s), AVT_ClearWithValue, 0, TAG_DONE);
+        if (s == NULL) {
+            rc = VGPU_ERR_NOMEM;
+        } else {
+            IExec->NewMinList(&s->resources);
+            s->owner = IExec->FindTask(NULL);
+            IExec->AddTail((struct List *)&base->sessions, (struct Node *)&s->node);
+            *out = s;
+        }
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static void presentFinish(struct VGPUSession *s);
+static void helperStopNow(void);
+static int32 presentSync(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
+                         struct RastPort *rp, int32 dx, int32 dy);
+
+static void APICALL m_CloseSession(struct VividusIFace *Self, struct VGPUSession *s) {
+    if (s == NULL) {
+        return;
+    }
+    presentFinish(s);
+    IExec->MutexObtain(base->mutex);
+    closeSession(s);
+    reap();
+    IExec->MutexRelease(base->mutex);
+    helperStopNow();
+}
+
+static int32 APICALL m_GetParam(struct VividusIFace *Self, struct VGPUSession *s, uint32 param, uint64 *value) {
+    switch (param) {
+    case VGPU_PARAM_3D_FEATURES:
+    case VGPU_PARAM_CAPSET_QUERY_FIX:
+        *value = 1;
+        return VGPU_OK;
+    case VGPU_PARAM_SUPPORTED_CAPSET_IDS: {
+        uint64 m = 0;
+        for (uint32 i = 0; i < base->numCaps; i++) {
+            m |= 1ULL << base->caps[i].id;
+        }
+        *value = m;
+        return VGPU_OK;
+    }
+    case VGPU_PARAM_RESOURCE_BLOB: /* 1.10: the real answers */
+        *value = base->blob ? 1 : 0;
+        return VGPU_OK;
+    case VGPU_PARAM_HOST_VISIBLE:
+        *value = base->blob ? base->hostmemSize : 0;
+        return VGPU_OK;
+    case VGPU_PARAM_CROSS_DEVICE:
+    case VGPU_PARAM_CONTEXT_INIT:
+        *value = 0;
+        return VGPU_OK;
+    }
+    return VGPU_ERR_INVALID;
+}
+
+static int32 APICALL m_GetCaps(struct VividusIFace *Self, struct VGPUSession *s, uint32 capset, uint32 version,
+                               APTR buffer, uint32 size, uint32 *actual) {
+    for (uint32 i = 0; i < base->numCaps; i++) {
+        struct Capset *c = &base->caps[i];
+        if (c->id == capset && version <= c->version) {
+            memcpy(buffer, c->data, size < c->size ? size : c->size);
+            if (actual) {
+                *actual = c->size;
+            }
+            return VGPU_OK;
+        }
+    }
+    return VGPU_ERR_INVALID;
+}
+
+static int32 APICALL m_CreateContext(struct VividusIFace *Self, struct VGPUSession *s, CONST_STRPTR name,
+                                     uint32 *ctxOut) {
+    IExec->MutexObtain(base->mutex);
+    uint32 ctx = 0;
+    for (uint32 c = 1; c <= MAX_CTX && ctx == 0; c++) {
+        if (!(base->ctxUsed & (1ULL << (c - 1)))) {
+            ctx = c;
+        }
+    }
+    int rc = VGPU_ERR_NOMEM;
+    if (ctx != 0) {
+        uint8 req[HDR + 72];
+        uint32 n = name ? strLen(name) : 0;
+        if (n > 63) {
+            n = 63;
+        }
+        header(req, CMD_CTX_CREATE, ctx);
+        put32(req + HDR, n);
+        put32(req + HDR + 4, 0);
+        memset(req + HDR + 8, 0, 64);
+        if (n) {
+            memcpy(req + HDR + 8, name, n);
+        }
+        rc = simpleCmd(req, HDR + 72);
+        if (rc == VGPU_OK) {
+            base->ctxUsed |= 1ULL << (ctx - 1);
+            s->contexts |= 1ULL << (ctx - 1);
+            *ctxOut = ctx;
+        }
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static int32 APICALL m_DestroyContext(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx) {
+    IExec->MutexObtain(base->mutex);
+    int rc = VGPU_ERR_INVALID;
+    if (ctxOwned(s, ctx)) {
+        /* detach this session's resources from it first */
+        for (struct MinNode *n = s->resources.mlh_Head; n->mln_Succ; n = n->mln_Succ) {
+            struct Res *r = (struct Res *)n;
+            if (r->ctx == ctx) {
+                uint8 req[HDR + 8];
+                resIdle(r, -1);
+                header(req, CMD_CTX_DETACH_RESOURCE, ctx);
+                put32(req + HDR, r->id);
+                put32(req + HDR + 4, 0);
+                simpleCmd(req, HDR + 8);
+                r->ctx = 0;
+            }
+        }
+        destroyCtx(ctx);
+        s->contexts &= ~(1ULL << (ctx - 1));
+        rc = VGPU_OK;
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+/* A resource with its own backing of p->size bytes, or (1.5) with the caller's memory as
+   backing (mem != NULL, memSize bytes). */
+static int32 createRes(struct VGPUSession *s, uint32 ctx, const struct VGPUResourceParams *p, APTR mem,
+                       uint32 memSize, uint32 *handle) {
+    IExec->MutexObtain(base->mutex);
+    int rc = VGPU_ERR_INVALID;
+    struct Res *r = NULL;
+    uint32 id = 0;
+    if (ctx != 0 && !ctxOwned(s, ctx)) {
+        goto out;
+    }
+    for (uint32 i = 1; i < BLOB_FIRST && id == 0; i++) { /* lowest free: keeps ids dense (takeover) */
+        if (base->res[i] == NULL) {
+            id = i;
+        }
+    }
+    rc = VGPU_ERR_NOMEM;
+    if (id == 0 || (r = IExec->AllocVecTags(sizeof(*r), AVT_ClearWithValue, 0, TAG_DONE)) == NULL) {
+        goto out;
+    }
+    r->id = id;
+    r->session = s;
+    r->p = *p;
+    uint8 req[HDR + 48];
+    header(req, CMD_RESOURCE_CREATE_3D, 0);
+    const uint32 w[12] = {id, p->target, p->format, p->bind, p->width, p->height, p->depth, p->arraySize,
+                          p->lastLevel, p->nrSamples, p->flags, 0};
+    for (int i = 0; i < 12; i++) {
+        put32(req + HDR + 4 * i, w[i]);
+    }
+    if ((rc = simpleCmd(req, HDR + 48)) != VGPU_OK) {
+        IExec->FreeVec(r);
+        goto out;
+    }
+    base->res[id] = r;
+    base->numRes++;
+    IExec->AddTail((struct List *)&s->resources, (struct Node *)&r->node);
+    if (mem || p->size) {
+        r->size = mem ? memSize : p->size;
+        r->foreign = mem != NULL;
+        r->backing = mem ? mem
+                         : IExec->AllocVecTags(p->size, AVT_Type, MEMF_SHARED, AVT_Lock, TRUE, AVT_Alignment, 4096,
+                                               AVT_ClearWithValue, 0, TAG_DONE);
+        r->ndma = r->backing ? IExec->StartDMA(r->backing, r->size, 0) : 0;
+        if (r->ndma) {
+            r->dma = IExec->AllocSysObjectTags(ASOT_DMAENTRY, ASODMAE_NumEntries, r->ndma, TAG_DONE);
+        }
+        if (r->dma == NULL) {
+            if (r->ndma) {
+                IExec->EndDMA(r->backing, r->size, 0);
+            }
+            if (r->backing && !r->foreign) {
+                IExec->FreeVec(r->backing);
+            }
+            r->backing = NULL;
+            destroyRes(r);
+            rc = VGPU_ERR_NOMEM;
+            goto out;
+        }
+        IExec->GetDMAList(r->backing, r->size, 0, r->dma);
+        if ((rc = attachBacking(id, r->dma, r->ndma)) != VGPU_OK) {
+            destroyRes(r);
+            goto out;
+        }
+    }
+    if (ctx != 0) {
+        header(req, CMD_CTX_ATTACH_RESOURCE, ctx);
+        put32(req + HDR, id);
+        put32(req + HDR + 4, 0);
+        if ((rc = simpleCmd(req, HDR + 8)) != VGPU_OK) {
+            destroyRes(r);
+            goto out;
+        }
+        r->ctx = ctx;
+    }
+    *handle = id;
+    rc = VGPU_OK;
+out:
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static int32 APICALL m_CreateResource(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx,
+                                      const struct VGPUResourceParams *p, uint32 *handle) {
+    return createRes(s, ctx, p, NULL, 0, handle);
+}
+
+static int32 APICALL m_CreateResourceOn(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx,
+                                        const struct VGPUResourceParams *p, APTR memory, uint32 size,
+                                        uint32 *handle) {
+    if (memory == NULL || size == 0) {
+        return VGPU_ERR_INVALID;
+    }
+    return createRes(s, ctx, p, memory, size, handle);
+}
+
+static int32 APICALL m_SetScanout(struct VividusIFace *Self, struct VGPUSession *s, uint32 scanout, uint32 handle,
+                                  const struct VGPUBox *box) {
+    IExec->MutexObtain(base->mutex);
+    int rc = VGPU_ERR_INVALID;
+    if (handle == 0 || (handle < MAX_RES && base->res[handle] && base->res[handle]->session == s)) {
+        uint8 req[HDR + 24];
+        header(req, CMD_SET_SCANOUT, 0);
+        put32(req + HDR, handle ? box->x : 0);
+        put32(req + HDR + 4, handle ? box->y : 0);
+        put32(req + HDR + 8, handle ? box->w : 0);
+        put32(req + HDR + 12, handle ? box->h : 0);
+        put32(req + HDR + 16, scanout);
+        put32(req + HDR + 20, handle);
+        rc = simpleCmd(req, HDR + 24);
+        if (rc == VGPU_OK && scanout == 0) {
+            base->scanRes = handle ? base->res[handle] : NULL;
+        }
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static int32 APICALL m_FlushResource(struct VividusIFace *Self, struct VGPUSession *s, uint32 handle,
+                                     const struct VGPUBox *box) {
+    IExec->MutexObtain(base->mutex);
+    int rc = VGPU_ERR_INVALID;
+    if (handle < MAX_RES && base->res[handle] && base->res[handle]->session == s) {
+        uint8 req[HDR + 24];
+        header(req, CMD_RESOURCE_FLUSH, 0);
+        put32(req + HDR, box->x);
+        put32(req + HDR + 4, box->y);
+        put32(req + HDR + 8, box->w);
+        put32(req + HDR + 12, box->h);
+        put32(req + HDR + 16, handle);
+        put32(req + HDR + 20, 0);
+        rc = simpleCmd(req, HDR + 24);
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+/* 1.13: the same, not waited for (the board flushes every update: the wait spun and then
+   slept on the timer for each one); task notify gets sigmask when the host has answered */
+static int32 APICALL m_FlushResourceAsync(struct VividusIFace *Self, struct VGPUSession *s, uint32 handle,
+                                          const struct VGPUBox *box, struct Task *notify, uint32 sigmask) {
+    IExec->MutexObtain(base->mutex);
+    int rc = VGPU_ERR_INVALID;
+    struct Res *res = handle < MAX_RES ? base->res[handle] : NULL;
+    if (res && res->session == s) {
+        rc = VGPU_ERR_NOMEM;
+        struct Req *r = newReq(HDR + 24, HDR);
+        if (r) {
+            header(r->buf, CMD_RESOURCE_FLUSH, 0);
+            put32(r->buf + HDR, box->x);
+            put32(r->buf + HDR + 4, box->y);
+            put32(r->buf + HDR + 8, box->w);
+            put32(r->buf + HDR + 12, box->h);
+            put32(r->buf + HDR + 16, handle);
+            put32(r->buf + HDR + 20, 0);
+            /* not fenced: a fence makes QEMU create a GL fence (the host's GL flushes and syncs
+               for it), which cost GL programs about 8% at one flush per display frame; the
+               answer comes when the flush has been done */
+            r->async = 1;
+            r->waiter = notify; /* signalled by processUsed when the answer comes */
+            r->sigmask = notify ? sigmask : 0;
+            if (queueReq(r)) {
+                rc = VGPU_OK;
+            } else {
+                discardReq(r);
+            }
+        }
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static struct VGPUDisplayShare *APICALL m_GetDisplayShare(struct VividusIFace *Self) { return &base->share; }
+
+/* ---- 1.9 (experimental): blob buffers in the host's GPU-visible memory -------------------
+   With QEMU's blob=true,hostmem=N the device offers RESOURCE_BLOB and a host-visible memory
+   region (virtio shared memory region 1, a 64-bit BAR). A HOST3D blob is a buffer the host
+   GL keeps mappable (persistent, coherent); RESOURCE_MAP_BLOB puts it into that region at an
+   offset we choose, where the CPU reads and writes it directly: no transfers. Made like
+   Mesa's virgl winsys on Linux: a PIPE_RESOURCE_CREATE with the blob id in the context's
+   command stream, then RESOURCE_CREATE_BLOB(HOST3D, MAPPABLE, blob id). */
+
+/* a free, page-aligned range of the host-visible memory (offset), 0xffffffff if none. Mutex held. */
+static uint32 mapAlloc(uint32 size) {
+    uint32 at = 0;
+    for (uint32 i = 0; i <= base->mapsUsed; i++) {
+        uint32 end = i < base->mapsUsed ? base->maps[i].off : base->hostmemSize;
+        if (end >= at && end - at >= size) {
+            if (base->mapsUsed >= sizeof(base->maps) / sizeof(base->maps[0])) {
+                return 0xffffffff;
+            }
+            for (uint32 j = base->mapsUsed; j > i; j--) {
+                base->maps[j] = base->maps[j - 1];
+            }
+            base->maps[i].off = at;
+            base->maps[i].size = size;
+            base->mapsUsed++;
+            return at;
+        }
+        if (i < base->mapsUsed) {
+            at = (base->maps[i].off + base->maps[i].size + 4095) & ~4095U;
+        }
+    }
+    return 0xffffffff;
+}
+
+static void mapFree(uint32 off) {
+    for (uint32 i = 0; i < base->mapsUsed; i++) {
+        if (base->maps[i].off == off) {
+            for (uint32 j = i; j + 1 < base->mapsUsed; j++) {
+                base->maps[j] = base->maps[j + 1];
+            }
+            base->mapsUsed--;
+            return;
+        }
+    }
+}
+
+/* Mutex held. */
+static void unmapBlob(struct Res *r) {
+    uint8 req[HDR + 8];
+    header(req, CMD_RESOURCE_UNMAP_BLOB, 0);
+    put32(req + HDR, r->id);
+    put32(req + HDR + 4, 0);
+    simpleCmd(req, HDR + 8);
+    mapFree(r->mapOffset);
+    r->mapSize = 0;
+}
+
+static int32 APICALL m_CreateBlobBuffer(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx, uint32 size,
+                                        uint32 bind, uint32 flags, uint32 *handle) {
+    IExec->MutexObtain(base->mutex);
+    int rc = VGPU_ERR_INVALID;
+    struct Res *r = NULL;
+    uint32 id = 0;
+    if (!base->blob || size == 0 || ctx == 0 || !ctxOwned(s, ctx)) {
+        goto out;
+    }
+    size = (size + 4095) & ~4095U;
+    for (uint32 i = BLOB_FIRST; i < MAX_RES && id == 0; i++) {
+        if (base->res[i] == NULL) {
+            id = i;
+        }
+    }
+    rc = VGPU_ERR_NOMEM;
+    if (id == 0 || (r = IExec->AllocVecTags(sizeof(*r), AVT_ClearWithValue, 0, TAG_DONE)) == NULL) {
+        goto out;
+    }
+    uint32 blobId = ++base->nextBlobId;
+    /* the context makes the buffer (PIPE_BUFFER, R8, width = size) under the blob id */
+    uint8 req[HDR + 8 + 48];
+    header(req, CMD_SUBMIT_3D, ctx);
+    put32(req + HDR, 48);
+    put32(req + HDR + 4, 0);
+    const uint32 w[12] = {48 /* VIRGL_CCMD_PIPE_RESOURCE_CREATE */ | (11 << 16), 0 /* PIPE_BUFFER */, 64 /* R8 */,
+                          bind, size, 1, 1, 1, 0, 0, flags, blobId};
+    for (int i = 0; i < 12; i++) {
+        put32(req + HDR + 8 + 4 * i, w[i]);
+    }
+    if ((rc = simpleCmd(req, HDR + 8 + 48)) != VGPU_OK) {
+        LOG(1, "blob: the context did not take the buffer (%ld)\n", (int32)rc);
+        IExec->FreeVec(r);
+        goto out;
+    }
+    uint8 cb[HDR + 32];
+    header(cb, CMD_RESOURCE_CREATE_BLOB, ctx);
+    put32(cb + HDR, id);
+    put32(cb + HDR + 4, 2 /* BLOB_MEM_HOST3D */);
+    put32(cb + HDR + 8, 1 /* BLOB_FLAG_USE_MAPPABLE */);
+    put32(cb + HDR + 12, 0 /* no guest pages */);
+    put64(cb + HDR + 16, blobId);
+    put64(cb + HDR + 24, size);
+    if ((rc = simpleCmd(cb, HDR + 32)) != VGPU_OK) {
+        LOG(1, "blob: RESOURCE_CREATE_BLOB failed (%ld)\n", (int32)rc);
+        IExec->FreeVec(r);
+        goto out;
+    }
+    r->id = id;
+    r->session = s;
+    r->blob = 1;
+    r->size = size;
+    r->p.target = 0;
+    r->p.format = 64;
+    r->p.bind = bind;
+    r->p.width = size;
+    r->p.height = r->p.depth = r->p.arraySize = 1;
+    r->p.flags = flags;
+    base->res[id] = r;
+    base->numRes++;
+    IExec->AddTail((struct List *)&s->resources, (struct Node *)&r->node);
+    header(req, CMD_CTX_ATTACH_RESOURCE, ctx);
+    put32(req + HDR, id);
+    put32(req + HDR + 4, 0);
+    if ((rc = simpleCmd(req, HDR + 8)) != VGPU_OK) {
+        destroyRes(r);
+        goto out;
+    }
+    r->ctx = ctx;
+    *handle = id;
+    rc = VGPU_OK;
+out:
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static APTR APICALL m_MapBlob(struct VividusIFace *Self, struct VGPUSession *s, uint32 handle, uint32 *mapInfo) {
+    IExec->MutexObtain(base->mutex);
+    APTR addr = NULL;
+    struct Res *r = findRes(s, handle);
+    if (r == NULL || !r->blob || base->hostmem == NULL) {
+        goto out;
+    }
+    if (r->mapSize == 0) {
+        uint32 off = mapAlloc(r->size);
+        if (off == 0xffffffff) {
+            LOG(1, "blob: no room in the host-visible memory for %lu bytes\n", r->size);
+            goto out;
+        }
+        uint8 req[HDR + 16];
+        header(req, CMD_RESOURCE_MAP_BLOB, 0);
+        put32(req + HDR, r->id);
+        put32(req + HDR + 4, 0);
+        put64(req + HDR + 8, off);
+        struct Req *q = newReq(HDR + 16, HDR + 8);
+        uint8 resp[HDR + 8];
+        if (q == NULL) {
+            mapFree(off);
+            goto out;
+        }
+        memcpy(q->buf, req, HDR + 16);
+        uint32 t = commandSync(q, resp, sizeof(resp));
+        if (t != RESP_OK_MAP_INFO) {
+            LOG(1, "blob: RESOURCE_MAP_BLOB answered 0x%04lx\n", t);
+            mapFree(off);
+            goto out;
+        }
+        r->mapOffset = off;
+        r->mapSize = r->size;
+        r->mapInfo = get32(resp + HDR);
+    }
+    if (mapInfo) {
+        *mapInfo = r->mapInfo;
+    }
+    addr = base->hostmem + r->mapOffset;
+out:
+    IExec->MutexRelease(base->mutex);
+    return addr;
+}
+
+static int32 APICALL m_UnmapBlob(struct VividusIFace *Self, struct VGPUSession *s, uint32 handle) {
+    IExec->MutexObtain(base->mutex);
+    int32 rc = VGPU_ERR_INVALID;
+    struct Res *r = findRes(s, handle);
+    if (r && r->blob && r->mapSize) {
+        if (blobInUse(r)) {
+            LOG(1, "UnmapBlob: blob %lu still backs resources: destroy them first\n", r->id);
+            rc = VGPU_ERR_BUSY;
+        } else {
+            unmapBlob(r);
+            rc = VGPU_OK;
+        }
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static int32 APICALL m_GetDisplay(struct VividusIFace *Self, struct VGPUSession *s, uint32 scanout,
+                                  struct VGPUDisplay *d) {
+    memset(d, 0, sizeof(*d));
+    if (scanout >= 16) {
+        return VGPU_ERR_INVALID;
+    }
+    IExec->MutexObtain(base->mutex);
+    int rc = VGPU_ERR_NOMEM;
+    uint8 req[HDR + 8];
+    /* 16 scanouts x (rect 16 + enabled 4 + flags 4) after the header */
+    struct Req *r = newReq(HDR, HDR + 16 * 24);
+    if (r) {
+        header(r->buf, CMD_GET_DISPLAY_INFO, 0);
+        uint8 resp[HDR + 16 * 24];
+        uint32 t = commandSync(r, resp, sizeof(resp));
+        rc = t == RESP_OK_DISPLAY_INFO ? VGPU_OK : t == 0 ? VGPU_ERR_NODEVICE : VGPU_ERR_HOST;
+        if (rc == VGPU_OK) {
+            const uint8 *m = resp + HDR + 24 * scanout;
+            d->width = get32(m + 8);
+            d->height = get32(m + 12);
+            d->enabled = get32(m + 16);
+        }
+    }
+    if (rc == VGPU_OK && base->edid) {
+        /* answer: header, size, padding, 1024 bytes of EDID */
+        struct Req *e = newReq(HDR + 8, HDR + 8 + 1024);
+        if (e) {
+            header(req, CMD_GET_EDID, 0);
+            put32(req + HDR, scanout);
+            put32(req + HDR + 4, 0);
+            memcpy(e->buf, req, HDR + 8);
+            static uint8 resp[HDR + 8 + 1024]; /* mutex held */
+            if (commandSync(e, resp, sizeof(resp)) == RESP_OK_EDID) {
+                uint32 n = get32(resp + HDR);
+                d->edidSize = n > 1024 ? 1024 : n;
+                memcpy(d->edid, resp + HDR + 8, d->edidSize);
+            }
+        }
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static int32 APICALL m_DestroyResource(struct VividusIFace *Self, struct VGPUSession *s, uint32 handle) {
+    IExec->MutexObtain(base->mutex);
+    struct Res *r = findRes(s, handle);
+    int32 rc = r ? VGPU_OK : VGPU_ERR_INVALID;
+    if (r && blobInUse(r)) {
+        LOG(1, "DestroyResource: blob %lu still backs resources: destroy them first\n", r->id);
+        rc = VGPU_ERR_BUSY;
+    } else if (r) {
+        destroyRes(r);
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static APTR APICALL m_MapResource(struct VividusIFace *Self, struct VGPUSession *s, uint32 handle) {
+    IExec->MutexObtain(base->mutex);
+    struct Res *r = findRes(s, handle);
+    APTR p = r ? r->backing : NULL;
+    IExec->MutexRelease(base->mutex);
+    return p;
+}
+
+static int32 APICALL m_ResourceInfo(struct VividusIFace *Self, struct VGPUSession *s, uint32 handle,
+                                    struct VGPUResourceInfo *info) {
+    IExec->MutexObtain(base->mutex);
+    struct Res *r = findRes(s, handle);
+    if (r) {
+        info->handle = r->id;
+        info->size = r->size;
+        info->backing = r->backing;
+    }
+    IExec->MutexRelease(base->mutex);
+    return r ? VGPU_OK : VGPU_ERR_INVALID;
+}
+
+static int32 APICALL m_Submit(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx, const uint32 *words,
+                              uint32 numWords, const uint32 *handles, uint32 numHandles, uint64 *fenceOut) {
+    IExec->MutexObtain(base->mutex);
+    int rc = VGPU_ERR_INVALID;
+    if (!ctxOwned(s, ctx)) {
+        goto out;
+    }
+    rc = VGPU_ERR_NOMEM;
+    uint32 len = HDR + 8 + 4 * numWords;
+    struct Req *q = newReq(len, HDR);
+    if (q == NULL) {
+        goto out;
+    }
+    header(q->buf, CMD_SUBMIT_3D, ctx);
+    put32(q->buf + HDR, 4 * numWords);
+    put32(q->buf + HDR + 4, 0);
+    memcpy(q->buf + HDR + 8, words, 4 * numWords); /* already little-endian */
+    q->fence = ++base->nextFence;
+    put32(q->buf + 4, FLAG_FENCE);
+    put64(q->buf + 8, q->fence);
+    q->async = 1;
+    if (!queueReq(q)) {
+        discardReq(q);
+        goto out;
+    }
+    for (uint32 i = 0; i < numHandles; i++) {
+        struct Res *r = findRes(s, handles[i]);
+        if (r) {
+            r->lastFence = q->fence;
+        }
+    }
+    if (fenceOut) {
+        *fenceOut = q->fence;
+    }
+    rc = VGPU_OK;
+out:
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static int transfer(struct VGPUSession *s, uint32 type, uint32 ctx, uint32 handle, const struct VGPUBox *box,
+                    uint32 level, uint32 stride, uint32 layerStride, uint32 offset) {
+    IExec->MutexObtain(base->mutex);
+    int rc = VGPU_ERR_INVALID;
+    struct Res *r = findRes(s, handle);
+    if (r == NULL || r->backing == NULL || (ctx != 0 && !ctxOwned(s, ctx))) {
+        goto out;
+    }
+    /* (with CacheOps) write back what the CPU wrote (to host) / drop stale lines before the
+       device writes (from host): only the bytes the box covers, the whole backing when the
+       stride is not given */
+    uint32 from = 0, len = r->size;
+    if (stride && box->h && offset < r->size) {
+        uint64 span = (uint64)(box->d > 1 ? box->d - 1 : 0) * layerStride + (uint64)box->h * stride;
+        from = offset;
+        len = span < r->size - offset ? (uint32)span : r->size - offset;
+    }
+    if (base->cacheOps) {
+        IExec->CacheClearE(r->backing + from, len, CACRF_ClearD);
+    }
+    uint8 req[HDR + 48];
+    header(req, type, ctx);
+    const uint32 b[6] = {box->x, box->y, box->z, box->w, box->h, box->d};
+    for (int i = 0; i < 6; i++) {
+        put32(req + HDR + 4 * i, b[i]);
+    }
+    put64(req + HDR + 24, offset);
+    put32(req + HDR + 32, r->id);
+    put32(req + HDR + 36, level);
+    put32(req + HDR + 40, stride);
+    put32(req + HDR + 44, layerStride);
+    uint64 f = 0;
+    rc = fencedCmd(req, HDR + 48, &f);
+    if (rc == VGPU_OK) {
+        r->lastFence = f;
+        if (type == CMD_TRANSFER_FROM_HOST_3D) {
+            r->readBack = 1;
+        }
+    }
+out:
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static int32 APICALL m_TransferToHost(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx,
+                                      uint32 handle, const struct VGPUBox *box, uint32 level, uint32 stride,
+                                      uint32 layerStride, uint32 offset) {
+    return transfer(s, CMD_TRANSFER_TO_HOST_3D, ctx, handle, box, level, stride, layerStride, offset);
+}
+
+static int32 APICALL m_TransferFromHost(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx,
+                                        uint32 handle, const struct VGPUBox *box, uint32 level, uint32 stride,
+                                        uint32 layerStride, uint32 offset) {
+    return transfer(s, CMD_TRANSFER_FROM_HOST_3D, ctx, handle, box, level, stride, layerStride, offset);
+}
+
+static int32 APICALL m_Wait(struct VividusIFace *Self, struct VGPUSession *s, uint32 handle, int32 timeoutMs) {
+    IExec->MutexObtain(base->mutex);
+    struct Res *r = findRes(s, handle);
+    /* fast path (Mesa asks "busy?" once per draw): the resource's last fence is known to be done
+       and there is no read-back to make visible, so neither the device nor the queue needs a look */
+    if (r && (r->lastFence == 0 || base->doneFence >= r->lastFence) && !(r->readBack && r->backing)) {
+        IExec->MutexRelease(base->mutex);
+        return VGPU_OK;
+    }
+    int rc = r ? resIdle(r, timeoutMs) : VGPU_ERR_INVALID;
+    reap();
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+static int32 APICALL m_WaitFence(struct VividusIFace *Self, struct VGPUSession *s, uint64 fence,
+                                 int32 timeoutMs) {
+    int rc = waitFence(fence, timeoutMs);
+    IExec->MutexObtain(base->mutex);
+    reap();
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+/* virgl format with the same bytes as an AmigaOS pixel format (see the probe, stage 4) */
+static uint32 virglFormatOf(uint32 pixf) {
+    switch (pixf) {
+    case PIXF_B8G8R8A8: return 1;  /* B8G8R8A8_UNORM */
+    case PIXF_A8R8G8B8: return 3;  /* A8R8G8B8_UNORM */
+    case PIXF_R5G6B5PC: return 7;  /* B5G6R5_UNORM */
+    case PIXF_R8G8B8A8: return 67; /* R8G8B8A8_UNORM */
+    case PIXF_A8B8G8R8: return 121; /* A8B8G8R8_UNORM */
+    }
+    return 0;
+}
+
+/* Makes sure the session's present bitmap (a friend of dbm, locked to the board) or, where the
+   board cannot lock one, its RAM copy holds at least bw x bh (it only grows). Mutex held. */
+static int presentAlloc(struct VGPUSession *s, struct BitMap *dbm, uint32 pixf, uint32 bw, uint32 bh) {
+    int ram = s->presentRam != NULL; /* this session already found the board path missing */
+    if ((s->presentBm == NULL && s->presentRam == NULL) || s->presentW < bw || s->presentH < bh) {
+        if (s->presentLock) {
+            IGraphics->UnlockBitMapFromBoard(s->presentLock, TRUE);
+            s->presentLock = NULL;
+        }
+        if (s->presentBm) {
+            IGraphics->FreeBitMap(s->presentBm);
+            s->presentBm = NULL;
+        }
+        if (s->presentRam) {
+            IExec->FreeVec(s->presentRam);
+            s->presentRam = NULL;
+        }
+        uint32 w = bw > s->presentW ? bw : s->presentW;
+        uint32 h = bh > s->presentH ? bh : s->presentH;
+        APTR addr = NULL;
+        uint32 bpr = 0, lpf = 0;
+        if (!ram) {
+            s->presentBm = IGraphics->AllocBitMapTags(w, h, IGraphics->GetBitMapAttr(dbm, BMA_DEPTH),
+                                                      BMATags_Friend, dbm, BMATags_Displayable, TRUE, TAG_DONE);
+            if (s->presentBm) {
+                s->presentLock = IGraphics->LockBitMapToBoardTags(s->presentBm, 0, LBM_BaseAddress, &addr,
+                                                                  LBM_BytesPerRow, &bpr, LBM_PixelFormat, &lpf,
+                                                                  TAG_DONE);
+                if (s->presentLock == NULL) {
+                    IGraphics->FreeBitMap(s->presentBm);
+                    s->presentBm = NULL;
+                } else {
+                    /* the board's memory may be system RAM (vividus.chip), where the CPU
+                       address is not the physical one: the DMA address comes from StartDMA
+                       then. Video memory on a PCI card (sm501, Radeon) is mapped 1:1. */
+                    uint32 p = physOf(addr, bpr * h, 0);
+                    if (p) {
+                        addr = (APTR)p;
+                    }
+                }
+            }
+        }
+        if (s->presentBm == NULL) {
+            /* no bitmap locked to the board (some board drivers cannot): through RAM */
+            uint32 bpp = IGraphics->GetBitMapAttr(dbm, BMA_BYTESPERPIXEL);
+            bpr = (w * bpp + 15) & ~15U;
+            s->presentRam = IExec->AllocVecTags(bpr * h, AVT_Type, MEMF_SHARED, AVT_Lock, TRUE,
+                                                AVT_Contiguous, TRUE, AVT_Alignment, 4096, TAG_DONE);
+            addr = s->presentRam ? (APTR)physOf(s->presentRam, bpr * h, 0) : NULL;
+            if (addr == NULL) {
+                if (s->presentRam) {
+                    IExec->FreeVec(s->presentRam);
+                    s->presentRam = NULL;
+                }
+                s->presentW = s->presentH = 0;
+                return VGPU_ERR_NOMEM;
+            }
+            if (!ram) {
+                LOG(1, "present: no bitmap locked to the board on this screen (pixel format %lu): presenting through RAM\n",
+                    pixf);
+            }
+        }
+        s->presentW = w;
+        s->presentH = h;
+        s->presentAddr = (uint32)addr;
+        s->presentBpr = bpr;
+    }
+    return VGPU_OK;
+}
+
+/* Builds the commands of a present (mutex held): the resource's backing is swapped for the
+   present bitmap's video memory for one transfer (video memory is mapped 1:1 on AmigaOne: CPU
+   address = PCI address). No waiting for the resource's fences: the host handles the queue in
+   order, so drawing submitted earlier comes first, and the readback makes the host GPU finish it.
+   The bitmap is allocated (and locked to the board) here, and only grows. */
+static int presentBuild(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
+                        struct RastPort *rp, struct Req **q, int *nOut) {
+    *nOut = 0;
+    struct Res *r = findRes(s, handle);
+    if (r == NULL || rp == NULL || rp->BitMap == NULL || box->w == 0 || box->h == 0) {
+        return VGPU_ERR_INVALID;
+    }
+    struct BitMap *dbm = rp->BitMap;
+    uint32 pixf = IGraphics->GetBitMapAttr(dbm, BMA_PIXELFORMAT);
+    if (virglFormatOf(pixf) != r->p.format) {
+        return VGPU_ERR_FORMAT;
+    }
+    int arc = presentAlloc(s, dbm, pixf, box->w, box->h);
+    if (arc != VGPU_OK) {
+        return arc;
+    }
+    s->presentPixf = pixf;
+    uint32 bpr = s->presentBpr;
+    struct DMAEntry vram = {(APTR)s->presentAddr, bpr * box->h};
+    int n = 0;
+    uint8 req[HDR + 48];
+    if (r->backing) {
+        header(req, CMD_RESOURCE_DETACH_BACKING, 0);
+        put32(req + HDR, r->id);
+        put32(req + HDR + 4, 0);
+        q[n++] = plainReq(req, HDR + 8);
+    }
+    q[n++] = attachReq(r->id, &vram, 1);
+    header(req, CMD_TRANSFER_FROM_HOST_3D, ctx);
+    const uint32 b[6] = {box->x, box->y, 0, box->w, box->h, 1};
+    for (int i = 0; i < 6; i++) {
+        put32(req + HDR + 4 * i, b[i]);
+    }
+    put64(req + HDR + 24, 0);
+    put32(req + HDR + 32, r->id);
+    put32(req + HDR + 36, 0);
+    put32(req + HDR + 40, bpr);
+    put32(req + HDR + 44, 0);
+    q[n++] = plainReq(req, HDR + 48);
+    header(req, CMD_RESOURCE_DETACH_BACKING, 0);
+    put32(req + HDR, r->id);
+    put32(req + HDR + 4, 0);
+    q[n++] = plainReq(req, HDR + 8);
+    if (r->backing) {
+        q[n++] = attachReq(r->id, r->dma, r->ndma);
+    }
+    *nOut = n;
+    return VGPU_OK;
+}
+
+/* Puts a present the host has finished on the RastPort: a blit from the bitmap locked to the
+   board, or (1.4) a WritePixelArray from the RAM copy, in the screen's own pixel format. */
+static void putTransfer(uint8 *req, uint32 type, uint32 ctx, uint32 id, uint32 x, uint32 y, uint32 w, uint32 h,
+                        uint64 offset, uint32 stride);
+
+/* 1.6: the present by task me has ended (share.presenting); 1.7: wakes the display driver
+   if its update waits for that. */
+static void presentingDone(struct Task *me) {
+    if (base->share.presenting != me) {
+        return;
+    }
+    base->share.presenting = NULL;
+    struct Task *t = base->share.driverTask;
+    if (base->share.driverWaiting && t) {
+        base->share.driverWaiting = 0;
+        IExec->Signal(t, base->share.driverSignal);
+    }
+}
+
+/* 1.7: adds a rectangle of scanout 0 (inclusive, clipped) to what the display driver shows
+   with its next update (VGPUDisplayShare.dirty). */
+static void shareDirty(int32 x0, int32 y0, int32 x1, int32 y1) {
+    if (x0 > x1 || y0 > y1) {
+        return;
+    }
+    volatile WORD *d = base->share.dirty;
+    IExec->Forbid();
+    if (d[2] < d[0]) {
+        d[0] = x0, d[1] = y0, d[2] = x1, d[3] = y1;
+    } else {
+        d[0] = x0 < d[0] ? x0 : d[0];
+        d[1] = y0 < d[1] ? y0 : d[1];
+        d[2] = x1 > d[2] ? x1 : d[2];
+        d[3] = y1 > d[3] ? y1 : d[3];
+    }
+    IExec->Permit();
+}
+
+/* 1.6: on vividus.chip's screen (the one on scanout 0), a rectangle of the screen bitmap
+   (bitmap coordinates, inclusive) that the caller just changed. The caller has set
+   share.presenting, so the board does not upload the whole screen for it; 1.7: the
+   rectangle goes to share.dirty for the board's next update (a transfer and a flush per GL
+   frame cost the host as much as the frame). Mutex NOT held. */
+static void scanoutUpdate(struct RastPort *rp, int32 x0, int32 y0, int32 x1, int32 y1) {
+    if (base->scanRes == NULL || rp->BitMap == NULL || (base->directMode & 1)) {
+        return;
+    }
+    APTR addr = NULL;
+    uint32 bpr = 0, lpf = 0;
+    APTR bml = IGraphics->LockBitMapTags(rp->BitMap, LBM_BaseAddress, &addr, LBM_BytesPerRow, &bpr, LBM_PixelFormat,
+                                         &lpf, TAG_DONE);
+    if (bml == NULL) {
+        return;
+    }
+    uint32 bmH = IGraphics->GetBitMapAttr(rp->BitMap, BMA_HEIGHT);
+    IGraphics->UnlockBitMap(bml); /* only its place was needed: the screen bitmap does not move */
+    uint32 bpp = lpf == PIXF_R5G6B5PC ? 2 : 4;
+    uint8 *a = addr;
+    IExec->MutexObtain(base->mutex);
+    struct Res *sc = base->scanRes;
+    if (sc && sc->backing && (lpf == PIXF_A8R8G8B8 || lpf == PIXF_R5G6B5PC) && sc->backing >= a &&
+        sc->backing < a + bpr * bmH) {
+        uint32 off = (uint32)(sc->backing - a);
+        int32 sy0 = off / bpr, sx0 = (off % bpr) / bpp;
+        x0 -= sx0;
+        x1 -= sx0;
+        y0 -= sy0;
+        y1 -= sy0;
+        x0 = x0 > 0 ? x0 : 0;
+        y0 = y0 > 0 ? y0 : 0;
+        x1 = x1 < (int32)sc->p.width - 1 ? x1 : (int32)sc->p.width - 1;
+        y1 = y1 < (int32)sc->p.height - 1 ? y1 : (int32)sc->p.height - 1;
+        shareDirty(x0, y0, x1, y1);
+    }
+    IExec->MutexRelease(base->mutex);
+}
+
+/* Puts a present the host has finished on the RastPort: a blit from the bitmap locked to the
+   board, or (1.4) a WritePixelArray from the RAM copy, in the screen's own pixel format.
+   graphics.library does the rest: layers, compositing, the soft pointer. 1.6: on
+   vividus.chip's screen the changed rectangle goes to the board's next update. */
+static void presentShow(struct VGPUSession *s, struct RastPort *rp, int32 dx, int32 dy, uint32 w, uint32 h) {
+    struct Task *me = IExec->FindTask(NULL);
+    int ours = base->scanRes != NULL;
+    if (ours) {
+        base->share.presenting = me; /* this blit's WaitBlitter calls are ours */
+    }
+    if (s->presentRam) {
+        if (base->cacheOps) {
+            IExec->CacheClearE(s->presentRam, s->presentBpr * h, CACRF_InvalidateD);
+        }
+        IGraphics->WritePixelArray(s->presentRam, 0, 0, s->presentBpr, s->presentPixf, rp, dx, dy, w, h);
+    } else {
+        IGraphics->BltBitMapRastPort(s->presentBm, 0, 0, rp, dx, dy, w, h, 0xC0);
+    }
+    if (ours) {
+        struct Layer *l = rp->Layer;
+        int32 x0 = dx, y0 = dy, x1 = dx + (int32)w - 1, y1 = dy + (int32)h - 1;
+        if (l) {
+            x0 += l->bounds.MinX;
+            x1 += l->bounds.MinX;
+            y0 += l->bounds.MinY;
+            y1 += l->bounds.MinY;
+            x0 = x0 > l->bounds.MinX ? x0 : l->bounds.MinX;
+            y0 = y0 > l->bounds.MinY ? y0 : l->bounds.MinY;
+            x1 = x1 < l->bounds.MaxX ? x1 : l->bounds.MaxX;
+            y1 = y1 < l->bounds.MaxY ? y1 : l->bounds.MaxY;
+        }
+        if (x0 <= x1 && y0 <= y1) {
+            scanoutUpdate(rp, x0, y0, x1, y1);
+        }
+        presentingDone(me);
+    }
+}
+
+static int presentIdle(void *a) { return !((struct VGPUSession *)a)->pending; }
+
+/* Waits until the session's asynchronous present (if any) has been shown. Mutex NOT held. */
+static void presentFinish(struct VGPUSession *s) {
+    IExec->MutexObtain(base->mutex);
+    if (!s->pending) {
+        IExec->MutexRelease(base->mutex);
+        return;
+    }
+    BYTE sig = IExec->AllocSignal(-1);
+    s->finTask = IExec->FindTask(NULL);
+    s->finMask = sig >= 0 ? 1UL << sig : 0;
+    if (s->finMask) {
+        IExec->SetSignal(0, s->finMask);
+    }
+    IExec->MutexRelease(base->mutex);
+    uint64 tw = usNow();
+    waitUntil(presentIdle, s, s->finMask, -1);
+    IExec->MutexObtain(base->mutex);
+    base->sumFinishWait += usNow() - tw;
+    s->finTask = NULL;
+    s->finMask = 0;
+    IExec->MutexRelease(base->mutex);
+    if (sig >= 0) {
+        IExec->FreeSignal(sig);
+    }
+}
+
+/* The layer an asynchronous present goes to, if it still exists: its screen is still open and
+   the layer is still in the screen's list. On success the screen's Layer_Info is locked (no
+   window can close until it is unlocked) and returned. A window closed before its last picture
+   was shown is simply skipped. */
+static struct Layer_Info *lockLiveLayer(struct VGPUSession *s) {
+    int open = 0;
+    uint32 ib = IIntuition->LockIBase(0);
+    for (struct Screen *x = ((struct IntuitionBase *)IntuitionBase)->FirstScreen; x; x = x->NextScreen) {
+        if (x == s->pScreen) {
+            open = 1;
+            break;
+        }
+    }
+    IIntuition->UnlockIBase(ib);
+    if (!open) {
+        return NULL;
+    }
+    struct Layer_Info *li = &s->pScreen->LayerInfo;
+    ILayers->LockLayerInfo(li);
+    for (struct Layer *l = li->top_layer; l; l = l->back) {
+        if (l == s->pLayer) {
+            return li;
+        }
+    }
+    ILayers->UnlockLayerInfo(li);
+    return NULL;
+}
+
+/* The helper: completes a session's queued present (helper task, mutex NOT held). */
+static void presentComplete(struct VGPUSession *s) {
+    IExec->MutexObtain(base->mutex);
+    int rc = batchFinish(s->pq, s->pn, s->plast, s->prc);
+    uint64 tAns = usNow();
+    base->sumAnswer += tAns - base->tQueued;
+    IExec->MutexRelease(base->mutex);
+    if (rc == VGPU_OK) {
+        struct Layer_Info *li = lockLiveLayer(s);
+        if (li) {
+            presentShow(s, s->pLayer->rp, s->pdx, s->pdy, s->pw, s->ph);
+            ILayers->UnlockLayerInfo(li);
+        } else {
+            base->asyncDropped++;
+            LOG(2, "present: window gone, picture dropped\n");
+        }
+    }
+    IExec->MutexObtain(base->mutex);
+    base->sumBlit += usNow() - tAns;
+    if (++base->nTimed == 100) {
+        LOG(2, "async presents (avg of 100): queue %lu us, answer after %lu us, blit %lu us, caller waited %lu us\n",
+            (uint32)(base->sumQueue / 100), (uint32)(base->sumAnswer / 100), (uint32)(base->sumBlit / 100),
+            (uint32)(base->sumFinishWait / 100));
+        base->nTimed = 0;
+        base->sumQueue = base->sumAnswer = base->sumBlit = base->sumFinishWait = 0;
+    }
+    struct Task *t = s->finTask;
+    uint32 m = s->finMask;
+    s->pending = 0; /* from here on the session may go away */
+    IExec->MutexRelease(base->mutex);
+    if (t && m) {
+        IExec->Signal(t, m);
+    }
+}
+
+static int32 helperMain(STRPTR args, int32 len, struct ExecBase *sysBase) {
+    BYTE a = IExec->AllocSignal(-1), b = IExec->AllocSignal(-1);
+    base->helperNew = a >= 0 ? 1UL << a : 0;
+    base->helperDone = b >= 0 ? 1UL << b : 0;
+    IExec->Signal(base->helperAckTask, base->helperAckMask); /* started */
+    while (!base->helperStop) {
+        IExec->Wait(base->helperNew | SIGBREAKF_CTRL_C);
+        for (;;) {
+            struct VGPUSession *s = NULL;
+            IExec->MutexObtain(base->mutex);
+            for (struct MinNode *m = base->sessions.mlh_Head; m->mln_Succ; m = m->mln_Succ) {
+                struct VGPUSession *x = (struct VGPUSession *)m;
+                if (x->pending) {
+                    s = x;
+                    break;
+                }
+            }
+            IExec->MutexRelease(base->mutex);
+            if (s == NULL) {
+                break;
+            }
+            presentComplete(s);
+        }
+    }
+    if (a >= 0) {
+        IExec->FreeSignal(a);
+    }
+    if (b >= 0) {
+        IExec->FreeSignal(b);
+    }
+    IExec->Forbid(); /* the stopper may unload the library once signalled: leave under Forbid */
+    IExec->Signal(base->helperAckTask, base->helperAckMask);
+    return 0;
+}
+
+/* Starts the helper if it is not running. Mutex held. */
+static int helperStart(void) {
+    if (base->helper) {
+        return 1;
+    }
+    lateLibs();
+    if (IDOS == NULL) {
+        return 0; /* before DOS: synchronous presents */
+    }
+    BYTE sig = IExec->AllocSignal(-1);
+    if (sig < 0) {
+        return 0;
+    }
+    base->helperStop = 0;
+    base->helperAckTask = IExec->FindTask(NULL);
+    base->helperAckMask = 1UL << sig;
+    IExec->SetSignal(0, base->helperAckMask);
+    struct Process *p = IDOS->CreateNewProcTags(NP_Entry, helperMain, NP_Name, "vividus present", NP_Priority, 1,
+                                                NP_Child, FALSE, NP_StackSize, 16384, NP_Input, ZERO, NP_Output,
+                                                ZERO, NP_CloseInput, FALSE, NP_CloseOutput, FALSE, TAG_DONE);
+    if (p) {
+        IExec->Wait(base->helperAckMask);
+        base->helper = (struct Task *)p;
+    }
+    IExec->FreeSignal(sig);
+    return p != NULL && base->helperNew && base->helperDone;
+}
+
+/* Stops the helper (mutex NOT held; no sessions left, so nothing is pending). */
+static void helperStopNow(void) {
+    IExec->MutexObtain(base->mutex);
+    struct Task *h = base->helper;
+    if (h == NULL || base->sessions.mlh_Head->mln_Succ != NULL) { /* sessions left */
+        IExec->MutexRelease(base->mutex);
+        return;
+    }
+    BYTE sig = IExec->AllocSignal(-1);
+    base->helperAckTask = IExec->FindTask(NULL);
+    base->helperAckMask = sig >= 0 ? 1UL << sig : SIGBREAKF_CTRL_F;
+    IExec->SetSignal(0, base->helperAckMask);
+    base->helperStop = 1;
+    base->helper = NULL;
+    IExec->Signal(h, SIGBREAKF_CTRL_C);
+    IExec->MutexRelease(base->mutex);
+    IExec->Wait(base->helperAckMask);
+    if (sig >= 0) {
+        IExec->FreeSignal(sig);
+    }
+}
+
+/* 1.6: present straight into the screen, for windows on vividus.chip's screen (the one on
+   scanout 0, whose resource is backed by the screen bitmap itself).
+
+   With the window's layer and the screen bitmap locked, the host writes the frame into each
+   visible ClipRect of the window (TRANSFER_FROM_HOST_3D with the screen rows as the
+   resource's backing for the moment): no CPU copy. The soft pointer is the exception: the
+   bitmap lock does not take it off the screen, so a write under it would erase it while
+   graphics.library thinks it is still drawn. So after the write, the pointer's square (the
+   display driver's bi->MouseRect, via VGPUDisplayShare) is copied out of the screen and put
+   back with WritePixelArray, which takes the pointer off (restoring the old pixels), writes
+   the new ones and draws the pointer again on top. No extra host command.
+
+   Then the same rectangles go to VGPUDisplayShare.dirty: the board copies them into the
+   scanout and flushes with its next update (1.7; a flush per frame cost the host as much as
+   the frame), without a full-screen upload.
+
+   Synchronous up to the host's answer for the frame: the locks are held until the host has
+   written (a window moved in between would get the picture at its old place).
+   Returns DIRECT_NO when this present cannot go this way (other boards, superbitmap windows,
+   obscured parts kept in backing-store bitmaps, too many pieces): the caller then does the
+   1.5 present. Mutex NOT held on entry. */
+#define DIRECT_NO 1
+#define DIRECT_MAX 32
+
+struct DRect {
+    int32 x0, y0, x1, y1; /* in screen bitmap coordinates, inclusive */
+};
+
+static int clipTo(struct DRect *c, const struct DRect *by) {
+    c->x0 = c->x0 > by->x0 ? c->x0 : by->x0;
+    c->y0 = c->y0 > by->y0 ? c->y0 : by->y0;
+    c->x1 = c->x1 < by->x1 ? c->x1 : by->x1;
+    c->y1 = c->y1 < by->y1 ? c->y1 : by->y1;
+    return c->x0 <= c->x1 && c->y0 <= c->y1;
+}
+
+static void putTransfer(uint8 *req, uint32 type, uint32 ctx, uint32 id, uint32 x, uint32 y, uint32 w, uint32 h,
+                        uint64 offset, uint32 stride) {
+    header(req, type, ctx);
+    const uint32 b[6] = {x, y, 0, w, h, 1};
+    for (int k = 0; k < 6; k++) {
+        put32(req + HDR + 4 * k, b[k]);
+    }
+    put64(req + HDR + 24, offset);
+    put32(req + HDR + 32, id);
+    put32(req + HDR + 36, 0);
+    put32(req + HDR + 40, stride);
+    put32(req + HDR + 44, 0);
+}
+
+static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
+                         struct RastPort *rp, int32 dx, int32 dy) {
+    struct Layer *l = rp ? rp->Layer : NULL;
+    if (base->noDirect || base->scanRes == NULL || l == NULL || l->SuperBitMap || rp->BitMap == NULL ||
+        IGraphics == NULL || ILayers == NULL || box->w == 0 || box->h == 0) {
+        return DIRECT_NO;
+    }
+    if ((l->Flags & LAYEROFFSCREEN) || (l->LayerInfo && (l->LayerInfo->Flags & LIF_OFFSCREEN))) {
+        /* compositing (32-bit screens, GUI prefs): the window's pixels live in its own
+           off-screen bitmap and are composed into the screen; a write into the screen would
+           be undone by the next compose. The blit goes through the compositor. */
+        return DIRECT_NO;
+    }
+    uint64 t0 = usNow();
+    struct BitMap *bm = rp->BitMap;
+    const WORD *mr = base->share.pointerRect;
+    if (mr) {
+        /* room for the pointer's square, before any lock */
+        uint32 need = (uint32)(mr[2] - mr[0] + 1) * (mr[3] - mr[1] + 1) * 4;
+        need = need < 64 * 64 * 4 ? 64 * 64 * 4 : need;
+        if (s->ptrBufSize < need && need <= 512 * 512 * 4) {
+            if (s->ptrBuf) {
+                IExec->FreeVec(s->ptrBuf);
+            }
+            s->ptrBuf = IExec->AllocVecTags(need, AVT_Type, MEMF_SHARED, TAG_DONE);
+            s->ptrBufSize = s->ptrBuf ? need : 0;
+        }
+    }
+    ILayers->LockLayer(0, l);
+    APTR addr = NULL;
+    uint32 bpr = 0, lpf = 0;
+    struct Task *me = IExec->FindTask(NULL);
+    base->share.presenting = me; /* the lock's WaitBlitter is ours (see VGPUDisplayShare) */
+    APTR bml = IGraphics->LockBitMapTags(bm, LBM_BaseAddress, &addr, LBM_BytesPerRow, &bpr, LBM_PixelFormat, &lpf,
+                                         TAG_DONE);
+    uint64 tLock = usNow();
+    int rc = DIRECT_NO, nr = 0, havePtr = 0;
+    struct DRect rect[DIRECT_MAX], pb = {0, 0, -1, -1};
+    int32 ox = 0, oy = 0, sx0 = 0, sy0 = 0;
+    uint32 bpp = lpf == PIXF_R5G6B5PC ? 2 : 4;
+    uint8 *a = addr;
+    struct Res *sc = NULL;
+    IExec->MutexObtain(base->mutex);
+    if (bml == NULL) {
+        goto out;
+    }
+    struct Res *r = findRes(s, handle);
+    sc = base->scanRes;
+    uint32 bmW = IGraphics->GetBitMapAttr(bm, BMA_WIDTH), bmH = IGraphics->GetBitMapAttr(bm, BMA_HEIGHT);
+    if (r == NULL || sc == NULL || sc->backing == NULL || sc->ndma != 1 ||
+        (lpf != PIXF_A8R8G8B8 && lpf != PIXF_R5G6B5PC) || virglFormatOf(lpf) != r->p.format || sc->backing < a ||
+        sc->backing >= a + bpr * bmH) {
+        goto out; /* not the screen on scanout, or a format without a same-bytes scanout */
+    }
+    /* where the scanout starts in the bitmap (dragged screens) */
+    uint32 off = (uint32)(sc->backing - a);
+    sy0 = off / bpr;
+    sx0 = (off % bpr) / bpp;
+    /* the frame's place, clipped to the bitmap */
+    ox = l->bounds.MinX + dx;
+    oy = l->bounds.MinY + dy;
+    struct DRect d = {ox, oy, ox + (int32)box->w - 1, oy + (int32)box->h - 1};
+    struct DRect whole = {0, 0, (int32)bmW - 1, (int32)bmH - 1};
+    if (!clipTo(&d, &whole)) {
+        rc = VGPU_OK;
+        goto out;
+    }
+    /* the pointer's square, where it covers the frame */
+    if (mr && mr[2] >= mr[0] && mr[3] >= mr[1] && s->ptrBuf) {
+        pb = (struct DRect){mr[0] + sx0, mr[1] + sy0, mr[2] + sx0, mr[3] + sy0};
+        havePtr = clipTo(&pb, &d) && (uint32)(pb.x1 - pb.x0 + 1) * (pb.y1 - pb.y0 + 1) * bpp <= s->ptrBufSize;
+    }
+    /* the window's visible pieces */
+    for (struct ClipRect *cr = l->ClipRect; cr; cr = cr->Next) {
+        if (cr->BitMap) {
+            goto out; /* kept in a backing-store bitmap: the blit knows how to draw there */
+        }
+        if (cr->lobs) {
+            continue; /* obscured, nothing kept (simple refresh) */
+        }
+        struct DRect c = {cr->bounds.MinX, cr->bounds.MinY, cr->bounds.MaxX, cr->bounds.MaxY};
+        if (!clipTo(&c, &d)) {
+            continue;
+        }
+        if (nr == DIRECT_MAX) {
+            goto out;
+        }
+        rect[nr++] = c;
+    }
+    rc = VGPU_OK;
+    if (nr == 0) {
+        havePtr = 0;
+        goto out; /* nothing of the window visible */
+    }
+    struct Req *q[DIRECT_MAX + 10];
+    int n = 0;
+    uint8 req[HDR + 48];
+    if (r->backing) {
+        header(req, CMD_RESOURCE_DETACH_BACKING, 0);
+        put32(req + HDR, r->id);
+        put32(req + HDR + 4, 0);
+        q[n++] = plainReq(req, HDR + 8);
+    }
+    {
+        int32 minY = rect[0].y0, maxY = rect[0].y1;
+        for (int i = 1; i < nr; i++) {
+            minY = rect[i].y0 < minY ? rect[i].y0 : minY;
+            maxY = rect[i].y1 > maxY ? rect[i].y1 : maxY;
+        }
+        /* board memory is one physically contiguous block (vividus.chip): the scanout's DMA
+           address gives every address of the screen bitmap (StartDMA over megabytes of rows
+           per frame would cost the emulated CPU milliseconds of cache maintenance) */
+        struct DMAEntry screen = {(APTR)((uint32)sc->dma[0].PhysicalAddress +
+                                         (uint32)((a + (uint32)minY * bpr) - sc->backing)),
+                                  (uint32)(maxY - minY + 1) * bpr};
+        q[n++] = attachReq(r->id, &screen, 1);
+        for (int i = 0; i < nr; i++) {
+            putTransfer(req, CMD_TRANSFER_FROM_HOST_3D, ctx, r->id, box->x + (uint32)(rect[i].x0 - ox),
+                        box->y + (uint32)(rect[i].y0 - oy), (uint32)(rect[i].x1 - rect[i].x0 + 1),
+                        (uint32)(rect[i].y1 - rect[i].y0 + 1),
+                        (uint64)(rect[i].y0 - minY) * bpr + (uint32)rect[i].x0 * bpp, bpr);
+            q[n++] = plainReq(req, HDR + 48);
+        }
+        header(req, CMD_RESOURCE_DETACH_BACKING, 0);
+        put32(req + HDR, r->id);
+        put32(req + HDR + 4, 0);
+        q[n++] = plainReq(req, HDR + 8);
+    }
+    if (r->backing) {
+        q[n++] = attachReq(r->id, r->dma, r->ndma);
+    }
+    rc = commandBatch(q, n);
+    if (rc == VGPU_OK && havePtr) {
+        /* the new pixels under the pointer, while the bitmap is still locked */
+        uint32 pw = pb.x1 - pb.x0 + 1, ph = pb.y1 - pb.y0 + 1;
+        for (uint32 y = 0; y < ph; y++) {
+            memcpy(s->ptrBuf + y * pw * bpp, a + (uint32)(pb.y0 + y) * bpr + (uint32)pb.x0 * bpp, pw * bpp);
+        }
+    }
+out:;
+    uint64 tHost = usNow();
+    IExec->MutexRelease(base->mutex);
+    if (bml) {
+        IGraphics->UnlockBitMap(bml);
+    }
+    if (rc == VGPU_OK && havePtr) {
+        /* graphics.library takes the pointer off (its saved pixels are the old frame's), writes
+           the new pixels and draws the pointer again over them */
+        IGraphics->WritePixelArray(s->ptrBuf, 0, 0, (pb.x1 - pb.x0 + 1) * bpp, lpf, rp, pb.x0 - l->bounds.MinX,
+                                   pb.y0 - l->bounds.MinY, pb.x1 - pb.x0 + 1, pb.y1 - pb.y0 + 1);
+    }
+    presentingDone(me);
+    ILayers->UnlockLayer(l);
+    uint64 tBlit = usNow();
+    IExec->MutexObtain(base->mutex);
+    if (rc == VGPU_OK && (nr || havePtr) && base->scanRes == sc && !(base->directMode & 1)) {
+        /* the same rectangles (scanout coordinates: its backing starts at the visible origin)
+           for the board's next update (1.7; was a transfer and a flush per present) */
+        for (int i = 0; i < nr; i++) {
+            int32 x0 = rect[i].x0 - sx0, y0 = rect[i].y0 - sy0, x1 = rect[i].x1 - sx0, y1 = rect[i].y1 - sy0;
+            x0 = x0 > 0 ? x0 : 0;
+            y0 = y0 > 0 ? y0 : 0;
+            x1 = x1 < (int32)sc->p.width - 1 ? x1 : (int32)sc->p.width - 1;
+            y1 = y1 < (int32)sc->p.height - 1 ? y1 : (int32)sc->p.height - 1;
+            shareDirty(x0, y0, x1, y1);
+        }
+    }
+    if (rc == VGPU_OK) {
+        base->directPresents++;
+        base->share.directPresents++;
+        if (base->directPresents == 1) {
+            LOG(1, "present: straight into the screen (%lu pieces%s)\n", (uint32)nr, havePtr ? ", pointer" : "");
+        }
+    } else if (rc == DIRECT_NO) {
+        base->directFallbacks++;
+    }
+    LOG(3, "direct: lock %lu, host %lu, blit+unlock %lu, queue %lu us; %lu pieces%s\n", (uint32)(tLock - t0),
+        (uint32)(tHost - tLock), (uint32)(tBlit - tHost), (uint32)(usNow() - tBlit), (uint32)nr,
+        havePtr ? " + pointer" : "");
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+/* 1.8: on a composited screen of our board, OS4 composes each window from its own off-screen
+   bitmap (layers GetOffScreenLayerBitMap; in system RAM while the board has no blitter). The
+   host writes the frame straight into it: TRANSFER_FROM_HOST with the bitmap's rows as the
+   frame resource's backing for the moment (StartDMA once, kept while the rows stay the same).
+   Then the compositor is told through the screen's compose hook (LCM_DAMAGE with
+   the frame's rectangle in screen coordinates and the layer: the call the system makes when a
+   window draws). No CPU copy of the frame. Synchronous, with the layer locked: the bitmap
+   belongs to the window and is replaced when the window changes size. DIRECT_NO when it
+   cannot be done here. Mutex NOT held. */
+/* ---- 1.11: GL frames into blob board memory by the host GPU ----
+   With the board's memory in a mapped blob (vividus.chip on QEMU's blob=true,hostmem=), the
+   window's off-screen bitmap lies where the host GPU can write it. Then a compute shader reads
+   the frame (texel fetch, the frame resource's format) and writes the bitmap's bytes, instead
+   of TRANSFER_FROM_HOST, where QEMU's main thread waited for the frame and copied it with its
+   CPU (Seascape 32-bit: ~1.8 ms of a ~6 ms frame). It runs in the library's own context, so
+   the client's GL state is not touched; the frame was rendered in the client's context, and
+   virglrenderer's switch to another context flushes it (QEMU's own display relies on the
+   same). Checked against the transfer byte for byte (vividustest gpupresent): rows as they are,
+   flipped for resources created with VIRGL_RESOURCE_Y_0_TOP. Constants: [0] d0 dp w h,
+   [1] sx sy flipBase -, [2] rowStep rowStart - flip. */
+static const char csPresent32[] =
+    "COMP\n"
+    "PROPERTY CS_FIXED_BLOCK_WIDTH 64\n"
+    "PROPERTY CS_FIXED_BLOCK_HEIGHT 1\n"
+    "PROPERTY CS_FIXED_BLOCK_DEPTH 1\n"
+    "DCL SV[0], THREAD_ID\n"
+    "DCL SV[1], BLOCK_ID\n"
+    "DCL SAMP[0]\n"
+    "DCL SVIEW[0], 2D, FLOAT\n"
+    "DCL BUFFER[0]\n"
+    "DCL CONST[0][0..2]\n"
+    "DCL TEMP[0..5]\n"
+    "IMM[0] UINT32 {64, 4, 0, 0}\n"
+    "IMM[1] FLT32 {255.0, 0.5, 0.0, 0.0}\n"
+    "IMM[2] UINT32 {8, 16, 24, 0}\n"
+    "UMAD TEMP[0].x, SV[1].xxxx, IMM[0].xxxx, SV[0].xxxx\n"
+    "USLT TEMP[0].z, TEMP[0].xxxx, CONST[0][0].zzzz\n"
+    "UIF TEMP[0].zzzz\n"
+    "UMAD TEMP[0].y, SV[1].yyyy, CONST[0][2].xxxx, CONST[0][2].yyyy\n"
+    "UADD TEMP[1].x, CONST[0][1].xxxx, TEMP[0].xxxx\n"
+    "UADD TEMP[1].y, CONST[0][1].yyyy, TEMP[0].yyyy\n"
+    "INEG TEMP[1].w, TEMP[0].yyyy\n"
+    "UADD TEMP[1].z, CONST[0][1].zzzz, TEMP[1].wwww\n"
+    "UCMP TEMP[1].y, CONST[0][2].wwww, TEMP[1].zzzz, TEMP[1].yyyy\n"
+    "MOV TEMP[1].zw, IMM[0].wwww\n"
+    "TXF TEMP[2], TEMP[1], SAMP[0], 2D\n"
+    "MAD TEMP[2], TEMP[2], IMM[1].xxxx, IMM[1].yyyy\n"
+    "F2U TEMP[3], TEMP[2]\n"
+    "SHL TEMP[4].x, TEMP[3].xxxx, IMM[2].xxxx\n"
+    "SHL TEMP[4].y, TEMP[3].yyyy, IMM[2].yyyy\n"
+    "SHL TEMP[4].z, TEMP[3].zzzz, IMM[2].zzzz\n"
+    "OR TEMP[4].x, TEMP[4].xxxx, TEMP[4].yyyy\n"
+    "OR TEMP[4].x, TEMP[4].xxxx, TEMP[4].zzzz\n"
+    "OR TEMP[4].x, TEMP[4].xxxx, TEMP[3].wwww\n"
+    "UMAD TEMP[5].x, TEMP[0].yyyy, CONST[0][0].yyyy, CONST[0][0].xxxx\n"
+    "UMAD TEMP[5].x, TEMP[0].xxxx, IMM[0].yyyy, TEMP[5].xxxx\n"
+    "STORE BUFFER[0].x, TEMP[5].xxxx, TEMP[4].xxxx\n"
+    "ENDIF\n"
+    "END\n";
+
+/* R5G6B5PC: two pixels per word (low half first: little-endian 565), edge words merged */
+static const char csPresent16[] =
+    "COMP\n"
+    "PROPERTY CS_FIXED_BLOCK_WIDTH 64\n"
+    "PROPERTY CS_FIXED_BLOCK_HEIGHT 1\n"
+    "PROPERTY CS_FIXED_BLOCK_DEPTH 1\n"
+    "DCL SV[0], THREAD_ID\n"
+    "DCL SV[1], BLOCK_ID\n"
+    "DCL SAMP[0]\n"
+    "DCL SVIEW[0], 2D, FLOAT\n"
+    "DCL BUFFER[0]\n"
+    "DCL CONST[0][0..2]\n"
+    "DCL TEMP[0..9]\n"
+    "IMM[0] UINT32 {64, 4294967292, 4, 0}\n"
+    "IMM[1] FLT32 {31.0, 63.0, 0.5, 0.0}\n"
+    "IMM[2] UINT32 {11, 5, 16, 65535}\n"
+    "IMM[3] INT32 {1, 0, 2, 0}\n"
+    "UMAD TEMP[0].x, SV[1].xxxx, IMM[0].xxxx, SV[0].xxxx\n"
+    "UMAD TEMP[0].y, SV[1].yyyy, CONST[0][2].xxxx, CONST[0][2].yyyy\n"
+    "UMAD TEMP[0].z, TEMP[0].yyyy, CONST[0][0].yyyy, CONST[0][0].xxxx\n"
+    "AND TEMP[0].w, TEMP[0].zzzz, IMM[0].yyyy\n"
+    "UMAD TEMP[0].w, TEMP[0].xxxx, IMM[0].zzzz, TEMP[0].wwww\n"
+    "UMAD TEMP[1].x, CONST[0][0].zzzz, IMM[3].zzzz, TEMP[0].zzzz\n"
+    "USLT TEMP[1].y, TEMP[0].wwww, TEMP[1].xxxx\n"
+    "UIF TEMP[1].yyyy\n"
+    "INEG TEMP[1].z, TEMP[0].zzzz\n"
+    "UADD TEMP[1].z, TEMP[0].wwww, TEMP[1].zzzz\n"
+    "ISHR TEMP[2].x, TEMP[1].zzzz, IMM[3].xxxx\n"
+    "UADD TEMP[2].y, TEMP[2].xxxx, IMM[3].xxxx\n"
+    "ISGE TEMP[3].x, TEMP[2].xxxx, IMM[3].yyyy\n"
+    "ISLT TEMP[3].z, TEMP[2].xxxx, CONST[0][0].zzzz\n"
+    "AND TEMP[3].x, TEMP[3].xxxx, TEMP[3].zzzz\n"
+    "ISGE TEMP[3].y, TEMP[2].yyyy, IMM[3].yyyy\n"
+    "ISLT TEMP[3].w, TEMP[2].yyyy, CONST[0][0].zzzz\n"
+    "AND TEMP[3].y, TEMP[3].yyyy, TEMP[3].wwww\n"
+    "UADD TEMP[4].y, CONST[0][1].yyyy, TEMP[0].yyyy\n"
+    "INEG TEMP[4].w, TEMP[0].yyyy\n"
+    "UADD TEMP[4].z, CONST[0][1].zzzz, TEMP[4].wwww\n"
+    "UCMP TEMP[4].y, CONST[0][2].wwww, TEMP[4].zzzz, TEMP[4].yyyy\n"
+    "MOV TEMP[4].zw, IMM[3].yyyy\n"
+    "IMAX TEMP[2].x, TEMP[2].xxxx, IMM[3].yyyy\n"
+    "UADD TEMP[4].x, CONST[0][1].xxxx, TEMP[2].xxxx\n"
+    "TXF TEMP[5], TEMP[4], SAMP[0], 2D\n"
+    "UADD TEMP[4].x, CONST[0][1].xxxx, TEMP[2].yyyy\n"
+    "TXF TEMP[6], TEMP[4], SAMP[0], 2D\n"
+    "MAD TEMP[5].xz, TEMP[5], IMM[1].xxxx, IMM[1].zzzz\n"
+    "MAD TEMP[5].y, TEMP[5].yyyy, IMM[1].yyyy, IMM[1].zzzz\n"
+    "MAD TEMP[6].xz, TEMP[6], IMM[1].xxxx, IMM[1].zzzz\n"
+    "MAD TEMP[6].y, TEMP[6].yyyy, IMM[1].yyyy, IMM[1].zzzz\n"
+    "F2U TEMP[5].xyz, TEMP[5]\n"
+    "F2U TEMP[6].xyz, TEMP[6]\n"
+    "SHL TEMP[7].x, TEMP[5].xxxx, IMM[2].xxxx\n"
+    "SHL TEMP[7].y, TEMP[5].yyyy, IMM[2].yyyy\n"
+    "OR TEMP[7].x, TEMP[7].xxxx, TEMP[7].yyyy\n"
+    "OR TEMP[7].x, TEMP[7].xxxx, TEMP[5].zzzz\n"
+    "SHL TEMP[7].z, TEMP[6].xxxx, IMM[2].xxxx\n"
+    "SHL TEMP[7].w, TEMP[6].yyyy, IMM[2].yyyy\n"
+    "OR TEMP[7].z, TEMP[7].zzzz, TEMP[7].wwww\n"
+    "OR TEMP[7].z, TEMP[7].zzzz, TEMP[6].zzzz\n"
+    "AND TEMP[8].x, TEMP[3].xxxx, TEMP[3].yyyy\n"
+    "MOV TEMP[9].x, IMM[3].yyyy\n"
+    "NOT TEMP[8].y, TEMP[8].xxxx\n"
+    "UIF TEMP[8].yyyy\n"
+    "LOAD TEMP[9].x, BUFFER[0], TEMP[0].wwww\n"
+    "ENDIF\n"
+    "AND TEMP[8].z, TEMP[9].xxxx, IMM[2].wwww\n"
+    "UCMP TEMP[8].z, TEMP[3].xxxx, TEMP[7].xxxx, TEMP[8].zzzz\n"
+    "USHR TEMP[8].w, TEMP[9].xxxx, IMM[2].zzzz\n"
+    "UCMP TEMP[8].w, TEMP[3].yyyy, TEMP[7].zzzz, TEMP[8].wwww\n"
+    "SHL TEMP[8].w, TEMP[8].wwww, IMM[2].zzzz\n"
+    "OR TEMP[8].z, TEMP[8].zzzz, TEMP[8].wwww\n"
+    "STORE BUFFER[0].x, TEMP[0].wwww, TEMP[8].zzzz\n"
+    "ENDIF\n"
+    "END\n";
+
+#define PV_CMD(cmd, obj, len) (((uint32)(len) << 16) | ((uint32)(obj) << 8) | (uint32)(cmd))
+#define PV_SHADER32 1
+#define PV_SHADER16 2
+#define PV_SAMPLER 3
+#define PV_VIEW(id) (0x10000 + (id))
+struct Words {
+    uint32 *w;
+    uint32 n, max;
+};
+static void pw(struct Words *s, uint32 v) {
+    if (s->n < s->max) {
+        s->w[s->n] = __builtin_bswap32(v); /* little-endian */
+    }
+    s->n++;
+}
+static void pwShader(struct Words *s, uint32 handle, const char *text, uint32 len) {
+    pw(s, PV_CMD(1 /* CREATE_OBJECT */, 4 /* SHADER */, 5 + (len + 3) / 4));
+    pw(s, handle);
+    pw(s, 5); /* compute */
+    pw(s, len);
+    pw(s, 1024); /* token budget */
+    pw(s, 0);
+    for (uint32 i = 0; i < len; i += 4) {
+        uint32 v = 0;
+        for (uint32 b = 0; b < 4 && i + b < len; b++) {
+            v |= (uint32)(uint8)text[i + b] << (8 * b);
+        }
+        pw(s, v);
+    }
+}
+
+/* a SUBMIT_3D in ctx with a fence; the fence (0: not sent). Mutex held. */
+static uint64 submitFenced(uint32 ctx, const uint32 *words, uint32 n) {
+    struct Req *q = newReq(HDR + 8 + 4 * n, HDR);
+    if (q == NULL) {
+        return 0;
+    }
+    header(q->buf, CMD_SUBMIT_3D, ctx);
+    put32(q->buf + HDR, 4 * n);
+    put32(q->buf + HDR + 4, 0);
+    memcpy(q->buf + HDR + 8, words, 4 * n);
+    q->fence = ++base->nextFence;
+    put32(q->buf + 4, FLAG_FENCE);
+    put64(q->buf + 8, q->fence);
+    q->async = 1;
+    if (!queueReq(q)) {
+        discardReq(q);
+        return 0;
+    }
+    return q->fence;
+}
+
+static int ctxAttach(uint32 ctx, uint32 id, int attach) {
+    uint8 req[HDR + 8];
+    header(req, attach ? CMD_CTX_ATTACH_RESOURCE : CMD_CTX_DETACH_RESOURCE, ctx);
+    put32(req + HDR, id);
+    put32(req + HDR + 4, 0);
+    return simpleCmd(req, HDR + 8);
+}
+
+/* the mapped blob that holds [p, p + len), or NULL. Mutex held. */
+static struct Res *blobHolding(const uint8 *p, uint32 len) {
+    if (base->hostmem == NULL) {
+        return NULL;
+    }
+    for (uint32 i = BLOB_FIRST; i < MAX_RES; i++) {
+        struct Res *r = base->res[i];
+        if (r && r->blob && r->mapSize) {
+            const uint8 *lo = base->hostmem + r->mapOffset;
+            if (p >= lo && p + len <= lo + r->mapSize) {
+                return r;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* The present context with its kernels and blob as buffer 0. Mutex held. */
+static int gpuPresentReady(struct Res *blob) {
+    if (base->pctx == 0) {
+        uint32 ctx = 0;
+        for (uint32 c = 1; c <= MAX_CTX && ctx == 0; c++) {
+            if (!(base->ctxUsed & (1ULL << (c - 1)))) {
+                ctx = c;
+            }
+        }
+        if (ctx == 0) {
+            return 0;
+        }
+        uint8 req[HDR + 72];
+        static const char name[] = "vividus present";
+        header(req, CMD_CTX_CREATE, ctx);
+        put32(req + HDR, sizeof(name) - 1);
+        put32(req + HDR + 4, 0);
+        memset(req + HDR + 8, 0, 64);
+        memcpy(req + HDR + 8, name, sizeof(name) - 1);
+        if (simpleCmd(req, HDR + 72) != VGPU_OK) {
+            return 0;
+        }
+        base->ctxUsed |= 1ULL << (ctx - 1);
+        base->pctx = ctx;
+    }
+    if (!base->pReady || base->pBlob != blob->id) {
+        uint32 *w = IExec->AllocVecTags(4 * (64 + (sizeof(csPresent32) + sizeof(csPresent16)) / 4), AVT_Type,
+                                        MEMF_SHARED, TAG_DONE);
+        if (w == NULL) {
+            return 0;
+        }
+        struct Words s = {w, 0, 64 + (sizeof(csPresent32) + sizeof(csPresent16)) / 4};
+        if (!base->pReady) {
+            pwShader(&s, PV_SHADER32, csPresent32, sizeof(csPresent32));
+            pwShader(&s, PV_SHADER16, csPresent16, sizeof(csPresent16));
+            pw(&s, PV_CMD(1, 7 /* SAMPLER_STATE */, 9));
+            pw(&s, PV_SAMPLER);
+            pw(&s, 2 | (2 << 3) | (2 << 6) | (2 << 11)); /* clamp to edge, nearest, no mipmaps */
+            for (int i = 0; i < 7; i++) {
+                pw(&s, 0);
+            }
+            pw(&s, PV_CMD(18 /* BIND_SAMPLER_STATES */, 0, 3));
+            pw(&s, 5);
+            pw(&s, 0);
+            pw(&s, PV_SAMPLER);
+        }
+        if (base->pBlob != blob->id) {
+            if (base->pBlob) {
+                ctxAttach(base->pctx, base->pBlob, 0);
+            }
+            base->pBlob = 0;
+            if (ctxAttach(base->pctx, blob->id, 1) != VGPU_OK) {
+                IExec->FreeVec(w);
+                return 0;
+            }
+            pw(&s, PV_CMD(34 /* SET_SHADER_BUFFERS */, 0, 5));
+            pw(&s, 5);
+            pw(&s, 0);
+            pw(&s, 0);
+            pw(&s, blob->mapSize);
+            pw(&s, blob->id);
+        }
+        uint32 errs = base->hostErrors;
+        uint64 f = submitFenced(base->pctx, w, s.n);
+        IExec->FreeVec(w);
+        if (f == 0 || waitFence(f, 2000) != VGPU_OK || base->hostErrors != errs) {
+            LOG(0, "GPU presents: setup failed (host errors %lu)\n", base->hostErrors - errs);
+            base->noGpuPresent = 1;
+            return 0;
+        }
+        base->pReady = 1;
+        base->pBlob = blob->id;
+    }
+    return 1;
+}
+
+/* Writes box (w x h of it) of frame resource fr into the bitmap rows at 'rows' (pitch bpr) in
+   blob. The fence to wait for before the bitmap is read (0: not done, use the transfer).
+   Mutex held. */
+static uint64 gpuPresent(struct Res *blob, struct Res *fr, const uint8 *rows, uint32 bpr,
+                         const struct VGPUBox *box, uint32 w, uint32 h, uint32 lpf) {
+    if (!gpuPresentReady(blob)) {
+        return 0;
+    }
+    uint32 bw[64];
+    struct Words s = {bw, 0, 64};
+    if (!fr->pview) {
+        LOG(1, "GPU present: frame %lu: target %lu format %lu bind 0x%lx %lux%lu depth %lu array %lu levels %lu "
+               "samples %lu flags 0x%lx\n", fr->id, fr->p.target, fr->p.format, fr->p.bind, fr->p.width, fr->p.height,
+            fr->p.depth, fr->p.arraySize, fr->p.lastLevel, fr->p.nrSamples, fr->p.flags);
+        if (ctxAttach(base->pctx, fr->id, 1) != VGPU_OK) {
+            return 0;
+        }
+        pw(&s, PV_CMD(1, 6 /* SAMPLER_VIEW */, 6));
+        pw(&s, PV_VIEW(fr->id));
+        pw(&s, fr->id);
+        pw(&s, fr->p.format | (2 /* PIPE_TEXTURE_2D */ << 24));
+        pw(&s, 0);
+        pw(&s, 0);
+        pw(&s, 0 | (1 << 3) | (2 << 6) | (3 << 9));
+        fr->pview = 1;
+    }
+    int b16 = lpf == PIXF_R5G6B5PC;
+    uint32 words = b16 ? (2 + 2 * w + 3) / 4 : w;
+    pw(&s, PV_CMD(10 /* SET_SAMPLER_VIEWS */, 0, 3));
+    pw(&s, 5);
+    pw(&s, 0);
+    pw(&s, PV_VIEW(fr->id));
+    pw(&s, PV_CMD(31 /* BIND_SHADER */, 0, 2));
+    pw(&s, b16 ? PV_SHADER16 : PV_SHADER32);
+    pw(&s, 5);
+    pw(&s, PV_CMD(12 /* SET_CONSTANT_BUFFER */, 0, 2 + 12));
+    pw(&s, 5);
+    pw(&s, 0);
+    pw(&s, (uint32)(rows - (base->hostmem + blob->mapOffset)));
+    pw(&s, bpr);
+    pw(&s, w);
+    pw(&s, h);
+    pw(&s, box->x);
+    pw(&s, box->y);
+    pw(&s, fr->p.height - 1 - box->y);
+    pw(&s, 0);
+    pw(&s, 1);
+    pw(&s, 0);
+    pw(&s, 0);
+    pw(&s, (fr->p.flags & 1 /* VIRGL_RESOURCE_Y_0_TOP */) ? ~0u : 0);
+    pw(&s, PV_CMD(37 /* LAUNCH_GRID */, 0, 8));
+    pw(&s, 64);
+    pw(&s, 1);
+    pw(&s, 1);
+    pw(&s, (words + 63) / 64);
+    pw(&s, h);
+    pw(&s, 1);
+    pw(&s, 0);
+    pw(&s, 0);
+    return submitFenced(base->pctx, bw, s.n);
+}
+
+/* 1.12: the asynchronous GPU present reads a snapshot of the frame, not the frame: the client
+   renders its next frame into the same texture while the present's shader may still run (in
+   another context). The snapshot is a texture of the client's context, the copy runs there
+   (RESOURCE_COPY_REGION, ordered after the frame's rendering; GPU memory to GPU memory). The
+   caller has waited for the previous present, which read the snapshot. Mutex held. */
+static struct Res *snapshotOf(struct VGPUSession *s, uint32 ctx, struct Res *fr) {
+    struct Res *sn = s->snap ? findRes(s, s->snap) : NULL;
+    if (sn && (sn->p.width != fr->p.width || sn->p.height != fr->p.height || sn->p.format != fr->p.format ||
+               sn->p.flags != fr->p.flags || sn->ctx != ctx)) {
+        destroyRes(sn);
+        sn = NULL;
+        s->snap = 0;
+    }
+    if (sn == NULL) {
+        struct VGPUResourceParams p = fr->p;
+        p.bind = (1 << 1) | (1 << 3); /* render target (copy destination), sampler view */
+        p.lastLevel = 0;
+        p.nrSamples = 0;
+        p.size = 0; /* no backing: it lives on the host only */
+        uint32 h = 0;
+        if (createRes(s, ctx, &p, NULL, 0, &h) != VGPU_OK) {
+            return NULL;
+        }
+        s->snap = h;
+        sn = findRes(s, h);
+        if (sn == NULL) {
+            return NULL;
+        }
+    }
+    uint32 w[14];
+    struct Words c = {w, 0, 14};
+    pw(&c, PV_CMD(17 /* RESOURCE_COPY_REGION */, 0, 13));
+    pw(&c, sn->id);
+    pw(&c, 0);
+    pw(&c, 0);
+    pw(&c, 0);
+    pw(&c, 0);
+    pw(&c, fr->id);
+    pw(&c, 0);
+    pw(&c, 0);
+    pw(&c, 0);
+    pw(&c, 0);
+    pw(&c, fr->p.width);
+    pw(&c, fr->p.height);
+    pw(&c, 1);
+    return submitFenced(ctx, w, c.n) ? sn : NULL;
+}
+
+static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
+                            struct RastPort *rp, int32 dx, int32 dy) {
+    struct Layer *l = rp ? rp->Layer : NULL;
+    if (base->noOffscreen || base->scanRes == NULL || l == NULL || !(l->Flags & LAYEROFFSCREEN) || l->SuperBitMap ||
+        rp->BitMap == NULL || ILayers == NULL || IGraphics == NULL || IUtility == NULL || box->w == 0 ||
+        box->h == 0) {
+        return DIRECT_NO;
+    }
+    struct Layer_Info *li = l->LayerInfo;
+    struct Hook *hook = NULL;
+    ILayers->GetLayerInfoAttrs(li, LAYERINFO_ComposeHook, &hook, TAG_DONE);
+    if (hook == NULL) {
+        return DIRECT_NO;
+    }
+    uint64 t0 = usNow();
+    struct Task *me = IExec->FindTask(NULL);
+    ILayers->LockLayer(0, l);
+    struct Rectangle ob = {0, 0, -1, -1};
+    struct BitMap *obm = ILayers->GetOffScreenLayerBitMap(l, NULL, &ob);
+    APTR bml = NULL, addr = NULL;
+    uint32 bpr = 0, lpf = 0;
+    if (obm) {
+        base->share.presenting = me; /* a WaitBlitter call of the lock is ours */
+        bml = IGraphics->LockBitMapTags(obm, LBM_BaseAddress, &addr, LBM_BytesPerRow, &bpr, LBM_PixelFormat, &lpf,
+                                        TAG_DONE);
+    }
+    uint32 spf = IGraphics->GetBitMapAttr(rp->BitMap, BMA_PIXELFORMAT);
+    int32 sx = l->bounds.MinX + dx, sy = l->bounds.MinY + dy; /* the frame's place on the screen */
+    int32 ox = sx - ob.MinX, oy = sy - ob.MinY;               /* and in the off-screen bitmap */
+    int32 w = box->w, h = box->h;
+    if (sx + w - 1 > l->bounds.MaxX) {
+        w = l->bounds.MaxX - sx + 1;
+    }
+    if (sy + h - 1 > l->bounds.MaxY) {
+        h = l->bounds.MaxY - sy + 1;
+    }
+    if (ox + w - 1 > ob.MaxX - ob.MinX) {
+        w = ob.MaxX - ob.MinX - ox + 1;
+    }
+    if (oy + h - 1 > ob.MaxY - ob.MinY) {
+        h = ob.MaxY - ob.MinY - oy + 1;
+    }
+    uint32 bpp = lpf == PIXF_R5G6B5PC ? 2 : 4;
+    int rc = DIRECT_NO;
+    uint32 pieces = 0;
+    uint64 gpuFence = 0;
+    if (bml && addr && bpr && lpf == spf && (lpf == PIXF_A8R8G8B8 || lpf == PIXF_R5G6B5PC) && ox >= 0 && oy >= 0 &&
+        w > 0 && h > 0) {
+        uint8 *rows = (uint8 *)addr + (uint32)oy * bpr + (uint32)ox * bpp;
+        uint32 len = (uint32)(h - 1) * bpr + (uint32)w * bpp;
+        if (s->lastPresentFence) { /* 1.12: the previous present read the snapshot */
+            waitFence(s->lastPresentFence, 2000);
+            s->lastPresentFence = 0;
+        }
+        IExec->MutexObtain(base->mutex);
+        /* 1.11: the bitmap in blob board memory: the host GPU writes the frame (gpuPresent);
+           1.12: from a snapshot and without waiting, where the driver waits for presents */
+        struct Res *fr = findRes(s, handle);
+        struct Res *blob = fr && !base->noGpuPresent && !base->noReadback && fr->p.nrSamples <= 1
+                               ? blobHolding(rows, len)
+                               : NULL;
+        int async = blob && !base->syncGpuPresent && base->share.driverWaitsPresents;
+        struct Res *src = blob && virglFormatOf(lpf) == fr->p.format ? (async ? snapshotOf(s, ctx, fr) : fr) : NULL;
+        if (src && (gpuFence = gpuPresent(blob, src, rows, bpr, box, (uint32)w, (uint32)h, lpf)) != 0) {
+            rc = VGPU_OK;
+            if (async) {
+                s->lastPresentFence = gpuFence;
+                IExec->Forbid();
+                base->share.presentFence = gpuFence;
+                base->share.presentSerial++;
+                IExec->Permit();
+                gpuFence = 0; /* not waited for here: the driver waits before it reads */
+            }
+            if (base->gpuPresents++ == 0) {
+                LOG(1, "present: frames written by the host GPU into the window's off-screen bitmap (%s)\n",
+                    async ? "asynchronous" : "synchronous");
+            }
+        } else {
+            /* The mapping is kept while the frames go to the same rows of the same bitmap
+               (StartDMA + EndDMA per present cost ~1.5 ms: cache work over the whole range). A
+               mapping of another bitmap is dropped without EndDMA: a resize frees the old bitmap
+               and its pages are unmapped (EndDMA on them crashed). The layer is locked, so the
+               bitmap checked here is the one the transfer writes. */
+            if (s->offN && (s->offBm != obm || s->offBase != addr)) {
+                s->offN = 0; /* another bitmap: the old one may be gone */
+            }
+            if (s->offN && (s->offAddr != rows || s->offLen != len)) {
+                IExec->EndDMA(s->offAddr, s->offLen, 0); /* same bitmap, other rows: still allocated */
+                s->offN = 0;
+            }
+            if (s->offN == 0) {
+                uint64 tm = usNow();
+                uint32 n = IExec->StartDMA(rows, len, 0);
+                if (n) {
+                    if (n > s->offCap) {
+                        if (s->offList) {
+                            IExec->FreeVec(s->offList);
+                        }
+                        s->offList = IExec->AllocVecTags(n * sizeof(struct DMAEntry), AVT_Type, MEMF_SHARED, TAG_DONE);
+                        s->offCap = s->offList ? n : 0;
+                    }
+                    if (s->offList) {
+                        IExec->GetDMAList(rows, len, 0, s->offList);
+                        s->offN = n;
+                        s->offAddr = rows;
+                        s->offLen = len;
+                        s->offBm = obm;
+                        s->offBase = addr;
+                    } else {
+                        IExec->EndDMA(rows, len, 0);
+                    }
+                }
+                LOG(2, "offscreen present: new mapping, %lu pieces, %lu us\n", n, (uint32)(usNow() - tm));
+            }
+            struct Res *r = findRes(s, handle);
+            if (s->offN && r && virglFormatOf(lpf) == r->p.format) {
+                struct Req *q[5];
+                int n = 0;
+                uint8 req[HDR + 48];
+                if (r->backing) {
+                    header(req, CMD_RESOURCE_DETACH_BACKING, 0);
+                    put32(req + HDR, r->id);
+                    put32(req + HDR + 4, 0);
+                    q[n++] = plainReq(req, HDR + 8);
+                }
+                q[n++] = attachReq(r->id, s->offList, s->offN);
+                if (!base->noReadback) {
+                    putTransfer(req, CMD_TRANSFER_FROM_HOST_3D, ctx, r->id, box->x, box->y, (uint32)w, (uint32)h, 0, bpr);
+                    q[n++] = plainReq(req, HDR + 48);
+                }
+                header(req, CMD_RESOURCE_DETACH_BACKING, 0);
+                put32(req + HDR, r->id);
+                put32(req + HDR + 4, 0);
+                q[n++] = plainReq(req, HDR + 8);
+                if (r->backing) {
+                    q[n++] = attachReq(r->id, r->dma, r->ndma);
+                }
+                rc = commandBatch(q, n);
+                pieces = s->offN;
+            }
+            if (base->offPresents++ == 0) {
+                LOG(1, "present: frames straight into the window's off-screen bitmap (%lu DMA pieces)\n", pieces);
+            }
+        }
+        IExec->MutexRelease(base->mutex);
+        if (gpuFence && waitFence(gpuFence, 2000) != VGPU_OK) {
+            rc = VGPU_ERR_TIMEOUT;
+        }
+    }
+    if (bml) {
+        IGraphics->UnlockBitMap(bml);
+    }
+    presentingDone(me);
+    uint64 tHost = usNow();
+    if (rc == VGPU_OK) {
+        struct LayerComposeMsg m;
+        m.Action = LCM_DAMAGE;
+        m.LayerInfo = li;
+        m.BackBitMap = NULL;
+        m.Bounds.MinX = sx;
+        m.Bounds.MinY = sy;
+        m.Bounds.MaxX = sx + w - 1;
+        m.Bounds.MaxY = sy + h - 1;
+        IUtility->CallHookPkt(hook, l, &m);
+    }
+    ILayers->UnlockLayer(l);
+    LOG(3, "offscreen present: host %lu us, damage %lu us, %lu pieces, rc %ld\n", (uint32)(tHost - t0),
+        (uint32)(usNow() - tHost), pieces, (int32)rc);
+    return rc;
+}
+
+static int32 APICALL m_PresentToRastPort(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx,
+                                         uint32 handle, const struct VGPUBox *box, struct RastPort *rp, int32 dx,
+                                         int32 dy) {
+    presentFinish(s);
+    int d = presentDirect(s, ctx, handle, box, rp, dx, dy);
+    if (d == DIRECT_NO) {
+        d = presentOffscreen(s, ctx, handle, box, rp, dx, dy);
+    }
+    if (d != DIRECT_NO) {
+        return d;
+    }
+    return presentSync(s, ctx, handle, box, rp, dx, dy);
+}
+
+/* The 1.5 present: into the present bitmap, then a blit (mutex NOT held). */
+static int32 presentSync(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
+                         struct RastPort *rp, int32 dx, int32 dy) {
+    uint64 t0 = usNow();
+    IExec->MutexObtain(base->mutex);
+    lateLibs();
+    if (IGraphics == NULL) {
+        IExec->MutexRelease(base->mutex);
+        return VGPU_ERR_INVALID; /* boot, before graphics.library */
+    }
+    struct Req *q[5];
+    int n;
+    int rc = presentBuild(s, ctx, handle, box, rp, q, &n);
+    if (rc == VGPU_OK) {
+        rc = commandBatch(q, n);
+    }
+    LOG(3, "present: %lu us\n", (uint32)(usNow() - t0));
+    IExec->MutexRelease(base->mutex);
+    if (rc == VGPU_OK) {
+        presentShow(s, rp, dx, dy, box->w, box->h);
+    }
+    return rc;
+}
+
+/* 1.3: like PresentToRastPort, but returns once the commands are queued; the library's helper
+   task blits the picture when the host has copied it. A present still in flight in the same
+   session is waited for first. Falls back to the synchronous present for a RastPort without a
+   window layer (nothing to check it against later). */
+static int32 APICALL m_PresentToRastPortAsync(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx,
+                                              uint32 handle, const struct VGPUBox *box, struct RastPort *rp,
+                                              int32 dx, int32 dy) {
+    if (s == NULL) {
+        return VGPU_ERR_INVALID;
+    }
+    presentFinish(s);
+    int d = presentDirect(s, ctx, handle, box, rp, dx, dy);
+    if (d == DIRECT_NO) {
+        d = presentOffscreen(s, ctx, handle, box, rp, dx, dy);
+    }
+    if (d != DIRECT_NO) {
+        return d;
+    }
+    if (rp == NULL || rp->Layer == NULL || rp->Layer->Window == NULL || base->syncPresent || IIntuition == NULL ||
+        ILayers == NULL) {
+        return presentSync(s, ctx, handle, box, rp, dx, dy);
+    }
+    IExec->MutexObtain(base->mutex);
+    if (!helperStart()) {
+        IExec->MutexRelease(base->mutex);
+        return presentSync(s, ctx, handle, box, rp, dx, dy);
+    }
+    int n;
+    uint64 tb = usNow();
+    int rc = presentBuild(s, ctx, handle, box, rp, s->pq, &n);
+    if (rc == VGPU_OK) {
+        int qrc;
+        int last = batchQueue(s->pq, n, base->helper, base->helperDone, &qrc);
+        if (last < 0) {
+            batchFinish(s->pq, n, last, qrc); /* frees them */
+            rc = qrc;
+        } else {
+            s->pn = n;
+            s->plast = last;
+            s->prc = qrc;
+            s->pLayer = rp->Layer;
+            s->pScreen = ((struct Window *)rp->Layer->Window)->WScreen;
+            s->pdx = dx;
+            s->pdy = dy;
+            s->pw = box->w;
+            s->ph = box->h;
+            s->pending = 1;
+            base->tQueued = usNow();
+            base->sumQueue += base->tQueued - tb;
+            base->asyncPresents++;
+            IExec->Signal(base->helper, base->helperNew);
+            rc = qrc;
+        }
+    }
+    IExec->MutexRelease(base->mutex);
+    return rc;
+}
+
+/* 1.3: waits until the session's asynchronous present has been shown (or dropped). */
+static void APICALL m_PresentFinish(struct VividusIFace *Self, struct VGPUSession *s) {
+    if (s) {
+        presentFinish(s);
+    }
+}
+
+static int32 APICALL m_GetStatus(struct VividusIFace *Self, struct VGPUStatus *st) {
+    if (st == NULL || st->structSize < sizeof(struct VGPUStatus)) {
+        return VGPU_ERR_INVALID;
+    }
+    IExec->MutexObtain(base->mutex);
+    reap();
+    st->deviceStatus = base->common ? rd8(base->common + CC_STATUS) : 0;
+    st->started = base->started;
+    st->interrupts = base->irqCount;
+    st->pollMode = base->pollMode;
+    uint32 n = 0;
+    for (struct Req *r = base->inFlight; r; r = r->next) {
+        n++;
+    }
+    st->inFlight = n;
+    n = 0;
+    for (struct MinNode *m = base->sessions.mlh_Head; m->mln_Succ; m = m->mln_Succ) {
+        n++;
+    }
+    st->sessions = n;
+    st->contexts = __builtin_popcountll(base->ctxUsed);
+    st->resources = base->numRes;
+    st->commands = base->commands;
+    st->hostErrors = base->hostErrors;
+    st->lastHostError = base->lastHostError;
+    st->lastFence = base->nextFence;
+    st->doneFence = base->doneFence;
+    st->leftoversRemoved = base->leftovers;
+    st->irqNumber = base->irqNum;
+    IExec->MutexRelease(base->mutex);
+    return base->ready ? VGPU_OK : VGPU_ERR_NODEVICE;
+}
+
+/* ---- library ----------------------------------------------------------------------------- */
+
+static uint32 APICALL m_Obtain(struct VividusIFace *Self) { return ++Self->Data.RefCount; }
+static uint32 APICALL m_Release(struct VividusIFace *Self) { return --Self->Data.RefCount; }
+
+static const APTR main_vectors[] = {
+    (APTR)m_Obtain,         (APTR)m_Release,        NULL,
+    NULL,                   (APTR)m_OpenSession,    (APTR)m_CloseSession,
+    (APTR)m_GetParam,       (APTR)m_GetCaps,        (APTR)m_CreateContext,
+    (APTR)m_DestroyContext, (APTR)m_CreateResource, (APTR)m_DestroyResource,
+    (APTR)m_MapResource,    (APTR)m_ResourceInfo,   (APTR)m_Submit,
+    (APTR)m_TransferToHost, (APTR)m_TransferFromHost, (APTR)m_Wait,
+    (APTR)m_WaitFence,      (APTR)m_PresentToRastPort, (APTR)m_GetStatus,
+    (APTR)m_PresentToRastPortAsync, (APTR)m_PresentFinish,
+    (APTR)m_CreateResourceOn, (APTR)m_SetScanout, (APTR)m_FlushResource,
+    (APTR)m_GetDisplay, (APTR)m_GetDisplayShare, (APTR)m_CreateBlobBuffer, (APTR)m_MapBlob, (APTR)m_UnmapBlob,
+    (APTR)m_FlushResourceAsync, (APTR)-1};
+
+static uint32 APICALL lm_Obtain(struct LibraryManagerInterface *Self) { return ++Self->Data.RefCount; }
+static uint32 APICALL lm_Release(struct LibraryManagerInterface *Self) { return --Self->Data.RefCount; }
+
+static void closeLibs(void) {
+    if (IUtility) IExec->DropInterface((struct Interface *)IUtility);
+    if (UtilityBase) IExec->CloseLibrary(UtilityBase);
+    IUtility = NULL;
+    UtilityBase = NULL;
+    if (ILayers) IExec->DropInterface((struct Interface *)ILayers);
+    if (LayersBase) IExec->CloseLibrary(LayersBase);
+    if (IIntuition) IExec->DropInterface((struct Interface *)IIntuition);
+    if (IntuitionBase) IExec->CloseLibrary(IntuitionBase);
+    ILayers = NULL;
+    LayersBase = NULL;
+    IIntuition = NULL;
+    IntuitionBase = NULL;
+    if (ITimer) IExec->DropInterface((struct Interface *)ITimer);
+    ITimer = NULL;
+    if (IGraphics) IExec->DropInterface((struct Interface *)IGraphics);
+    if (GfxBase) IExec->CloseLibrary(GfxBase);
+    if (IPCI) IExec->DropInterface((struct Interface *)IPCI);
+    if (ExpansionBase) IExec->CloseLibrary(ExpansionBase);
+    if (IDOS) IExec->DropInterface((struct Interface *)IDOS);
+    if (DOSBase) IExec->CloseLibrary(DOSBase);
+    IGraphics = NULL;
+    GfxBase = NULL;
+    IPCI = NULL;
+    ExpansionBase = NULL;
+    IDOS = NULL;
+    DOSBase = NULL;
+}
+
+static BPTR APICALL lm_Expunge(struct LibraryManagerInterface *Self) {
+    BPTR seg = 0;
+    if (base->lib.lib_OpenCnt == 0 && base->helper == NULL) {
+        seg = base->seglist;
+        IExec->Remove(&base->lib.lib_Node);
+        IExec->MutexObtain(base->mutex);
+        struct VGPUSession *s;
+        while ((s = (struct VGPUSession *)IExec->GetHead((struct List *)&base->sessions)) != NULL) {
+            closeSession(s); /* left open by a program that crashed */
+        }
+        reap();
+        stopDevice();
+        poolFreeAll();
+        IExec->MutexRelease(base->mutex);
+        IExec->FreeSysObject(ASOT_MUTEX, base->mutex);
+        IExec->FreeVec(base->res);
+        closeLibs();
+        IExec->DeleteLibrary(&base->lib);
+    } else {
+        base->lib.lib_Flags |= LIBF_DELEXP;
+    }
+    return seg;
+}
+
+static struct Library *APICALL lm_Open(struct LibraryManagerInterface *Self, uint32 version) {
+    struct Library *lib = Self->Data.LibBase;
+    lib->lib_OpenCnt++;
+    lib->lib_Flags &= ~LIBF_DELEXP;
+    return lib;
+}
+
+static BPTR APICALL lm_Close(struct LibraryManagerInterface *Self) {
+    struct Library *lib = Self->Data.LibBase;
+    lib->lib_OpenCnt--;
+    if (lib->lib_OpenCnt == 0 && (lib->lib_Flags & LIBF_DELEXP)) {
+        return lm_Expunge(Self);
+    }
+    return 0;
+}
+
+static const APTR lib_manager_vectors[] = {(APTR)lm_Obtain, (APTR)lm_Release, NULL,   NULL, (APTR)lm_Open,
+                                           (APTR)lm_Close,  (APTR)lm_Expunge, NULL, (APTR)-1};
+
+static const struct TagItem lib_managerTags[] = {{MIT_Name, (Tag) "__library"},
+                                                 {MIT_VectorTable, (Tag)lib_manager_vectors},
+                                                 {MIT_Version, 1},
+                                                 {TAG_DONE, 0}};
+static const struct TagItem main_Tags[] = {
+    {MIT_Name, (Tag) "main"}, {MIT_VectorTable, (Tag)main_vectors}, {MIT_Version, 1}, {TAG_DONE, 0}};
+static const CONST_APTR libInterfaces[] = {lib_managerTags, main_Tags, NULL};
+
+static struct Library *libInit(struct Library *lib, BPTR seglist, struct ExecIFace *iexec) {
+    IExec = iexec;
+    /* As a Kickstart module the library's data survives a warm reboot (the Kickstart image in
+       memory is started again, not loaded again): pointers from the earlier boot must not be
+       taken for live ones (1.5: a stale ITimer crashed the warm boot) */
+    IDOS = NULL;
+    IPCI = NULL;
+    IGraphics = NULL;
+    ITimer = NULL;
+    IIntuition = NULL;
+    ILayers = NULL;
+    IntuitionBase = LayersBase = DOSBase = ExpansionBase = GfxBase = NULL;
+    IUtility = NULL; /* 1.11: missed since 1.8: the first GL present after a warm reboot called */
+    UtilityBase = NULL; /* CallHookPkt through the earlier boot's interface (ISI at 0) */
+    IExec->DebugPrintF("[vividus.library] libInit %p\n", lib);
+    base = (struct VGPUBase *)lib;
+    lib->lib_Node.ln_Type = NT_LIBRARY;
+    lib->lib_Node.ln_Pri = 0;
+    lib->lib_Node.ln_Name = (STRPTR)LIBNAME;
+    lib->lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
+    lib->lib_Version = VERSION;
+    lib->lib_Revision = REVISION;
+    lib->lib_IdString = (STRPTR)VSTRING;
+    base->seglist = seglist;
+    IExec->NewMinList(&base->sessions);
+    base->mutex = IExec->AllocSysObjectTags(ASOT_MUTEX, ASOMUTEX_Recursive, TRUE, TAG_DONE);
+    base->share.dirty[2] = base->share.dirty[3] = -1; /* empty */
+    base->noGpuPresent = 1; /* until a session reads ENV:Vividus/GpuPresent */
+    base->res = IExec->AllocVecTags(MAX_RES * sizeof(struct Res *), AVT_ClearWithValue, 0, TAG_DONE);
+    /* 1.5: only expansion.library (PCI) is needed to start; the rest is opened on first use
+       (lateLibs), so the library also starts at boot from the Kickstart, before DOS */
+    ExpansionBase = IExec->OpenLibrary("expansion.library", 50);
+    IPCI = ExpansionBase ? (struct PCIIFace *)IExec->GetInterface(ExpansionBase, "pci", 1, NULL) : NULL;
+    if (!IPCI || !base->mutex || !base->res) {
+        if (base->res) {
+            IExec->FreeVec(base->res);
+        }
+        IExec->DebugPrintF("[vividus.library] init failed: pci %p mutex %p\n", IPCI, base->mutex);
+        if (base->mutex) {
+            IExec->FreeSysObject(ASOT_MUTEX, base->mutex);
+        }
+        closeLibs();
+        return NULL;
+    }
+    lateLibs();
+    return lib;
+}
+
+static const struct TagItem libCreateTags[] = {{CLT_DataSize, sizeof(struct VGPUBase)},
+                                               {CLT_InitFunc, (Tag)libInit},
+                                               {CLT_Interfaces, (Tag)libInterfaces},
+                                               {TAG_DONE, 0}};
+
+static const struct Resident lib_res __attribute__((used)) = {
+    RTC_MATCHWORD, (struct Resident *)&lib_res, (APTR)(&lib_res + 1), RTF_NATIVE | RTF_AUTOINIT, VERSION,
+    NT_LIBRARY,    0, (STRPTR)LIBNAME, (STRPTR)VSTRING, (APTR)libCreateTags};
+
+/* A library run as a program does nothing. */
+int32 _start(void) { return RETURN_FAIL; }

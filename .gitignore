@@ -1,0 +1,16 @@
+probe/probe
+library/build/
+dist/
+chip/build/
+tools/*/gfx2d
+tools/listmodes/listmodes
+tools/allocbench/allocbench
+tools/libflush/libflush
+tools/lockbm/lockbm
+tools/readpix/readpix
+tools/nocomp/nocomp
+tools/gfxtest/gfxtest
+tools/copybench/copybench
+tools/comptest/comptest
+/build/
+install/local.env

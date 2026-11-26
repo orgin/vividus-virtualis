@@ -1,0 +1,649 @@
+/*
+ * flush.c -- the flush task: shows the screen bitmap graphics.library drew on the host.
+ *
+ * The scanout is a virgl resource whose backing is the visible origin of the screen bitmap
+ * itself (X8R8G8B8 for A8R8G8B8 screens, B5G6R5 for R5G6B5PC: the same bytes); for CLUT
+ * screens a 32-bit shadow, filled through the palette.
+ *
+ * What changed: with GRANTDIRECTACCESS graphics.library draws everything with the CPU (the 2D
+ * functions in blit.c are not called without BIF_BLITTER) and only calls WaitBlitter before
+ * touching board memory. After a WaitBlitter the whole visible screen is transferred and
+ * flushed, in that update and the next; otherwise only rectangles: the soft pointer's when it
+ * moved (bi->MouseRect) and those of vividus.library's GL presents (VGPUDisplayShare: their
+ * WaitBlitter calls do not count, the library hands over what they changed, and no update
+ * runs while a direct present is between its write and its pointer repair). A whole screen
+ * once a second anyway. Each tick is the mode's refresh rate.
+ *
+ * Updates are paced: after one, none for as long as it took. Each flush costs the host about
+ * the same whatever its size (QEMU's egl-headless display reads the whole display back), and
+ * the GL work waits behind it in the same queue: updating at every change made Seascape
+ * drop from 35 to 9 fps. What changes meanwhile is collected for the next update.
+ *
+ * The tick is also the vblank: GetVSyncState toggles, WaitVerticalSync waiters wake, and
+ * bi->SoftInterrupt is caused while SetInterrupt has enabled it.
+ *
+ * Lessons: priority 10 (lower starves under 2D load),
+ * CreateTaskTags (not AllocVec + AddTask), never AbortIO the timer request (races
+ * timer.device's reply), let it run out instead.
+ */
+#include "vgc.h"
+#include <proto/exec.h>
+
+extern struct ExecIFace *g_IExec;
+#ifdef VGC_TIMING
+extern uint64 g_tTransfer, g_tFlush;
+#ifdef VGC_TIMING
+extern uint64 g_gpuWaitUs[4];
+extern uint32 g_gpuWaitN[4];
+#endif
+#endif
+
+uint64 vgc_UsNow(void) {
+    struct VGC *v = g_vgc;
+    if (v == NULL || v->ITimer == NULL) {
+        return 0;
+    }
+    struct TimeVal tv;
+    v->ITimer->GetUpTime(&tv);
+    return (uint64)tv.Seconds * 1000000 + tv.Microseconds;
+}
+
+static void findTimer(struct VGC *v) {
+    struct ExecIFace *IExec = v->IExec;
+    IExec->Forbid();
+    struct Library *tb = (struct Library *)IExec->FindName(&((struct ExecBase *)IExec->Data.LibBase)->DeviceList,
+                                                          "timer.device");
+    struct TimerIFace *t = tb ? (struct TimerIFace *)IExec->GetInterface(tb, "main", 1, NULL) : NULL;
+    if (t && t->GetUpTime == NULL) { /* listed before its interface is filled in (boot) */
+        IExec->DropInterface((struct Interface *)t);
+        t = NULL;
+    }
+    v->ITimer = t;
+    IExec->Permit();
+}
+
+void vgc_WaitVblank(void) {
+    struct VGC *v = g_vgc;
+    struct ExecIFace *IExec = v->IExec;
+    if (!v->flushRunning) {
+        return;
+    }
+    BYTE sig = IExec->AllocSignal(-1);
+    if (sig < 0) {
+        return;
+    }
+    uint32 mask = 1UL << sig;
+    int slot = -1;
+    IExec->Forbid();
+    for (int i = 0; i < MAX_WAITERS && slot < 0; i++) {
+        if (v->waiters[i] == NULL) {
+            slot = i;
+            v->waiterSig[i] = mask;
+            v->waiters[i] = IExec->FindTask(NULL);
+        }
+    }
+    IExec->Permit();
+    if (slot >= 0) {
+        IExec->Wait(mask);
+    }
+    IExec->FreeSignal(sig);
+}
+
+static void vblank(struct VGC *v) {
+    struct ExecIFace *IExec = v->IExec;
+    v->vblankPhase ^= 1;
+    v->vblankCount++;
+    v->lastVblankUs = vgc_UsNow();
+    IExec->Forbid();
+    for (int i = 0; i < MAX_WAITERS; i++) {
+        if (v->waiters[i]) {
+            IExec->Signal(v->waiters[i], v->waiterSig[i]);
+            v->waiters[i] = NULL;
+        }
+    }
+    IExec->Permit();
+    struct BoardInfo *bi = v->bi;
+    if (v->irqEnabled && bi->SoftInterrupt.is_Code) {
+        IExec->Cause(&bi->SoftInterrupt);
+    }
+}
+
+static void dropScanout(struct VGC *v) {
+    if (v->scanRes) {
+        v->IVGPU->DestroyResource(v->session, v->scanRes);
+        v->scanRes = 0;
+    }
+}
+
+/* CLUT: the palette-converted copy of a rectangle of the visible screen (at origin, bpr bytes
+   per row) into the shadow (shadowW pixels per row) */
+static void clutToShadow(struct VGC *v, const uint8 *origin, uint32 bpr, uint32 shadowW, uint32 x, uint32 y, uint32 w,
+                         uint32 h) {
+    const uint32 *pal = v->palette;
+    for (uint32 j = 0; j < h; j++) {
+        const uint8 *src = origin + (y + j) * bpr + x;
+        uint32 *dst = (uint32 *)v->shadow + (y + j) * shadowW + x;
+        for (uint32 i = 0; i < w; i++) {
+            dst[i] = pal[src[i]];
+        }
+    }
+}
+
+/* A new scanout for the screen bitmap at src (w x h, format, bpr). The new one is shown
+   before the old one goes. */
+static BOOL buildScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 format, uint32 bpr) {
+    struct ExecIFace *IExec = v->IExec;
+    struct VGPUResourceParams p;
+    memset(&p, 0, sizeof(p));
+    p.target = PIPE_TEXTURE_2D;
+    p.bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW | VIRGL_BIND_SCANOUT;
+    p.width = w;
+    p.height = h;
+    p.depth = 1;
+    p.arraySize = 1;
+    uint8 *mem;
+    uint32 size;
+    if (format == RGBFB_CLUT) {
+        uint32 need = w * h * 4;
+        if (v->shadowSize < need) {
+            if (v->shadow) {
+                IExec->FreeVec(v->shadow);
+            }
+            v->shadow = IExec->AllocVecTags(need, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
+                                            AVT_Alignment, 4096, AVT_ClearWithValue, 0, TAG_DONE);
+            v->shadowSize = v->shadow ? need : 0;
+        }
+        if (v->shadow == NULL) {
+            return FALSE;
+        }
+        p.format = VIRGL_FORMAT_B8G8R8X8_UNORM;
+        mem = v->shadow;
+        size = need;
+    } else if (format == RGBFB_A8R8G8B8) {
+        /* bytes A,R,G,B = X8R8G8B8 (32-bit screens were B8G8R8A8 first: graphics.library's
+           alpha compositing drew icons white on them) */
+        p.format = VIRGL_FORMAT_X8R8G8B8_UNORM;
+        mem = src;
+        size = (h - 1) * bpr + w * 4;
+    } else if (format == RGBFB_R5G6B5PC) {
+        p.format = VIRGL_FORMAT_B5G6R5_UNORM;
+        mem = src;
+        size = (h - 1) * bpr + w * 2;
+    } else {
+        static uint32 told;
+        if (told != format) {
+            told = format;
+            IExec->DebugPrintF("[vividus.chip] screen format %ld not supported\n", format);
+        }
+        return FALSE;
+    }
+    uint32 handle = 0;
+    int32 rc = v->IVGPU->CreateResourceOn(v->session, v->ctx, &p, mem, size, &handle);
+    if (rc != VGPU_OK) {
+        IExec->DebugPrintF("[vividus.chip] scanout %ldx%ld format %ld: error %ld\n", w, h, format, rc);
+        return FALSE;
+    }
+    /* the host's texture starts empty: filled before it is shown (else black until the next
+       whole-screen update) */
+    struct VGPUBox box = {0, 0, 0, w, h, 1};
+    uint32 stride = bpr;
+    vgc_GpuWait(v);
+    if (format == RGBFB_CLUT) {
+        clutToShadow(v, src, bpr, w, 0, 0, w, h);
+        stride = w * 4;
+    }
+    rc = v->IVGPU->TransferToHost(v->session, v->ctx, handle, &box, 0, stride, 0, 0);
+    if (rc == VGPU_OK) {
+        rc = v->IVGPU->SetScanout(v->session, 0, handle, &box);
+    }
+    if (rc != VGPU_OK) {
+        IExec->DebugPrintF("[vividus.chip] set scanout: error %ld\n", rc);
+        v->IVGPU->DestroyResource(v->session, handle);
+        return FALSE;
+    }
+    v->IVGPU->FlushResource(v->session, handle, &box);
+    dropScanout(v);
+    v->scanRes = handle;
+    v->scanMem = mem;
+    v->scanSrc = src;
+    v->scanW = w;
+    v->scanH = h;
+    v->scanFormat = format;
+    v->scanBpr = bpr;
+    IExec->DebugPrintF("[vividus.chip] scanout %ldx%ld format %ld at %p (bpr %ld)\n", w, h, format, src, bpr);
+    return TRUE;
+}
+
+/* Makes the scanout show the screen bitmap graphics.library shows now (built again when it
+   moved, changed size or format; dropped when the display stays off). FALSE: nothing to show. */
+static BOOL scanoutReady(struct VGC *v) {
+    struct ExecIFace *IExec = v->IExec;
+    IExec->MutexObtain(v->stateLock);
+    uint8 *pan = v->panMem;
+    uint32 panW = v->panWidth, fmt = v->panFormat, w = v->modeW, h = v->modeH;
+    int32 px = v->panX, py = v->panY;
+    int on = v->displayOn && !v->dpmsOff, dpmsOff = v->dpmsOff;
+    IExec->MutexRelease(v->stateLock);
+    /* graphics.library turns the display off around setting a mode, also the one already
+       shown (programs such as WBPattern and ScreenMode do that when they start), and waits for
+       a vblank meanwhile: the last picture stays (no updates while off) and goes only when the
+       display stays off (VGC_OFFGRACE) or DPMS turns it off */
+    uint64 now = vgc_UsNow();
+    if (on) {
+        v->offSinceUs = 0;
+    } else if (v->offSinceUs == 0) {
+        v->offSinceUs = now; /* 0 before timer.device: then off at once */
+    }
+    if (!on || pan == NULL || w == 0 || h == 0) {
+        if (!on && v->scanRes && (dpmsOff || now == 0 || now - v->offSinceUs >= VGC_OFFGRACE)) {
+#ifdef VGC_DISPDEBUG
+            IExec->DebugPrintF("[vgcdisp] scanout off: displayOn %ld dpmsOff %ld\n", v->displayOn, v->dpmsOff);
+#endif
+            struct VGPUBox none = {0, 0, 0, 0, 0, 0};
+            v->IVGPU->SetScanout(v->session, 0, 0, &none);
+            dropScanout(v);
+        }
+        return FALSE;
+    }
+    uint32 bpp = vgc_Bpp(fmt);
+    uint32 bpr = panW * bpp;
+    if (px < 0) {
+        px = 0;
+    }
+    if (py < 0) {
+        py = 0;
+    }
+    uint8 *src = pan + (uint32)py * bpr + (uint32)px * bpp;
+    if (src < v->mem || src + (h - 1) * bpr + w * bpp > v->mem + v->memSize) {
+        return FALSE; /* not in board memory: not a screen of ours */
+    }
+    if (v->scanRes == 0 || v->scanSrc != src || v->scanW != w || v->scanH != h || v->scanFormat != fmt ||
+        v->scanBpr != bpr) {
+#ifdef VGC_DISPDEBUG
+        IExec->DebugPrintF("[vgcdisp] rebuild: res %ld src %p/%p w %ld/%ld h %ld/%ld fmt %ld/%ld bpr %ld/%ld\n", v->scanRes,
+                           v->scanSrc, src, v->scanW, w, v->scanH, h, v->scanFormat, fmt, v->scanBpr, bpr);
+#endif
+        if (!buildScanout(v, src, w, h, fmt, bpr)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* library 1.13: the flush, not waited for; the flush task gets flushDoneSig when it is shown */
+static int32 flushAsync(struct VGC *v, const struct VGPUBox *box) {
+    /* (only the flush task updates; v->flushTask may not be set yet when it starts) */
+    int32 rc = v->IVGPU->FlushResourceAsync(v->session, v->scanRes, box, v->IExec->FindTask(NULL), v->flushDoneSig);
+    v->flushInFlight = rc == VGPU_OK;
+    return rc;
+}
+
+/* Shows a rectangle of the visible screen (scanout coordinates, clipped): one transfer from
+   the screen bitmap (or the CLUT shadow) and a flush. With library 1.13 the flush is not
+   waited for and one update is in flight at most: FALSE when the previous one has not been
+   shown yet (nothing sent; the caller keeps what changed for the next tick). */
+static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1) {
+    x0 = x0 > 0 ? x0 : 0;
+    y0 = y0 > 0 ? y0 : 0;
+    x1 = x1 < (int32)v->scanW - 1 ? x1 : (int32)v->scanW - 1;
+    y1 = y1 < (int32)v->scanH - 1 ? y1 : (int32)v->scanH - 1;
+    if (x0 > x1 || y0 > y1) {
+        return TRUE;
+    }
+    if (v->asyncFlush && v->flushInFlight) {
+        if (vgc_UsNow() - v->flushSentUs < 500000) {
+            VGC_COUNT(17);
+            v->flushBusy++;
+            return FALSE; /* the host is still on the previous update (its answer signals us) */
+        }
+        v->flushInFlight = 0; /* no answer in half a second: do not stop showing updates */
+        static int told;
+        if (told++ < 3) {
+            v->IExec->DebugPrintF("[vividus.chip] update not answered after 0.5 s\n");
+        }
+    }
+    /* the pause after the update counts from here, as with the waiting flush: the wait for a GL
+       present's copy below is part of what the update cost (fewer updates while GL frames come) */
+    v->flushSentUs = vgc_UsNow();
+    uint32 x = x0, y = y0, w = x1 - x0 + 1, h = y1 - y0 + 1;
+    uint32 stride = v->scanBpr, offset;
+    vgc_GpuWait(v); /* the host's transfer reads board memory with its CPU at once */
+    if (v->scanFormat == RGBFB_CLUT) {
+        clutToShadow(v, v->scanSrc, v->scanBpr, v->scanW, x, y, w, h);
+        stride = v->scanW * 4;
+        offset = y * stride + x * 4;
+    } else {
+        offset = y * stride + x * vgc_Bpp(v->scanFormat);
+    }
+    struct VGPUBox box = {x, y, 0, w, h, 1};
+#ifdef VGC_TIMING
+    uint64 ta = vgc_UsNow();
+    int32 trc = v->IVGPU->TransferToHost(v->session, v->ctx, v->scanRes, &box, 0, stride, 0, offset);
+    uint64 tb = vgc_UsNow();
+    int32 frc = trc == VGPU_OK ? (v->asyncFlush ? flushAsync(v, &box) : v->IVGPU->FlushResource(v->session, v->scanRes, &box))
+                               : trc;
+    g_tTransfer += tb - ta;
+    g_tFlush += vgc_UsNow() - tb;
+    if (trc != VGPU_OK || frc != VGPU_OK) {
+#else
+    if (v->IVGPU->TransferToHost(v->session, v->ctx, v->scanRes, &box, 0, stride, 0, offset) != VGPU_OK ||
+        (v->asyncFlush ? flushAsync(v, &box) : v->IVGPU->FlushResource(v->session, v->scanRes, &box)) != VGPU_OK) {
+#endif
+        v->flushErrors++;
+        if (v->flushErrors < 5) {
+            v->IExec->DebugPrintF("[vividus.chip] present failed\n");
+        }
+        return TRUE;
+    }
+    v->flushes++;
+    return TRUE;
+}
+
+/* The whole visible screen. FALSE: deferred (see presentBox). */
+static BOOL presentFull(struct VGC *v) {
+    return scanoutReady(v) ? presentBox(v, 0, 0, v->scanW - 1, v->scanH - 1) : TRUE;
+}
+
+#ifdef VGC_TIMING
+uint32 g_calls[24];
+uint64 g_tTransfer, g_tFlush;
+/* every 128 updates: their average and longest time, and the call counts since */
+static void timingNote(struct VGC *v, BOOL full, uint64 d) {
+    static uint64 sum[2], mx[2];
+    static uint32 n[2], total;
+    static uint64 since;
+    uint64 now = vgc_UsNow();
+    if (since == 0) {
+        since = now;
+    }
+    sum[full] += d;
+    mx[full] = d > mx[full] ? d : mx[full];
+    n[full]++;
+    if (++total < 128) {
+        return;
+    }
+    v->IExec->DebugPrintF("[vividus.chip] %lu updates in %lu ms: %lu full avg %lu max %lu us, %lu boxes avg %lu max %lu us; "
+                          "waits %lu, presenting %lu, held %lu, box %lu, composes %lu, damage %lu\n",
+                          total, (uint32)((now - since) / 1000), n[1], n[1] ? (uint32)(sum[1] / n[1]) : 0,
+                          (uint32)mx[1], n[0], n[0] ? (uint32)(sum[0] / n[0]) : 0, (uint32)mx[0], g_calls[9],
+                          g_calls[14], g_calls[16], g_calls[15], g_calls[17], g_calls[18]);
+    v->IExec->DebugPrintF("[vividus.chip]   2D calls: fill %lu inv %lu blit %lu blitnm %lu tmpl %lu pat %lu line %lu p2c %lu p2d %lu; slot50 %lu; host copies %lu\n",
+                          g_calls[0], g_calls[1], g_calls[2], g_calls[3], g_calls[4], g_calls[5], g_calls[6], g_calls[7],
+                          g_calls[8], g_calls[19], g_calls[20]);
+    v->IExec->DebugPrintF("[vividus.chip]   per update: transfer call %lu us, flush call %lu us\n",
+                          (uint32)(g_tTransfer / total), (uint32)(g_tFlush / total));
+    v->IExec->DebugPrintF("[vividus.chip]   GPU copies %lu fills %lu; waits (n / us): flush %lu/%lu compose %lu/%lu present %lu/%lu "
+                          "other %lu/%lu\n",
+                          v->gpuCopies, v->gpuFills, g_gpuWaitN[0], (uint32)g_gpuWaitUs[0], g_gpuWaitN[1], (uint32)g_gpuWaitUs[1],
+                          g_gpuWaitN[2], (uint32)g_gpuWaitUs[2], g_gpuWaitN[3], (uint32)g_gpuWaitUs[3]);
+    v->gpuCopies = v->gpuFills = 0;
+    for (int i = 0; i < 4; i++) {
+        g_gpuWaitUs[i] = 0;
+        g_gpuWaitN[i] = 0;
+    }
+    g_tTransfer = g_tFlush = 0;
+    for (int i = 0; i < 24; i++) {
+        g_calls[i] = 0;
+    }
+    for (int i = 0; i < 2; i++) {
+        sum[i] = mx[i] = 0;
+        n[i] = 0;
+    }
+    total = 0;
+    since = now;
+}
+#endif
+
+static void unite(WORD *a, const WORD *b) {
+    if (b[2] < b[0]) {
+        return; /* b empty */
+    }
+    if (a[2] < a[0]) {
+        a[0] = b[0], a[1] = b[1], a[2] = b[2], a[3] = b[3];
+        return;
+    }
+    a[0] = b[0] < a[0] ? b[0] : a[0];
+    a[1] = b[1] < a[1] ? b[1] : a[1];
+    a[2] = b[2] > a[2] ? b[2] : a[2];
+    a[3] = b[3] > a[3] ? b[3] : a[3];
+}
+
+static void empty(WORD *a) {
+    a[0] = a[1] = 0;
+    a[2] = a[3] = -1;
+}
+
+/* The soft pointer: graphics.library draws it into the screen without calling the driver,
+   but keeps its rectangle in bi->MouseRect (display coordinates = scanout coordinates). When
+   it moved or changed image, the old and new rectangles go into the next update, and once
+   more into the one after it (the pointer may be drawn after we looked). */
+static void pointerTick(struct VGC *v) {
+    struct BoardInfo *bi = v->bi;
+    WORD r[4] = {bi->MouseRect[0], bi->MouseRect[1], bi->MouseRect[2], bi->MouseRect[3]};
+    APTR img = bi->MouseRendered ? bi->MouseRendered : bi->MouseImage;
+    if (r[0] != v->mouseRect[0] || r[1] != v->mouseRect[1] || r[2] != v->mouseRect[2] || r[3] != v->mouseRect[3] ||
+        img != v->mouseImage) {
+        WORD now[4];
+        empty(now);
+        unite(now, v->mouseRect);
+        unite(now, r);
+        for (int i = 0; i < 4; i++) {
+            v->mouseRect[i] = r[i];
+        }
+        v->mouseImage = img;
+        unite(v->pending, now);
+        if (!v->mousePending) {
+            empty(v->mouseDirty);
+        }
+        unite(v->mouseDirty, now);
+        v->mousePending = 1;
+    }
+}
+
+/* After an update: what the next one must show again. The pointer's last change (see
+   pointerTick), and after a full update the pointer's square, twice: the full update may have
+   caught it taken off for drawing nearby (the host reads the screen later than we ask, while
+   the CPU goes on drawing). */
+static void afterUpdate(struct VGC *v, BOOL full) {
+    if (v->mousePending) {
+        unite(v->pending, v->mouseDirty);
+        v->mousePending = 0;
+    }
+    if (full) {
+        v->ptrRepaint = 2;
+    }
+    if (v->ptrRepaint) {
+        v->ptrRepaint--;
+        unite(v->pending, v->mouseRect);
+    }
+}
+
+/* what the 2D functions drew on the visible screen (blitter regime) */
+static void takeDrawn(struct VGC *v) {
+    WORD r[4];
+    v->IExec->Forbid();
+    WORD *d = v->drawDirty;
+    r[0] = d[0], r[1] = d[1], r[2] = d[2], r[3] = d[3];
+    d[0] = d[1] = 0;
+    d[2] = d[3] = -1;
+    v->IExec->Permit();
+    unite(v->pending, r);
+}
+
+/* vividus.library 1.7: the rectangles its GL presents changed */
+static void takeShared(struct VGC *v) {
+    volatile WORD *d = v->share->dirty;
+    WORD r[4];
+    v->IExec->Forbid();
+    r[0] = d[0], r[1] = d[1], r[2] = d[2], r[3] = d[3];
+    d[0] = d[1] = 0;
+    d[2] = d[3] = -1;
+    v->IExec->Permit();
+    unite(v->pending, r);
+}
+
+static void flushTask(void) {
+    struct VGC *v = g_vgc;
+    struct ExecIFace *IExec = v->IExec;
+    BYTE sig = IExec->AllocSignal(-1);
+    v->flushSig = sig >= 0 ? 1UL << sig : 0;
+    BYTE dsig = IExec->AllocSignal(-1);
+    v->flushDoneSig = dsig >= 0 ? 1UL << dsig : 0; /* library 1.13: an update was shown */
+    struct MsgPort *port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
+    struct TimeRequest *tr = port ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
+                                                              ASOIOR_ReplyPort, port, TAG_DONE)
+                                  : NULL;
+    int timerOpen = 0, timerPending = 0;
+    uint32 ticks = 0;
+    int deferred = 0; /* this tick's update waits for a present to end */
+    v->mouseRect[2] = v->mouseRect[3] = -1;
+    empty(v->pending);
+    v->composeDirty[2] = v->composeDirty[3] = -1;
+    v->composeAgain[2] = v->composeAgain[3] = -1;
+    v->drawDirty[2] = v->drawDirty[3] = -1;
+    v->drawSeen = v->drawSerial - 1; /* a full present first */
+    if (v->shareDirty && v->flushSig) {
+        v->share->driverSignal = v->flushSig;
+        v->share->driverTask = IExec->FindTask(NULL);
+    }
+    v->flushRunning = 1;
+    IExec->DebugPrintF("[vividus.chip] flush task running\n");
+    for (;;) {
+        if (!timerOpen && tr && IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)tr, 0) == 0) {
+            timerOpen = 1;
+            findTimer(v);
+        }
+        if (timerOpen && v->ITimer == NULL) {
+            findTimer(v);
+        }
+        if (timerOpen && !timerPending) {
+            tr->Request.io_Command = TR_ADDREQUEST;
+            tr->Time.Seconds = 0;
+            tr->Time.Microseconds = v->refreshUs;
+            IExec->SendIO((struct IORequest *)tr);
+            timerPending = 1;
+        }
+        uint32 got = IExec->Wait(v->flushSig | v->flushDoneSig | (timerOpen ? 1UL << port->mp_SigBit : 0));
+        if ((got & v->flushDoneSig) && v->flushInFlight) {
+            /* the host has shown the update: none for as long as it took (its display updates
+               take turns with GL in QEMU's main thread; the waiting flush paced like this) */
+            uint64 now = vgc_UsNow();
+            v->flushInFlight = 0;
+            v->holdUntil = now + (now - v->flushSentUs);
+        }
+#ifdef VGC_FLUSHSTATS
+        {
+            static uint32 wakes, lastTicks, lastFlushes, lastBusy;
+            static uint64 since;
+            wakes++;
+            uint64 now = vgc_UsNow();
+            if (since == 0) {
+                since = now;
+            } else if (now - since >= 5000000) {
+                IExec->DebugPrintF("[vgcstat] 5 s: %lu wakes, %lu ticks, %lu updates, %lu put off (busy)\n",
+                                   wakes, ticks - lastTicks, v->flushes - lastFlushes, v->flushBusy - lastBusy);
+                wakes = 0, lastTicks = ticks, lastFlushes = v->flushes, lastBusy = v->flushBusy;
+                since = now;
+            }
+        }
+#endif
+        int tick = !timerOpen; /* before timer.device: every wake is a tick */
+        if (timerPending && IExec->CheckIO((struct IORequest *)tr)) {
+            IExec->WaitIO((struct IORequest *)tr);
+            timerPending = 0;
+            tick = 1;
+        }
+        if (tick) {
+            ticks++;
+            vblank(v);
+            if (ticks % (v->refreshUs ? 1000000 / v->refreshUs : 60) == 1 || v->panMem != v->composePan) {
+                v->composePan = v->panMem;
+                vgc_ComposeScanLater(v); /* new composited screens: their compose hooks get wrapped */
+            }
+        } else if (deferred && !(v->share && v->share->presenting)) {
+            deferred = 0; /* the present this tick waited for has ended (the library woke us) */
+        } else {
+            continue; /* changes are presented at the next tick */
+        }
+        /* With GRANTDIRECTACCESS we never learn what changed, only that the CPU is about to
+           draw (WaitBlitter, state changes): then the whole screen, in this update and the
+           next (drawing that began after WaitBlitter ends within them); else only the
+           pointer's rectangles and those of the library's GL presents. Once a second the
+           whole screen anyway, for anything drawn unannounced.
+           Paced: after an update, none for as long as it took (the host is busy with it: it
+           reads the whole display back for each flush, whatever its size, so updates as fast
+           as the CPU draws would leave nothing for GL; what changed meanwhile is collected). */
+        uint32 ds = v->drawSerial;
+        if (ds != v->drawSeen) {
+            v->drawSeen = ds;
+            v->fullPending = 2;
+        }
+        uint32 second = v->refreshUs ? 1000000 / v->refreshUs : 60;
+        if (v->share && v->share->presenting) {
+            /* a direct present is between its write and the pointer's repair: the screen is
+               not whole now. The library wakes us when it is (library 1.7), else next tick. */
+            VGC_COUNT(14);
+            if (v->shareDirty) {
+                v->share->driverWaiting = 1;
+                deferred = v->share->presenting != NULL; /* it may have ended meanwhile */
+                if (!deferred) {
+                    v->share->driverWaiting = 0;
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        deferred = 0;
+        if (v->shareDirty) {
+            takeShared(v);
+        }
+        vgc_TakeComposed(v, v->pending);
+        takeDrawn(v);
+        pointerTick(v);
+        uint64 t0 = vgc_UsNow();
+        if (t0 < v->holdUntil) {
+            VGC_COUNT(16);
+            continue;
+        }
+        BOOL full = v->fullPending > 0 || ticks - v->lastFull >= second;
+        if (full) {
+            if (!presentFull(v)) {
+                continue; /* the previous update is still on its way: next tick */
+            }
+            if (v->fullPending) {
+                v->fullPending--;
+            }
+            v->lastFull = ticks;
+        } else if (v->pending[2] >= v->pending[0]) {
+            VGC_COUNT(15);
+            if (scanoutReady(v) && !presentBox(v, v->pending[0], v->pending[1], v->pending[2], v->pending[3])) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        empty(v->pending);
+        afterUpdate(v, full);
+        uint64 t1 = vgc_UsNow();
+        v->holdUntil = t1 + (t1 - t0);
+#ifdef VGC_TIMING
+        timingNote(v, full, t1 - t0);
+#endif
+    }
+}
+
+BOOL vgc_StartFlushTask(void) {
+    struct VGC *v = g_vgc;
+    struct ExecIFace *IExec = v->IExec;
+    if (v->flushTask) {
+        return TRUE;
+    }
+    v->flushTask = IExec->CreateTaskTags("vividus flush", 10, (CONST_APTR)flushTask, 32768, TAG_DONE);
+    if (v->flushTask == NULL) {
+        IExec->DebugPrintF("[vividus.chip] cannot start the flush task\n");
+        return FALSE;
+    }
+    return TRUE;
+}

@@ -1,0 +1,216 @@
+/*
+ * vgc.h -- vividus.chip internals.
+ *
+ * vividus.chip: AmigaOS 4 display driver (Picasso96 board driver) for QEMU's virtio-gpu.
+ * The screen lives in board memory (system RAM); the host reads the visible screen bitmap
+ * straight from there (a virgl resource whose backing is that memory), so no CPU pass
+ * converts pixels: screens are A8R8G8B8 (32-bit), R5G6B5PC (16-bit) or CLUT (8-bit, the only
+ * one converted, into a 32-bit shadow). The device belongs to vividus.library (a Kickstart
+ * module too); this driver is one of its clients.
+ */
+#ifndef VGC_H
+#define VGC_H
+
+#include <exec/exec.h>
+#include <exec/interfaces.h>
+#include <exec/resident.h>
+#include <exec/exectags.h>
+#include <devices/timer.h>
+#include <expansion/pci.h>
+#include <graphics/gfx.h>
+#include <interfaces/exec.h>
+#include <interfaces/expansion.h>
+#include <interfaces/timer.h>
+#include <interfaces/vividus.h>
+#include <libraries/vividus.h>
+#include "vgcboard.h"
+
+#define VGC_NAME "vividus.chip"
+#define VGC_BOARDNAME "Vividus"
+
+/* virgl formats and binds (virgl_hw.h) */
+#define VIRGL_FORMAT_B8G8R8X8_UNORM 2
+#define VIRGL_FORMAT_X8R8G8B8_UNORM 4
+#define VIRGL_FORMAT_B5G6R5_UNORM 7
+#define VIRGL_FORMAT_R8_UNORM 64
+#define VIRGL_BIND_RENDER_TARGET (1 << 1)
+#define VIRGL_BIND_SAMPLER_VIEW (1 << 3)
+#define VIRGL_BIND_SCANOUT (1 << 18)
+#define VIRGL_BIND_SHADER_BUFFER (1 << 14)
+#define VIRGL_RESOURCE_FLAG_MAP_PERSISTENT (1 << 1)
+#define VIRGL_RESOURCE_FLAG_MAP_COHERENT (1 << 2)
+#define PIPE_TEXTURE_2D 2
+
+#define BOARD_MEM_SIZE (64 * 1024 * 1024)
+#define BOARD_SHARED_MAX (256 * 1024 * 1024) /* board memory in the host-visible region: at most */
+#define MAX_ALLOCS 512 /* OS4 holds about 120 AllocCardMem blocks during Workbench start */
+#define MAX_WAITERS 8
+#define VGC_OFFGRACE (500 * 1000) /* us: the display off this long loses its picture (flush.c) */
+
+struct Alloc {
+    uint32 off, size; /* sorted by off; size 0 = unused slot at the end */
+};
+
+struct VGC {
+    struct ExecIFace *IExec;
+    struct Library *vgpuBase;
+    struct VividusIFace *IVGPU;
+    struct VGPUSession *session;
+    uint32 ctx;
+    struct BoardInfo *bi;
+    struct PCIDevice *pci;
+
+    /* board memory and its allocator */
+    uint8 *mem;
+    uint32 memSize;
+    uint32 memBlob; /* board memory is this mapped host buffer (0: locked RAM); blob_board_design.md */
+    uint32 allocSize; /* AllocCardMem's limit: memSize less gpu.c's scratch area */
+
+    /* GPU 2D (gpu.c) */
+    int gpuOn;
+    APTR gpuLock;
+    uint32 *gpuCmd;
+    uint64 gpuFence;                /* the last fence submitted */
+    uint32 gpuSubmitted, gpuWaited; /* submits so far, and up to which one waited for */
+    uint32 scratchOff, scratchSize;
+    uint32 gpuMin;                  /* bytes per copy from which the GPU does it */
+    uint32 gpuCopies, gpuFills, gpuComps;
+    int compOn;                  /* slot 50 on the GPU (composite.c) */
+    uint32 compMin;              /* bytes per composite from which the GPU does it */
+    int sharePresents;              /* library 1.12+: it presents GL frames without waiting (share) */
+    uint32 presentSerialSeen;       /* the share's presentSerial last waited for */
+    uint64 presentSeen;             /* when a GL present last locked a bitmap (vgc_UsNow) */
+    APTR allocLock;
+    struct Alloc allocs[MAX_ALLOCS];
+    uint32 numAllocs;
+
+    /* the host's display */
+    uint32 hostW, hostH;
+    uint32 edidModes;
+    UWORD edidW[16], edidH[16];
+
+    /* what graphics.library asked for (SetGC/SetPanning/SetDisplay/SetColorArray) */
+    APTR stateLock;
+    uint32 modeW, modeH, modeDepth;
+    uint32 refreshUs;
+    uint8 *panMem;           /* screen bitmap shown */
+    uint32 panWidth;         /* its width in pixels */
+    int32 panX, panY;
+    uint32 panFormat;        /* RGBFB_* */
+    APTR panBitMap;          /* bi->VisibleBitMap at SetPanning: the shown screen's bitmap (compose.c) */
+    int displayOn, dpmsOff;
+    uint64 offSinceUs;       /* flush task: when it first saw the display off (0: on) */
+    uint32 palette[256];     /* CLUT: 32-bit B,G,R,X per entry */
+    uint32 paletteSerial;
+
+    /* the scanout as the flush task built it */
+    uint32 scanRes;          /* resource handle, 0 none */
+    uint8 *scanMem;          /* its backing: the visible origin of the screen bitmap, or the shadow */
+    uint32 scanW, scanH, scanFormat, scanBpr;
+    uint8 *scanSrc;          /* the screen bitmap origin the scanout shows */
+    uint8 *shadow;           /* CLUT: 32-bit copy of the visible screen */
+    uint32 shadowSize;
+
+    /* flush task, vblank */
+    struct Task *flushTask;
+    uint32 flushSig;
+    volatile int flushRunning;
+    volatile uint32 vblankPhase;
+    volatile uint32 vblankCount;
+    uint64 lastVblankUs;
+    int irqEnabled;
+    struct Task *waiters[MAX_WAITERS];
+    uint32 waiterSig[MAX_WAITERS];
+    struct TimerIFace *ITimer;
+    uint32 flushes, flushErrors;
+
+    /* what changed (see flush.c) */
+    volatile uint32 drawSerial; /* bumped by WaitBlitter (CPU drawing ahead) and state changes */
+    uint32 drawSeen;            /* flush task: the serial at the last full present */
+    uint32 fullPending;         /* flush task: full presents still to do */
+    uint32 lastFull;            /* flush task: tick of the last full present */
+    WORD mouseRect[4];          /* flush task: the pointer's rectangle at the last tick */
+    APTR mouseImage;
+    WORD mouseDirty[4];         /* flush task: area the pointer covered lately */
+    uint32 mousePending;
+    uint32 ptrRepaint;          /* flush task: ticks the pointer's square is shown again after a full present */
+    struct VGPUDisplayShare *share; /* vividus.library 1.6 */
+    int shareDirty;             /* library 1.7: share->dirty (GL presents' rectangles) exists */
+    int asyncFlush;             /* library 1.13: FlushResourceAsync, one update in flight */
+    uint32 flushBusy;           /* updates put off because the previous one was in flight */
+    uint32 flushDoneSig;        /* flush task: the library signals an async update shown */
+    int flushInFlight;          /* an async update not yet shown */
+    uint64 flushSentUs;         /* when it was sent */
+    WORD pending[4];            /* flush task: rectangle to show with the next update (empty: [2] < [0]) */
+    uint64 holdUntil;           /* flush task: no update before this (us): the host's time for the last one, again */
+    int composeHooks;           /* wrap the compositor's hooks (compose.c) */
+    struct Task *volatile composing; /* the task inside a wrapped compose hook: its WaitBlitter calls do not count */
+    WORD composeDirty[4];       /* what the compositor wrote since the flush task last looked (scanout coordinates) */
+    WORD composeAgain[4];       /* flush task: the last compositor area, shown once more */
+    WORD drawDirty[4];          /* what the 2D functions changed on the visible screen (blitter regime) */
+    int noHostCopy;             /* -DVGC_HOSTCOPY: large copies on the CPU too (comparisons) */
+    struct Task *volatile composeTask; /* compose.task (its WaitBlitter calls do not count while hooks are wrapped) */
+    volatile uint32 composeWrapped;    /* the shown screen's compose hook is wrapped */
+    APTR composePan;            /* flush task: panMem when it last asked for a compose scan */
+};
+
+extern struct VGC *g_vgc;
+
+/* init.c */
+BOOL vgc_InitBoard(struct BoardInfo *bi);
+void vgc_Log(const char *fmt, ...);
+
+/* display.c */
+void vgc_SetFunctions(struct BoardInfo *bi);
+void vgc_Signal(void);
+uint32 vgc_Bpp(uint32 format);
+
+/* flush.c */
+BOOL vgc_StartFlushTask(void);
+void vgc_WaitVblank(void);
+uint64 vgc_UsNow(void);
+
+/* blit.c */
+void vgc_SetBlitFunctions(struct BoardInfo *bi);
+APTR vgc_AllocCardMem(struct BoardInfo *bi, ULONG size, BOOL force, BOOL nocache);
+BOOL vgc_FreeCardMem(struct BoardInfo *bi, APTR mem);
+
+/* small helpers (no C library) */
+void *memcpy(void *d, const void *s, unsigned long n);
+void *memset(void *d, int c, unsigned long n);
+void *memmove(void *d, const void *s, unsigned long n);
+
+#define LOG(...) vgc_Log(__VA_ARGS__)
+
+/* exec's main interface from SysBase at address 4 (hidden from GCC's bounds check) */
+static inline struct ExecIFace *vgc_MainIExec(void) {
+    struct ExecBase **p;
+    __asm__("li %0,4" : "=r"(p));
+    return (struct ExecIFace *)(*p)->MainInterface;
+}
+
+/* call counters for measurements (built with -DVGC_TIMING) */
+#ifdef VGC_TIMING
+extern uint32 g_calls[24];
+#define VGC_COUNT(i) (g_calls[i]++)
+#else
+#define VGC_COUNT(i) ((void)0)
+#endif
+
+void vgc_ComposeScan(struct VGC *v);
+void vgc_ComposeScanLater(struct VGC *v);
+#define GPU_CMD_WORDS 1024
+void vgc_GpuInit(struct VGC *v);
+void vgc_GpuWait(struct VGC *v);
+BOOL vgc_GpuCopy(struct VGC *v, const uint8 *src, uint32 sp, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 op);
+BOOL vgc_GpuFill(struct VGC *v, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 bpp, uint32 color, uint32 op);
+BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp,
+                      uint32 w, uint32 h, uint32 mode, uint32 a8);
+/* composite.c */
+struct TagItem;
+ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, ULONG smrec, ULONG dmrec,
+                    const struct TagItem *tags);
+void vgc_ComposeReset(void);
+void vgc_TakeComposed(struct VGC *v, WORD *pending);
+
+#endif
