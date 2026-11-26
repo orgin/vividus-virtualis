@@ -1,7 +1,7 @@
 # vividus.library
 
 AmigaOS 4 driver for QEMU's virtio-gpu with virgl (3D): the host GPU through
-`-device virtio-gpu-gl-pci`. Version 1.3 (`$VER: vividus.library 1.3 (24.11.2026)`).
+`-device virtio-gpu-gl-pci`. Version 1.14 (`$VER: vividus.library 1.14 (26.11.2026)`).
 Interface `main` version 1. Made for a virgl winsys in Mesa: the interface follows the Linux
 virtio-gpu DRM interface that Mesa's Linux winsys uses.
 
@@ -76,32 +76,28 @@ signals fences from its own thread and ignores the empty notify.
 
 ## Tests (vividustest)
 
-| Command | Result 2026-11-20 (QEMU 10.2.1, virglrenderer 1.2.0, host GL 4.2) |
+`vividustest` needs only vividus.library (no mesa.library): it writes its own virgl command
+streams and shaders and checks what the host gives back. Each command prints PASS or FAIL;
+`vividustest` on its own is `status`.
+
+| Command | What it checks |
 |---|---|
-| `caps`, `reopen 100` | both capsets, GLSL 420; 100 open/session/context/close rounds, 0 bytes lost |
-| `clear`, `tri` | 4096 of 4096 pixels; triangle exact (corners, vertex colours, centre, 20480 pixels) |
-| `stress 1000` | 1000 fenced submits in 0.44 s, all signalled, last result right, interrupts on |
-| `tex 1024` | 1024x1024 texture (4 MB scatter-gather backing), indexed textured quad, 1048576 of 1048576 texels exact |
-| `leak` + parallel runs | closing a session frees its objects; `stress 20000` and `tex 1024` at the same time both pass |
-| `present 300` | 300 frames 320x240 into a window: 160-190 frames per second (1.0: 41) |
-| `presentprof [n [w h]]` | time of each step, in microseconds (2026-11-21, 1.1): fenced command + WaitFence 7600 (1.0: 22400), Present 4600 (typically 1200; about one in six takes 7-17 ms while QEMU refreshes its display), whole frame 5200 (1.0: 22200), blit 47 |
-| `hold`, warm reboot, `status`, `tri`, `tex` | 10 of 10 warm reboots taken over without a device reset, leftovers removed, `tri` and `tex` pass after each |
+| `status` | the device's features and status, sessions, contexts, resources, fences sent and done, host errors |
+| `caps` | the capsets the host offers (virgl versions, GLSL level, limits) |
+| `reopen [n]` | opens and closes the library, a session and a context n times; no memory may be lost |
+| `clear`, `tri` | a clear, and a triangle drawn with shaders, on the host's GPU; read back and checked pixel by pixel |
+| `stress [n]` | n fenced submits: every fence signals and the last result is right |
+| `tex [size]` | a size x size texture with scatter-gather backing, drawn on an indexed quad, read back and checked texel by texel |
+| `leak` | closing a session frees everything it held (run other tests at the same time to check that sessions stay apart) |
+| `present [frames]` | frames presented into a window; prints the frame rate |
+| `presentprof [n [w h]]` | the time of each step of a present, in microseconds |
+| `presentasync [frames]` | as `present`, with `PresentToRastPortAsync`; the last picture is checked in the window after `PresentFinish` |
+| `asyncclose [n]` | n windows, each closed right after an asynchronous present (the picture may still be in flight): no blit into a closed window, no hang |
+| `hold` | leaves a session open on purpose; after a warm reboot, `status` shows that the old session was taken over without a device reset and its leftovers removed |
+| `blob [MB]` | a buffer in the host's GPU-visible memory mapped into the guest (QEMU `blob=true,hostmem=`): CPU writes seen by the GPU, GPU writes seen by the CPU, CPU speed on it |
+| `gpucopy [n]` | the GPU copy kernel that vividus.chip uses on the shared board memory, against the same copies done by the CPU |
+| `gpupresent` | a frame written into a bitmap in shared memory by a compute shader, compared with a readback |
+| `gpubind [MB]`, `gpuswitch` | the cost of one small dispatch with a large buffer bound, and of switching between two contexts |
 | `expunge` | unloads the library (development) |
-| `presentasync [frames]` | 1.3: as `present`, with `PresentToRastPortAsync`; the last picture is checked in the window after `PresentFinish` |
-| `asyncclose [n]` | 1.3: n windows, each closed right after an asynchronous present (the picture may still be in flight), then `PresentFinish`: no blit into a closed window, no hang |
 
-Results with 1.3 (2026-11-24, QEMU 11.0.1): every command above passes. `stress 1000` 8 ticks
-(1.2: 35), `tex 1024` 3 ticks (7), `present 300` 220 frames per second (160-190),
-`presentasync 300` 227, `asyncclose 60` passes (with `Debug` 2 the log shows a picture dropped
-for a closed window), `presentprof 60 640 480`: present with own backing 3.8 ms (7.5), whole
-frame 5.9 ms (11.9). The helper task is gone after the last session closes.
-
-Known limits: no blob resources (no host-visible memory), no sharing between processes, one
-virtio-gpu.
-
-Fence times measured here are not typical: this test machine is itself a VM whose OpenGL is
-virgl on the outer host's GPU, so every GL fence goes
-through a second virtio-gpu. A fence takes 7-11 ms on QEMU 10.2.1 and on 11.0.1 alike (11.0.1:
-all tests pass, `present 300` 163-181 frames per second, fence + WaitFence 9600-10200 us). On a
-host with a real GPU, QEMU 11's async fences should be far faster. Presentation does not wait for
-fences, so it is not affected.
+Known limits: no sharing between processes, one virtio-gpu.
