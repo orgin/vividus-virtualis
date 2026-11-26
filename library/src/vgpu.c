@@ -1,3 +1,4 @@
+/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
 /*
  * vividus.library: QEMU's virtio-gpu with virgl (3D) for AmigaOS 4.
  *

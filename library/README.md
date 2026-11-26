@@ -13,6 +13,7 @@ virtio-gpu DRM interface that Mesa's Linux winsys uses.
 - `tests/vividustest.c`: the test program.
 - `make`: builds `build/vividus.library` and `build/vividustest` in walkero's os4-gcc15 Docker
   image (needs `sudo docker`).
+- `LICENSE`: the library and its SDK headers are MIT.
 
 ## Methods
 

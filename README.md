@@ -82,3 +82,8 @@ Rules that follow, for the probe and the driver:
   `probe up` (sets the device up and leaves it running, for the reboot test) or
   `probe tri [seconds]`.
 - Screendump while `probe show` holds its window: QMP `screendump`.
+
+## Licence
+
+vividus.library and its SDK headers (`library/src/`, `library/include/`) are MIT: see
+`library/LICENSE`. The rest of the repository has no licence yet.
