@@ -23,7 +23,7 @@ the session that created them.
 |---|---|---|
 | `OpenSession(&s)` | open the DRM device | Starts the device on first use (see "Start-up"). `VGPU_ERR_NODEVICE` without a virtio-gpu with 3D. |
 | `CloseSession(s)` | close | Destroys the session's resources (after they are idle) and contexts. |
-| `GetParam(s, param, &value)` | GETPARAM | 3D_FEATURES 1, CAPSET_QUERY_FIX 1, SUPPORTED_CAPSET_IDS (bit mask), blob/host-visible/cross-device/context-init 0. |
+| `GetParam(s, param, &value)` | GETPARAM | 3D_FEATURES 1, CAPSET_QUERY_FIX 1, SUPPORTED_CAPSET_IDS (bit mask); RESOURCE_BLOB 1 and HOST_VISIBLE (the size of the shared memory) when QEMU has `blob=true,hostmem=`, otherwise 0; CROSS_DEVICE and CONTEXT_INIT 0. |
 | `GetCaps(s, capset, version, buf, size, &actual)` | GET_CAPS | Raw little-endian capability set as the host sent it (cached at start-up). |
 | `CreateContext(s, name, &ctx)` / `DestroyContext(s, ctx)` | CONTEXT_INIT (implicit on Linux) | Up to 64 contexts in the system. |
 | `CreateResource(s, ctx, params, &handle)` | RESOURCE_CREATE | Host resource, backing of `params->size` bytes (scatter-gather, any size), attached to `ctx` if not 0. The handle is the host's resource id. |
@@ -36,7 +36,7 @@ the session that created them.
 | `WaitFence(s, fence, timeoutMs)` | sync_wait on a fence fd | Same timeouts. |
 | `PresentToRastPort(s, ctx, handle, box, rp, dx, dy)` | (AmigaOS only) | Reads `box` of a 2D resource straight into an off-screen bitmap in video memory and blits it to `rp` at `dx, dy`. The resource must be in the format of `rp`'s bitmap (`VGPU_ERR_FORMAT` otherwise). Does not wait for fences: the host handles commands in order and the readback makes it finish the drawing. Its commands go out together with one notify; only the last answer is waited for. |
 | `GetStatus(&status)` | (debug) | Device state, interrupts, sessions, objects, fences, host errors. |
-| `PresentToRastPortAsync(s, ctx, handle, box, rp, dx, dy)` | (AmigaOS only, 1.3) | `PresentToRastPort` that returns once the commands are queued (about 1 ms instead of waiting for the host). The library's helper task ("vividus present", priority 1, started on first use, stopped when the last session closes) blits the picture when the host has copied it. Before blitting it checks, with the screen's `Layer_Info` locked, that the window's layer still exists; a picture whose window has closed is dropped. A present still in flight in the same session is waited for first. A RastPort without a window layer falls back to the synchronous present. `ENV:Vividus/SyncPresent` = 1 makes it synchronous (for comparisons). |
+| `PresentToRastPortAsync(s, ctx, handle, box, rp, dx, dy)` | (AmigaOS only, 1.3) | `PresentToRastPort` that returns once the commands are queued, without waiting for the host. The library's helper task ("vividus present", priority 1, started on first use, stopped when the last session closes) blits the picture when the host has copied it. Before blitting it checks, with the screen's `Layer_Info` locked, that the window's layer still exists; a picture whose window has closed is dropped. A present still in flight in the same session is waited for first. A RastPort without a window layer falls back to the synchronous present. `ENV:Vividus/SyncPresent` = 1 makes it synchronous (for comparisons). |
 | `PresentFinish(s)` | (AmigaOS only, 1.3) | Waits until the session's last asynchronous present has been shown (or dropped). `CloseSession` and the synchronous present do this too. |
 
 Methods added in 1.3 are at the end of the interface: check the library's version (1.3 or newer)
@@ -61,17 +61,18 @@ or 2 logs to the debug buffer (`DumpDebugBuffer`); 2 also logs a timing summary 
 asynchronous presents (queueing, the host's answer, the blit, and how long the caller waited);
 3 also logs Present's timings.
 
-Waiting: quick polls for at most 100 microseconds (1.3; 1.2 polled 50 rounds, which under
-emulation kept the CPU busy for up to 14 ms), then the interrupt signal plus a timer.device
+Waiting: quick polls for at most 100 microseconds, then the interrupt signal plus a timer.device
 request (no 20 ms `Delay` ticks).
 
-Requests (1.3): request and response buffers up to 64 KB come from a pool of locked, contiguous
-blocks whose physical addresses are known, so a command costs no allocation and no DMA mapping
-(1.2: three allocations, `StartDMA`/`GetDMAList`/`EndDMA` and three frees per command). Up to
-32 small (4 KB) and 8 large (64 KB) entries are kept; larger requests use the old path. **Nudge:** QEMU before 11.0 signals fences only when it polls virglrenderer,
+Requests: request and response buffers up to 64 KB come from a pool of locked, contiguous
+blocks whose physical addresses are known, so a command costs no allocation and no DMA mapping.
+Up to 32 small (4 KB) and 8 large (64 KB) entries are kept; larger requests are allocated and
+mapped for DMA one by one.
+
+**Nudge:** QEMU before 11.0 signals fences only when it polls virglrenderer,
 after each queue notify or every 10 ms. While a task waits, the library notifies the queue every
-`ENV:Vividus/NudgeUs` microseconds (default 1000), which roughly halves fence waits on QEMU
-10.2 here (~17 ms to 7-11 ms). `ENV:Vividus/Nudge` = 0 turns it off. QEMU 11
+`ENV:Vividus/NudgeUs` microseconds (default 1000), so fences are noticed sooner.
+`ENV:Vividus/Nudge` = 0 turns it off. QEMU 11
 signals fences from its own thread and ignores the empty notify.
 
 ## Tests (vividustest)

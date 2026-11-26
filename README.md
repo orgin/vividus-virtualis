@@ -4,7 +4,8 @@ A virtio-gpu driver and a graphics card driver for AmigaOS 4 in QEMU, on QEMU's 
 virgl (3D on the host's GPU). The parts:
 
 - `library/`: **vividus.library**, the virtio-gpu driver (sessions, contexts, resources, fenced
-  submits, transfers, presents, blobs). Header `interfaces/vividus.h` (`VividusIFace`).
+  submits, transfers, presents, blobs). Header `interfaces/vividus.h` (`VividusIFace`);
+  `library/README.md` has the methods, the start-up and the tests.
 - `chip/`: **vividus.chip**, the graphics card driver (Kickstart module, board "Vividus",
   monitor `DEVS:Monitors/Vividus`): the virtio-gpu as AmigaOS's only graphics card.
 - `probe/`: the first probe of the device, `tools/`: test programs and helpers (`mkkick.py`
@@ -15,10 +16,12 @@ virtio-gpu. vividus.library is also what a virgl driver in Mesa needs for OpenGL
 GPU, but no released mesa.library uses it: kas1e's `mesa.library` has no virgl driver and is not
 compatible with Vividus.
 
-Named 2026-11-26. Before that: virtiogpu.library, virtualgpu.chip, the VirtualGPU board/monitor,
-ENV:VirtioGPU, vgputest; the history below keeps the names of its time.
+Earlier names (before 2026-11-26): virtiogpu.library, virtualgpu.chip, the VirtualGPU board and
+monitor, ENV:VirtioGPU, vgputest.
 
-## Stages of the probe (`probe/probe.c`)
+## The probe (`probe/probe.c`)
+
+The first test of the device, in five stages:
 
 1. Find and map the device: find PCI 1af4:1050, fix the 64-bit BAR whose upper half
    AmigaOS leaves at `0xffffffff`, read the virtio registers. Pass: VIRGL + VERSION_1.
@@ -27,52 +30,18 @@ ENV:VirtioGPU, vgputest; the history below keeps the names of its time.
 4. Readback into sm501 video memory, blitted into a window.
 5. A triangle drawn with shaders, state objects and a vertex buffer (the big-endian test).
 
-## Results
+What the driver takes from it:
 
-- Stage 1 PASSED (2026-11-20, QEMU 10.2.1 amigaone, AmigaOS 4.1 FE Update 3): device at
-  0:11.0, INTx line 7 (MapInterrupt 23), no MSI-X. BAR4 low half 0x84244000 (AmigaOS's range
-  record agrees, mapped 1:1), upper half 0xffffffff until the probe wrote 0; QEMU then maps
-  it at 0x84244000. Virtio areas in BAR4: common 0x0000, isr 0x1000, device 0x2000,
-  notify 0x3000 (multiplier 4). Features: VIRGL EDID CONTEXT_INIT RING_INDIRECT_DESC
-  RING_EVENT_IDX VERSION_1 RING_RESET. Queues: control 256, cursor 16. 1 scanout, 2 capsets.
-- Stage 2 PASSED (2026-11-20, `probe cmd`): reset, features VIRGL + VERSION_1 accepted
-  (status 0x0b, then 0x0f with DRIVER_OK), control queue with 64 entries in one contiguous
-  locked DMA block (AllocVecTags + StartDMA/GetDMAList), polled with
-  VIRTQ_AVAIL_F_NO_INTERRUPT. Every command answered within one 20 ms poll tick.
-  GET_DISPLAY_INFO: scanout 0 1280x800 enabled. Capsets: 1 VIRGL (version 1, 308 bytes) and
-  2 VIRGL2 (version 2, 1408 bytes); both report GLSL 420 (this VM's GL 4.2), 8 render
-  targets, 16 samples, 2048 texture array layers. QEMU printed nothing; the guest stayed up.
-- Stage 3 PASSED (2026-11-20, `probe draw`): CTX_CREATE, RESOURCE_CREATE_3D (64x64 2D
-  texture, B8G8R8A8, render target + sampler view), RESOURCE_ATTACH_BACKING (one entry in the
-  DMA block), CTX_ATTACH_RESOURCE, SUBMIT_3D with a 23-word hand-written virgl stream
-  (CREATE_SUB_CTX 1, SET_SUB_CTX 1, surface object, SET_FRAMEBUFFER_STATE, CLEAR colour 0 to
-  1.0/0.4/0.2/1.0), TRANSFER_FROM_HOST_3D: all 4096 pixels read back as 33 66 ff ff
-  (B G R A), none left at the 0xAA fill. Clean-up commands all answered OK_NODATA. Every word
-  of the stream and the float colour were written little-endian (byte-swapped stores).
-- Stage 4 PASSED (2026-11-20, `probe show`): Workbench is 1920x1080, 16-bit R5G6B5PC (little-endian
-  RGB565) on board 0 "SiliconMotion 502" (65016 KB video memory). A 320x200 friend bitmap,
-  locked with `LockBitMapToBoardTags` (meant for 3D drivers: keeps it in video memory without
-  locking the card), sat at 0x8120aaa0 (offset 0x120aaa0 into the sm501's BAR0, 640 bytes per
-  row). That address was the resource's backing (the BAR is mapped 1:1, so CPU address = physical),
-  the resource used the matching virgl format B5G6R5_UNORM (7), and TRANSFER_FROM_HOST_3D wrote
-  straight into video memory with stride 640: all 64000 pixels read 26 fb (0xFB26 = R 31, G 25,
-  B 6). After the device reset, `BltBitMapRastPort` copied the bitmap into a window; a QEMU
-  screendump shows exactly 64000 pixels of (248,100,48) at 205,181 to 524,380, the window's inner
-  area. No guest CPU copy of the pixels.
-- Stage 5 PASSED (2026-11-20, `probe tri`): one SUBMIT_3D of 213 words (protocol from
-  virglrenderer 1.2.0, the installed version): blend (colour mask RGBA, no blending),
-  depth/stencil/alpha (all off), rasterizer (depth clip, half-pixel centres), vertex elements (two
-  R32G32B32A32_FLOAT attributes, stride 32), a vertex and a fragment shader as TGSI text (125 and
-  129 bytes, tgsi_dump format: pass-through position + GENERIC[0] colour), viewport with a
-  negative y scale (gallium y = 0 at the top, as Mesa does for windows), the 96 bytes of vertices
-  as RESOURCE_INLINE_WRITE into a vertex buffer resource (PIPE_BUFFER, R8_UNORM, bind
-  VERTEX_BUFFER), a clear to the background, DRAW_VBO of 3 vertices. Readback into the video
-  memory bitmap (R5G6B5PC): background in all four corners, the three vertex colours near their
-  vertices, the centre blend 65 64 123 (want 64 64 128), exactly 20480 covered pixels (32 % of
-  64000), upright (NDC y = +1 at memory row 0). QEMU logged nothing.
-  Big-endian rules confirmed: every stream word, float and vertex value stored byte-swapped
-  (little-endian); text (the shaders) packed four bytes per word in memory order, so each word is
-  built little-endian and then byte-swapped like any other.
+- AmigaOS leaves the upper half of the device's 64-bit BAR at `0xffffffff`. Once it is 0, QEMU
+  maps the BAR where AmigaOS's range record says, 1:1 (CPU address = physical address).
+- virgl is little-endian: every stream word, float and vertex value is stored byte-swapped on the
+  big-endian PowerPC. Text (the TGSI shaders) is packed four bytes per word in memory order, so
+  each word is built little-endian and then byte-swapped like any other.
+- A resource's backing can be a bitmap in a graphics card's video memory (locked with
+  `LockBitMapToBoardTags`): a transfer from the host then lands straight in video memory,
+  with no copy of the pixels by the AmigaOS CPU.
+- Drawing for a window uses a viewport with a negative y scale, as Mesa does for windows
+  (gallium's y = 0 is the top row).
 
 ## QEMU 10.2 deadlock on device reset
 
@@ -104,14 +73,6 @@ Rules that follow, for the probe and the driver:
   over without a full reset (RING_RESET is offered: per-queue reset; host objects of the old
   session would need cleaning up by id);
 - for real use, the fix has to reach upstream QEMU.
-
-## Driver plan and status
-
-The real driver (`vividus.library`) was built in milestones D1 to D6.
-
-- `library/`: `vividus.library` 1.1 + `vividustest`. D1 to D6 PASSED 2026-11-20; 1.1 (2026-11-21)
-  presents 4x faster (160-190 frames per second, no fence wait, batched commands). Details and
-  results in `library/README.md`).
 
 ## Running
 
