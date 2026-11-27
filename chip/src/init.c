@@ -265,7 +265,7 @@ void vgc_ShareInfo(struct VGC *v) {
     struct VGPUChipInfo c;
     memset(&c, 0, sizeof(c));
     c.version = 1;
-    c.revision = 12;
+    c.revision = 13;
     c.boardMemory = v->memBlob ? VGPU_BOARDMEM_HOST : VGPU_BOARDMEM_RAM;
     c.boardMemoryWhy = v->memBlob ? VGPU_WHY_NONE : v->boardWhy;
     c.boardMemorySize = v->memSize;

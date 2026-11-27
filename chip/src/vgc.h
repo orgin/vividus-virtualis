@@ -74,7 +74,7 @@ struct VGC {
     uint32 gpuSubmitted, gpuWaited; /* submits so far, and up to which one waited for */
     uint32 scratchOff, scratchSize;
     uint32 gpuMin;                  /* bytes per copy from which the GPU does it */
-    uint32 gpuCopies, gpuFills, gpuComps;
+    uint32 gpuCopies, gpuFills, gpuComps, cpuComps; /* cpuComps: 1.13, composite.c's CPU blends */
     int compOn;                  /* slot 50 on the GPU (composite.c) */
     uint32 boardWhy, gpuWhy, compWhy; /* 1.12: why board memory is in RAM, GPU 2D / compositing off (VGPU_WHY_*) */
     int shareInfo;               /* library 1.16: share->chip exists (vgc_ShareInfo) */

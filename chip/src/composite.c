@@ -14,6 +14,13 @@
  * Their results equal graphics.library's own bit for bit (tools/comptest). Everything else
  * (scaling, colours, destination alpha or masks, other operators, bitmaps in RAM, overlapping
  * source and destination) stays graphics.library's.
+ *
+ * 1.13: the IgnoreDestAlpha kinds the GPU does not take (no GPU 2D, small calls, GL frames being
+ * presented) are blended here on the CPU, two channels per multiply: graphics.library's own
+ * software blend took about 60 ns per pixel, so a translucent inactive GL window (a whole-window
+ * blend through its 8-bit mask for every frame, after an opaque copy of what is behind it)
+ * dropped from ~170 to ~16 fps. Opaque copies (SrcAlphaOverride with SrcAlpha 1.0) too: they keep
+ * the destination's alpha, and graphics.library's copy took as long as its blend.
  */
 #include "vgc.h"
 #include <proto/exec.h>
@@ -93,6 +100,70 @@ static void parseTags(const struct TagItem *t, struct CompArgs *a) {
     }
 }
 
+/* The CPU blend (1.13) for IgnoreDestAlpha (mode has 4): per pixel ea = mul(base, a8) with base
+   255 (mode 1), the mask byte (mode 2) or the source's alpha; ea 255 takes the source's colour,
+   else each channel is (s * ea >> 8) + (d * (255 - ea) >> 8); the destination keeps its alpha
+   (gpu.c compRef, which is graphics.library's arithmetic). Red and blue go through one multiply
+   (their products cannot overlap: each is < 2^16), green through another; no sum carries
+   (each is at most 254). */
+static inline uint32 blendPx(uint32 s, uint32 d, uint32 ea) {
+    if (ea == 255) {
+        return (d & 0xFF000000) | (s & 0x00FFFFFF);
+    }
+    uint32 ie = 255 - ea;
+    uint32 rb = ((((s & 0x00FF00FF) * ea) >> 8) & 0x00FF00FF) + ((((d & 0x00FF00FF) * ie) >> 8) & 0x00FF00FF);
+    uint32 g = ((((s & 0x0000FF00) * ea) >> 8) & 0x0000FF00) + ((((d & 0x0000FF00) * ie) >> 8) & 0x0000FF00);
+    return (d & 0xFF000000) | rb | g;
+}
+
+static BOOL cpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp,
+                         uint32 w, uint32 h, uint32 mode, uint32 a8) {
+    if (!(mode & 4) || w == 0 || h == 0) {
+        return FALSE;
+    }
+    /* like the GPU's: both rectangles (and the mask) in board memory, words aligned, no overlap */
+    const uint8 *lo = v->mem, *hi = v->mem + v->memSize;
+    const uint8 *sEnd = src + (h - 1) * sp + w * 4, *dEnd = dst + (h - 1) * dp + w * 4;
+    if (src < lo || sEnd > hi || dst < lo || dEnd > hi || ((uint32)src & 3) || ((uint32)dst & 3) || (sp & 3) ||
+        (dp & 3) || (src < dEnd && dst < sEnd)) {
+        return FALSE;
+    }
+    if ((mode & 2) && (msk < lo || msk + (h - 1) * mp + w > hi)) {
+        return FALSE;
+    }
+    uint8 tab[256]; /* ea for each base */
+    for (uint32 b = 0; b < 256; b++) {
+        tab[b] = b == 255 ? a8 : a8 == 255 ? b : (b * a8) >> 8;
+    }
+    vgc_GpuWait(v); /* queued GPU copies and GL presents into these bitmaps first */
+    for (uint32 y = 0; y < h; y++) {
+        const uint32 *sr = (const uint32 *)(src + y * sp);
+        uint32 *dr = (uint32 *)(dst + y * dp);
+        if ((mode & 1) && a8 == 255) { /* opaque: the source's colour, the destination's alpha */
+            for (uint32 x = 0; x < w; x++) {
+                dr[x] = (dr[x] & 0xFF000000) | (sr[x] & 0x00FFFFFF);
+            }
+        } else if (mode & 1) {
+            uint32 ea = a8;
+            for (uint32 x = 0; x < w; x++) {
+                dr[x] = blendPx(sr[x], dr[x], ea);
+            }
+        } else if (mode & 2) {
+            const uint8 *mr = msk + y * mp;
+            for (uint32 x = 0; x < w; x++) {
+                dr[x] = blendPx(sr[x], dr[x], tab[mr[x]]);
+            }
+        } else {
+            for (uint32 x = 0; x < w; x++) {
+                uint32 sv = sr[x];
+                dr[x] = blendPx(sv, dr[x], tab[sv >> 24]);
+            }
+        }
+    }
+    v->cpuComps++;
+    return TRUE;
+}
+
 static int32 imax(int32 a, int32 b) { return a > b ? a : b; }
 static int32 imin(int32 a, int32 b) { return a < b ? a : b; }
 
@@ -100,7 +171,7 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
                     const struct TagItem *tags) {
     struct VGC *v = g_vgc;
     (void)dstBm;
-    if (v == NULL || !v->compOn || op != COMPOSITE_Src_Over_Dest || srcBm <= 1 || !srec || !drec || dmrec) {
+    if (v == NULL || op != COMPOSITE_Src_Over_Dest || srcBm <= 1 || !srec || !drec || dmrec) {
         return COMPERR_SoftwareFallback;
     }
     const uint8 *sr = (const uint8 *)srec, *dr = (const uint8 *)drec, *mr = (const uint8 *)smrec;
@@ -185,5 +256,9 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
     }
 #endif
     uint32 mode = (override ? 1 : 0) | (mask ? 2 : 0) | (ignore ? 4 : 0);
-    return vgc_GpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8) ? COMPERR_Success : COMPERR_SoftwareFallback;
+    if (vgc_GpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
+        cpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)) {
+        return COMPERR_Success;
+    }
+    return COMPERR_SoftwareFallback;
 }

@@ -409,10 +409,7 @@ static int submit(struct VGC *v, struct Stream *s) {
 /* Waits for every GPU operation queued so far: the library's asynchronous GL presents into
    windows' bitmaps (library 1.12: VGPUDisplayShare presentFence), then the board's own copies.
    Cheap when nothing is outstanding. */
-void vgc_GpuWait(struct VGC *v) {
-    if (v == NULL) {
-        return;
-    }
+static void presentWait(struct VGC *v) {
     struct ExecIFace *IExec = v->IExec;
     if (v->sharePresents && v->share->presentSerial != v->presentSerialSeen) {
         IExec->Forbid();
@@ -427,6 +424,14 @@ void vgc_GpuWait(struct VGC *v) {
         }
         v->presentSerialSeen = serial;
     }
+}
+
+void vgc_GpuWait(struct VGC *v) {
+    if (v == NULL) {
+        return;
+    }
+    struct ExecIFace *IExec = v->IExec;
+    presentWait(v);
     if (!v->gpuOn || v->gpuSubmitted == v->gpuWaited) {
         return;
     }
@@ -576,6 +581,9 @@ BOOL vgc_GpuFill(struct VGC *v, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint
 #define VGC_COMPMIN (16 * 1024) /* bytes per composite from which the GPU does it: it costs about
                                    100-190 us per call, graphics.library 0.035-0.053 us per pixel */
 #endif
+#ifndef VGC_COMPGLMIN
+#define VGC_COMPGLMIN (256 * 1024) /* the same while GL frames are presented (1.13) */
+#endif
 
 /* Slot 50 on the GPU (composite.c): w x h ARGB32 pixels from src over dst (through an 8-bit mask
    when mode has 2), mode and a8 as the kernel takes them. FALSE: graphics.library does it. */
@@ -585,7 +593,12 @@ BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, ui
         return FALSE;
     }
     uint32 bytes = w * h * 4;
-    if (!(bytes >= v->compMin && (v->presentSeen == 0 || vgc_UsNow() - v->presentSeen > 250000)) && !gpuBusy(v)) {
+    /* 1.13: unlike copies, large composites go to the GPU while GL frames are presented too: a
+       translucent inactive GL window is blended for every frame (4 MB at 1290x775), and the
+       CPU took ~20 ms for it and the copy behind it (Seascape inactive, blob: 50 fps on the
+       CPU, 94-115 on the GPU; active windows are presented straight into the screen) */
+    int presenting = v->presentSeen != 0 && vgc_UsNow() - v->presentSeen <= 250000;
+    if (bytes < (presenting ? VGC_COMPGLMIN : v->compMin) && !gpuBusy(v)) {
         return FALSE;
     }
     const uint8 *lo = v->mem, *hi = v->mem + v->allocSize;
@@ -603,6 +616,7 @@ BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, ui
         m0 = (uint32)(msk - lo);
     }
     struct ExecIFace *IExec = v->IExec;
+    presentWait(v); /* a GL frame presented into the source (another context) first */
     IExec->MutexObtain(v->gpuLock);
     struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
 #ifdef VGC_GPUDELAY
