@@ -662,7 +662,9 @@ static int compSelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
 void vgc_GpuInit(struct VGC *v) {
     struct ExecIFace *IExec = v->IExec;
     v->allocSize = v->memSize;
+    v->compWhy = VGPU_WHY_GPU2DOFF;
     if (!v->memBlob || v->memSize < 64 * 1024 * 1024) {
+        v->gpuWhy = !v->memBlob ? VGPU_WHY_NOBLOBBOARD : VGPU_WHY_SMALLBOARD;
         return;
     }
     uint8 caps[512];
@@ -670,6 +672,7 @@ void vgc_GpuInit(struct VGC *v) {
     if (v->IVGPU->GetCaps(v->session, 2, 2, caps, sizeof(caps), &got) != VGPU_OK || got < 400 ||
         !(__builtin_bswap32(*(uint32 *)(caps + 392)) & (1u << 7))) {
         IExec->DebugPrintF("[vividus.chip] GPU 2D: the host has no compute shaders\n");
+        v->gpuWhy = VGPU_WHY_NOCOMPUTE;
         return;
     }
     v->gpuLock = IExec->AllocSysObjectTags(ASOT_MUTEX, ASOMUTEX_Recursive, FALSE, TAG_DONE);
@@ -680,6 +683,7 @@ void vgc_GpuInit(struct VGC *v) {
         if (init) {
             IExec->FreeVec(init);
         }
+        v->gpuWhy = VGPU_WHY_NOMEM;
         return;
     }
     v->scratchSize = SCRATCH_SIZE;
@@ -720,6 +724,7 @@ void vgc_GpuInit(struct VGC *v) {
         IExec->DebugPrintF("[vividus.chip] GPU 2D off: self-test %s (%ld bytes wrong, host errors %ld)\n",
                            ok ? "wrong" : "failed", bad, st1.hostErrors - st0.hostErrors);
         v->allocSize = v->memSize;
+        v->gpuWhy = ok ? VGPU_WHY_TESTWRONG : VGPU_WHY_TESTFAILED;
         return;
     }
     v->gpuOn = 1;
@@ -737,6 +742,7 @@ void vgc_GpuInit(struct VGC *v) {
         v->compOn = 1;
         IExec->DebugPrintF("[vividus.chip] GPU composite on: from %ld KB\n", v->compMin >> 10);
     } else {
+        v->compWhy = cok ? VGPU_WHY_TESTWRONG : VGPU_WHY_TESTFAILED;
         IExec->DebugPrintF("[vividus.chip] GPU composite off: self-test %s (%ld pixels wrong)\n", cok ? "wrong" : "failed",
                            cbad);
     }

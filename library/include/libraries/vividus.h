@@ -69,6 +69,39 @@ struct VGPUDisplay {
     uint8 edid[1024];
 };
 
+/* 1.16: why something is off (VGPUFeatures, VGPUChipInfo) */
+#define VGPU_WHY_NONE 0
+#define VGPU_WHY_SETTING 1       /* turned off in ENV:Vividus/ */
+#define VGPU_WHY_NOINTSERVER 2   /* the interrupt server could not be added */
+#define VGPU_WHY_NOFEATURE 3     /* the device does not offer it (QEMU's options) */
+#define VGPU_WHY_NOHOSTMEM 4     /* the device has no host-visible memory (QEMU without hostmem=) */
+#define VGPU_WHY_HOSTMEMSMALL 5  /* host-visible memory under 16 MB */
+#define VGPU_WHY_NOMAP 6         /* the host-visible memory could not be mapped */
+#define VGPU_WHY_OLDLIBRARY 7    /* vividus.library is too old for it */
+#define VGPU_WHY_NOBLOBBOARD 8   /* board memory is not in host memory */
+#define VGPU_WHY_SMALLBOARD 9    /* board memory under 64 MB */
+#define VGPU_WHY_NOCOMPUTE 10    /* the host has no compute shaders */
+#define VGPU_WHY_NOMEM 11        /* out of memory */
+#define VGPU_WHY_TESTWRONG 12    /* the self-test gave wrong results */
+#define VGPU_WHY_TESTFAILED 13   /* the self-test did not finish */
+#define VGPU_WHY_NOTASK 14       /* a task could not be started */
+#define VGPU_WHY_SETUPFAILED 15  /* the host refused the set-up */
+#define VGPU_WHY_GPU2DOFF 16     /* needs the GPU's 2D, which is off */
+
+/* 1.16: the display driver's decisions (vividus.chip 1.12 or newer writes them into
+   VGPUDisplayShare.chip; GetFeatures copies them). version 0: no such driver has started. */
+#define VGPU_BOARDMEM_HOST 1     /* in the device's host-visible memory (blob) */
+#define VGPU_BOARDMEM_RAM 2      /* in locked RAM */
+struct VGPUChipInfo {
+    uint32 version, revision;           /* vividus.chip's */
+    uint32 boardMemory, boardMemoryWhy; /* VGPU_BOARDMEM_*; why not in host memory */
+    uint32 boardMemorySize;             /* bytes */
+    uint32 gpu2D, gpu2DWhy;             /* 1: large copies and fills on the host GPU */
+    uint32 gpuComposite, gpuCompositeWhy; /* 1: the compositor's blending on the host GPU */
+    uint32 asyncUpdates;                /* 1: screen updates without waiting for the host */
+    uint32 composeHooks, composeHooksWhy; /* 1: composited windows are uploaded as they change */
+};
+
 /* 1.6: GetDisplayShare() (for the display driver): state the library shares with it */
 struct VGPUDisplayShare {
     /* the task inside a direct present (PresentToRastPort straight into the screen) while it
@@ -97,6 +130,38 @@ struct VGPUDisplayShare {
     volatile uint32 presentSerial;
     uint64 presentFence;
     volatile uint32 driverWaitsPresents;
+    /* 1.16: written by the driver (only with library 1.16 or newer: older shares end above) */
+    struct VGPUChipInfo chip;
+};
+
+/* 1.16: GetFeatures(): what the library uses on this system and why not where something is
+   off, its present counters since it started, and the display driver's decisions (for status
+   tools such as vividusprobe). Settings as of the last OpenSession. */
+struct VGPUFeatures {
+    uint32 structSize;          /* set by the caller: sizeof(struct VGPUFeatures) */
+    uint32 device;              /* 1: the virtio-gpu runs (else GetFeatures returns VGPU_ERR_NODEVICE) */
+    uint32 started;             /* as VGPUStatus */
+    uint32 edid, edidWhy;       /* EDID negotiated */
+    uint32 blob, blobWhy;       /* RESOURCE_BLOB negotiated, with host-visible memory */
+    uint32 ringReset, ringResetWhy; /* RING_RESET: a warm reboot takes the device over live */
+    uint32 interrupts, interruptsWhy; /* 0: polling */
+    uint32 nudge, nudgeUs;      /* the queue is notified again while waiting, every nudgeUs */
+    uint64 hostVisible;         /* bytes of host-visible memory (0: none) */
+    uint32 direct, directWhy;   /* presents straight into vividus.chip's screen allowed */
+    uint32 offscreen, offscreenWhy; /* presents into composited windows' bitmaps allowed */
+    uint32 gpuPresent, gpuPresentWhy; /* 1: the host GPU writes frames into board-memory bitmaps
+                                         (without waiting where the driver waits), 2: waiting */
+    uint32 asyncPresent, asyncPresentWhy; /* PresentToRastPortAsync returns before the blit */
+    /* GL frames presented since the library started, by the way they went */
+    uint32 presentsDirect;      /* straight into the screen */
+    uint32 presentsGpu;         /* written by the host GPU into a window's bitmap */
+    uint32 presentsTransfer;    /* copied by the host into a window's bitmap */
+    uint32 presentsBoard;       /* copied into a bitmap on the board, then blitted */
+    uint32 presentsRam;         /* copied into RAM, then WritePixelArray */
+    uint32 presentsDropped;     /* asynchronous ones whose window had gone */
+    uint32 presentsRefused;     /* VGPU_ERR_FORMAT (the caller converts them) */
+    uint32 hostErrors;
+    struct VGPUChipInfo chip;   /* chip.version 0: no vividus.chip 1.12 or newer */
 };
 
 /* GetStatus(): for tests and tools */

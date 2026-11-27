@@ -1,7 +1,7 @@
 # vividus.library
 
 AmigaOS 4 driver for QEMU's virtio-gpu with virgl (3D): the host GPU through
-`-device virtio-gpu-gl-pci`. Version 1.15 (`$VER: vividus.library 1.15 (26.11.2026)`).
+`-device virtio-gpu-gl-pci`. Version 1.16 (`$VER: vividus.library 1.16 (27.11.2026)`).
 Interface `main` version 1. Made for a virgl winsys in Mesa: the interface follows the Linux
 virtio-gpu DRM interface that Mesa's Linux winsys uses.
 
@@ -39,9 +39,10 @@ the session that created them.
 | `GetStatus(&status)` | (debug) | Device state, interrupts, sessions, objects, fences, host errors. |
 | `PresentToRastPortAsync(s, ctx, handle, box, rp, dx, dy)` | (AmigaOS only, 1.3) | `PresentToRastPort` that returns once the commands are queued, without waiting for the host. The library's helper task ("vividus present", priority 1, started on first use, stopped when the last session closes) blits the picture when the host has copied it. Before blitting it checks, with the screen's `Layer_Info` locked, that the window's layer still exists; a picture whose window has closed is dropped. A present still in flight in the same session is waited for first. A RastPort without a window layer falls back to the synchronous present. `ENV:Vividus/SyncPresent` = 1 makes it synchronous (for comparisons). |
 | `PresentFinish(s)` | (AmigaOS only, 1.3) | Waits until the session's last asynchronous present has been shown (or dropped). `CloseSession` and the synchronous present do this too. |
+| `GetFeatures(&features)` | (AmigaOS only, 1.16) | What this system uses and, where something is off, why (`VGPU_WHY_*`): EDID, blob, RING_RESET, interrupts, the present paths and their settings, the GL presents since start-up by the way they went, and the display driver's decisions (vividus.chip 1.12 or newer: board memory, GPU 2D, GPU compositing, screen updates). Changes nothing. `VGPU_ERR_NODEVICE` (`device` 0) without a running virtio-gpu. `tools/vividusprobe` prints it. |
 
-Methods added in 1.3 are at the end of the interface: check the library's version (1.3 or newer)
-before calling them. Programs written for 1.2 run unchanged.
+Methods added in 1.3 and later are at the end of the interface: check the library's version
+(the one the method came with, e.g. 1.16 for `GetFeatures`) before calling them. Programs written for 1.2 run unchanged.
 
 ## Start-up
 

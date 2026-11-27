@@ -344,6 +344,7 @@ static void scanTask(void) {
     if (sig < 0) {
         IExec->DebugPrintF("[vividus.chip] compose scan: no signal\n");
         g_scanFailed = 1;
+        vgc_ShareInfo(v);
         g_scanTask = NULL;
         return;
     }
@@ -355,6 +356,9 @@ static void scanTask(void) {
 }
 
 /* Flush task: asks for a scan. Never waits (see the top of this file). */
+/* 1.12: for vgc_ShareInfo */
+int vgc_ComposeScanFailed(void) { return g_scanFailed; }
+
 void vgc_ComposeScanLater(struct VGC *v) {
     if (!v->composeHooks || g_scanFailed) {
         return;
@@ -365,6 +369,7 @@ void vgc_ComposeScanLater(struct VGC *v) {
         if (g_scanTask == NULL) {
             IExec->DebugPrintF("[vividus.chip] cannot start the compose scan task\n");
             g_scanFailed = 1;
+            vgc_ShareInfo(v);
         }
         return; /* it scans when it starts */
     }

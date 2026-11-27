@@ -375,6 +375,12 @@ struct VGPUBase {
     struct { uint32 off, size; } maps[64]; /* mapped ranges, sorted by offset */
     uint32 offPresents;
     uint32 directPresents, directFallbacks;
+    /* 1.16: for GetFeatures */
+    uint32 pollWhy;            /* why pollMode: VGPU_WHY_SETTING or _NOINTSERVER */
+    uint32 offeredLo, offeredHi; /* the device's feature bits */
+    uint32 ringReset;          /* RING_RESET negotiated */
+    uint32 gpuPresentFailed;   /* the GPU present's set-up failed (until one works) */
+    uint32 offTransfers, showBoard, showRam, formatRefused;
 };
 
 static struct VGPUBase *base;
@@ -1183,6 +1189,7 @@ static void readSettings(void) {
     int d = readEnvFlag("Vividus/Debug");
     base->debug = d < 0 ? 0 : (uint32)d;
     base->pollMode = readEnvFlag("Vividus/Poll") == 1;
+    base->pollWhy = base->pollMode ? VGPU_WHY_SETTING : VGPU_WHY_NONE;
     base->nudge = readEnvFlag("Vividus/Nudge") != 0;
     base->nudgeUs = (uint32)readEnvNum("Vividus/NudgeUs", 1000);
     base->syncPresent = readEnvFlag("Vividus/SyncPresent") == 1;
@@ -1331,6 +1338,8 @@ static int startDevice(void) {
     uint32 dlo = rd32le(cc + CC_DF);
     wr32le(cc + CC_DFSELECT, 1);
     uint32 dhi = rd32le(cc + CC_DF);
+    base->offeredLo = dlo;
+    base->offeredHi = dhi;
     if (!(dlo & (1 << F_VIRGL)) || !(dhi & (1 << F_VERSION_1))) {
         LOG(0, "no virgl (3D) on this virtio-gpu\n");
         return VGPU_ERR_NODEVICE;
@@ -1359,6 +1368,7 @@ static int startDevice(void) {
         if (!base->irqAdded) {
             LOG(0, "no interrupt server on %lu: polling\n", base->irqNum);
             base->pollMode = 1;
+            base->pollWhy = VGPU_WHY_NOINTSERVER;
         }
     }
     rd8(base->isr); /* clears what is pending from before */
@@ -1390,6 +1400,7 @@ static int startDevice(void) {
         uint32 gf = rd32le(cc + CC_GF);
         base->edid = (gf >> F_EDID) & 1;
         base->blob = base->hostmem && ((gf >> F_RESOURCE_BLOB) & 1);
+        base->ringReset = 1;
         base->started = 2;
         base->ready = 1;
         addResetCallback();
@@ -1415,6 +1426,7 @@ static int startDevice(void) {
         base->blob = blobBit != 0;
         wr32le(cc + CC_GFSELECT, 1);
         wr32le(cc + CC_GF, (1 << F_VERSION_1) | (dhi & (1 << F_RING_RESET)));
+        base->ringReset = (dhi >> F_RING_RESET) & 1;
         wr8(cc + CC_STATUS, ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK);
         if (!(rd8(cc + CC_STATUS) & ST_FEATURES_OK) || !setUpQueue()) {
             LOG(0, "feature negotiation failed\n");
@@ -2573,6 +2585,7 @@ static int presentBuild(struct VGPUSession *s, uint32 ctx, uint32 handle, const 
     struct BitMap *dbm = rp->BitMap;
     uint32 pixf = IGraphics->GetBitMapAttr(dbm, BMA_PIXELFORMAT);
     if (virglFormatOf(pixf) != r->p.format) {
+        base->formatRefused++;
         return VGPU_ERR_FORMAT;
     }
     int arc = presentAlloc(s, dbm, pixf, box->w, box->h);
@@ -2705,8 +2718,10 @@ static void presentShow(struct VGPUSession *s, struct RastPort *rp, int32 dx, in
             IExec->CacheClearE(s->presentRam, s->presentBpr * h, CACRF_InvalidateD);
         }
         IGraphics->WritePixelArray(s->presentRam, 0, 0, s->presentBpr, s->presentPixf, rp, dx, dy, w, h);
+        base->showRam++;
     } else {
         IGraphics->BltBitMapRastPort(s->presentBm, 0, 0, rp, dx, dy, w, h, 0xC0);
+        base->showBoard++;
     }
     if (ours) {
         struct Layer *l = rp->Layer;
@@ -3417,8 +3432,10 @@ static int gpuPresentReady(struct Res *blob) {
         if (f == 0 || waitFence(f, 2000) != VGPU_OK || base->hostErrors != errs) {
             LOG(0, "GPU presents: setup failed (host errors %lu)\n", base->hostErrors - errs);
             base->noGpuPresent = 1;
+            base->gpuPresentFailed = 1;
             return 0;
         }
+        base->gpuPresentFailed = 0;
         base->pReady = 1;
         base->pBlob = blob->id;
     }
@@ -3674,6 +3691,9 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
                 }
                 rc = commandBatch(q, n);
                 pieces = s->offN;
+                if (rc == VGPU_OK) {
+                    base->offTransfers++;
+                }
             }
             if (base->offPresents++ == 0) {
                 LOG(1, "present: frames straight into the window's off-screen bitmap (%lu DMA pieces)\n", pieces);
@@ -3842,6 +3862,64 @@ static int32 APICALL m_GetStatus(struct VividusIFace *Self, struct VGPUStatus *s
     return base->ready ? VGPU_OK : VGPU_ERR_NODEVICE;
 }
 
+/* 1.16: what this system uses (status tools). Nothing is started or changed here. */
+static int32 APICALL m_GetFeatures(struct VividusIFace *Self, struct VGPUFeatures *f) {
+    if (f == NULL || f->structSize < sizeof(struct VGPUFeatures)) {
+        return VGPU_ERR_INVALID;
+    }
+    uint32 size = f->structSize;
+    uint8 *p = (uint8 *)f;
+    for (uint32 i = 0; i < sizeof(struct VGPUFeatures); i++) {
+        p[i] = 0;
+    }
+    f->structSize = size;
+    IExec->MutexObtain(base->mutex);
+    f->device = base->ready;
+    if (base->ready) {
+        f->started = base->started;
+        f->edid = base->edid;
+        f->edidWhy = base->edid ? VGPU_WHY_NONE : VGPU_WHY_NOFEATURE;
+        f->blob = base->blob;
+        f->blobWhy = base->blob                                        ? VGPU_WHY_NONE
+                     : !((base->offeredLo >> F_RESOURCE_BLOB) & 1)     ? VGPU_WHY_NOFEATURE
+                     : base->hostmem == NULL                           ? VGPU_WHY_NOHOSTMEM
+                                                                       : VGPU_WHY_NOFEATURE;
+        f->ringReset = base->ringReset;
+        f->ringResetWhy = base->ringReset ? VGPU_WHY_NONE : VGPU_WHY_NOFEATURE;
+        f->interrupts = !base->pollMode;
+        f->interruptsWhy = base->pollMode ? (base->pollWhy ? base->pollWhy : VGPU_WHY_SETTING) : VGPU_WHY_NONE;
+        f->nudge = base->nudge;
+        f->nudgeUs = base->nudgeUs;
+        f->hostVisible = base->hostmem ? base->hostmemSize : 0;
+        f->direct = !base->noDirect;
+        f->directWhy = base->noDirect ? VGPU_WHY_SETTING : VGPU_WHY_NONE;
+        f->offscreen = !base->noOffscreen;
+        f->offscreenWhy = base->noOffscreen ? VGPU_WHY_SETTING : VGPU_WHY_NONE;
+        if (base->gpuPresentFailed) {
+            f->gpuPresentWhy = VGPU_WHY_SETUPFAILED;
+        } else if (base->noGpuPresent || base->noReadback || base->noOffscreen) {
+            f->gpuPresentWhy = VGPU_WHY_SETTING;
+        } else {
+            f->gpuPresent = base->syncGpuPresent ? 2 : 1;
+        }
+        f->asyncPresent = !base->syncPresent;
+        f->asyncPresentWhy = base->syncPresent ? VGPU_WHY_SETTING : VGPU_WHY_NONE;
+    }
+    f->presentsDirect = base->directPresents;
+    f->presentsGpu = base->gpuPresents;
+    f->presentsTransfer = base->offTransfers;
+    f->presentsBoard = base->showBoard;
+    f->presentsRam = base->showRam;
+    f->presentsDropped = base->asyncDropped;
+    f->presentsRefused = base->formatRefused;
+    f->hostErrors = base->hostErrors;
+    IExec->Forbid(); /* the driver writes its block under Forbid */
+    f->chip = base->share.chip;
+    IExec->Permit();
+    IExec->MutexRelease(base->mutex);
+    return base->ready ? VGPU_OK : VGPU_ERR_NODEVICE;
+}
+
 /* ---- library ----------------------------------------------------------------------------- */
 
 static uint32 APICALL m_Obtain(struct VividusIFace *Self) { return ++Self->Data.RefCount; }
@@ -3858,7 +3936,7 @@ static const APTR main_vectors[] = {
     (APTR)m_PresentToRastPortAsync, (APTR)m_PresentFinish,
     (APTR)m_CreateResourceOn, (APTR)m_SetScanout, (APTR)m_FlushResource,
     (APTR)m_GetDisplay, (APTR)m_GetDisplayShare, (APTR)m_CreateBlobBuffer, (APTR)m_MapBlob, (APTR)m_UnmapBlob,
-    (APTR)m_FlushResourceAsync, (APTR)-1};
+    (APTR)m_FlushResourceAsync, (APTR)m_GetFeatures, (APTR)-1};
 
 static uint32 APICALL lm_Obtain(struct LibraryManagerInterface *Self) { return ++Self->Data.RefCount; }
 static uint32 APICALL lm_Release(struct LibraryManagerInterface *Self) { return --Self->Data.RefCount; }

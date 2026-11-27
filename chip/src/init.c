@@ -176,6 +176,8 @@ static BOOL openLibrary(struct VGC *v) {
        we must upload); before 1.6 every WaitBlitter counts */
     v->share = lib->lib_Version > 1 || lib->lib_Revision >= 6 ? v->IVGPU->GetDisplayShare() : NULL;
     v->shareDirty = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 7);
+    /* 1.16: the share ends with our block for status tools (GetFeatures) */
+    v->shareInfo = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 16);
     /* 1.13: updates without waiting for the host's answer (ENV is not readable this early) */
     v->asyncFlush = lib->lib_Version > 1 || lib->lib_Revision >= 13;
 #ifdef VGC_SYNCFLUSH
@@ -211,8 +213,16 @@ static BOOL sharedMemory(struct VGC *v) {
     struct ExecIFace *IExec = v->IExec;
     struct Library *lib = v->vgpuBase;
     uint64 region = 0;
-    if ((lib->lib_Version == 1 && lib->lib_Revision < 10) ||
-        v->IVGPU->GetParam(v->session, VGPU_PARAM_HOST_VISIBLE, &region) != VGPU_OK || region < 16 * 1024 * 1024) {
+    if (lib->lib_Version == 1 && lib->lib_Revision < 10) {
+        v->boardWhy = VGPU_WHY_OLDLIBRARY;
+        return FALSE;
+    }
+    if (v->IVGPU->GetParam(v->session, VGPU_PARAM_HOST_VISIBLE, &region) != VGPU_OK || region == 0) {
+        v->boardWhy = VGPU_WHY_NOHOSTMEM;
+        return FALSE;
+    }
+    if (region < 16 * 1024 * 1024) {
+        v->boardWhy = VGPU_WHY_HOSTMEMSMALL;
         return FALSE;
     }
     uint32 size = region > BOARD_SHARED_MAX ? BOARD_SHARED_MAX : (uint32)region & ~(1024 * 1024 - 1);
@@ -241,7 +251,34 @@ static BOOL sharedMemory(struct VGC *v) {
     }
     IExec->DebugPrintF("[vividus.chip] host-visible memory (%ld MB) not usable: board memory in RAM\n",
                        (uint32)(region >> 20));
+    v->boardWhy = VGPU_WHY_NOMAP;
     return FALSE;
+}
+
+/* 1.12: our decisions into the library's share, for status tools (library 1.16 or newer:
+   older shares end before the block). Also called when one of them changes later. */
+void vgc_ShareInfo(struct VGC *v) {
+    if (v == NULL || !v->shareInfo) {
+        return;
+    }
+    struct ExecIFace *IExec = v->IExec;
+    struct VGPUChipInfo c;
+    memset(&c, 0, sizeof(c));
+    c.version = 1;
+    c.revision = 12;
+    c.boardMemory = v->memBlob ? VGPU_BOARDMEM_HOST : VGPU_BOARDMEM_RAM;
+    c.boardMemoryWhy = v->memBlob ? VGPU_WHY_NONE : v->boardWhy;
+    c.boardMemorySize = v->memSize;
+    c.gpu2D = v->gpuOn != 0;
+    c.gpu2DWhy = v->gpuOn ? VGPU_WHY_NONE : v->gpuWhy;
+    c.gpuComposite = v->compOn != 0;
+    c.gpuCompositeWhy = v->compOn ? VGPU_WHY_NONE : v->compWhy;
+    c.asyncUpdates = v->asyncFlush != 0;
+    c.composeHooks = v->composeHooks && !vgc_ComposeScanFailed();
+    c.composeHooksWhy = c.composeHooks ? VGPU_WHY_NONE : VGPU_WHY_NOTASK;
+    IExec->Forbid();
+    v->share->chip = c;
+    IExec->Permit();
 }
 
 BOOL vgc_InitBoard(struct BoardInfo *bi) {
@@ -287,6 +324,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
         return FALSE;
     }
     vgc_GpuInit(v); /* sets allocSize; the GPU's 2D on shared board memory */
+    vgc_ShareInfo(v);
     g_vgc = v;
 
     /* the BoardInfo (PCIGraphics.card has filled it with defaults for its own cards) */

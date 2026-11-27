@@ -8,6 +8,8 @@ virgl (3D on the host's GPU). The parts:
   `library/README.md` has the methods, the start-up and the tests.
 - `chip/`: **vividus.chip**, the graphics card driver (Kickstart module, board "Vividus",
   monitor `DEVS:Monitors/Vividus`): the virtio-gpu as AmigaOS's only graphics card.
+- `tools/vividusprobe/`: **vividusprobe**, a Shell command that lists what the drivers use on a
+  system and why where something is off (for test reports).
 - `probe/`: the first probe of the device, `tools/`: test programs and helpers (`mkkick.py`
   adds vividus.chip to a Kickstart).
 

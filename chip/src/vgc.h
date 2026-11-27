@@ -76,6 +76,8 @@ struct VGC {
     uint32 gpuMin;                  /* bytes per copy from which the GPU does it */
     uint32 gpuCopies, gpuFills, gpuComps;
     int compOn;                  /* slot 50 on the GPU (composite.c) */
+    uint32 boardWhy, gpuWhy, compWhy; /* 1.12: why board memory is in RAM, GPU 2D / compositing off (VGPU_WHY_*) */
+    int shareInfo;               /* library 1.16: share->chip exists (vgc_ShareInfo) */
     uint32 compMin;              /* bytes per composite from which the GPU does it */
     int sharePresents;              /* library 1.12+: it presents GL frames without waiting (share) */
     uint32 presentSerialSeen;       /* the share's presentSerial last waited for */
@@ -199,8 +201,10 @@ extern uint32 g_calls[24];
 
 void vgc_ComposeScan(struct VGC *v);
 void vgc_ComposeScanLater(struct VGC *v);
+int vgc_ComposeScanFailed(void);
 #define GPU_CMD_WORDS 1024
 void vgc_GpuInit(struct VGC *v);
+void vgc_ShareInfo(struct VGC *v);
 void vgc_GpuWait(struct VGC *v);
 BOOL vgc_GpuCopy(struct VGC *v, const uint8 *src, uint32 sp, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 op);
 BOOL vgc_GpuFill(struct VGC *v, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 bpp, uint32 color, uint32 op);

@@ -114,6 +114,9 @@ struct VividusIFace {
        time with GL). */
     int32 APICALL (*FlushResourceAsync)(struct VividusIFace *Self, struct VGPUSession *s, uint32 handle,
                                         const struct VGPUBox *box, struct Task *notify, uint32 sigmask);
+    /* 1.16: GetFeatures fills f (f->structSize set by the caller) with what the library and the
+       display driver use; VGPU_ERR_NODEVICE (f->device 0) without a usable virtio-gpu. */
+    int32 APICALL (*GetFeatures)(struct VividusIFace *Self, struct VGPUFeatures *f);
 };
 
 #endif
