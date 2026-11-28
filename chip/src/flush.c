@@ -595,6 +595,10 @@ static void flushTask(void) {
                 uint32 late = now > nextTick ? (uint32)(now - nextTick) : 0;
                 wakeLateMax = late > wakeLateMax ? late : wakeLateMax;
                 wakeLate5 += late > 5000;
+                if (late > 5000) {
+                    IExec->DebugPrintF("[vgclate] due %lu.%06lu woke +%lu us\n", (uint32)(nextTick / 1000000),
+                                       (uint32)(nextTick % 1000000), late);
+                }
                 tickStart = now;
             }
 #endif
