@@ -15,3 +15,6 @@ tools/copybench/copybench
 tools/comptest/comptest
 /build/
 install/local.env
+tools/tbcheck/tbcheck
+tools/toftest/toftest
+tools/gapcheck/gapcheck

@@ -307,7 +307,7 @@ static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1) {
     v->flushSentUs = vgc_UsNow();
     uint32 x = x0, y = y0, w = x1 - x0 + 1, h = y1 - y0 + 1;
     uint32 stride = v->scanBpr, offset;
-    vgc_GpuWait(v); /* the host's transfer reads board memory with its CPU at once */
+    vgc_GpuWaitBoard(v); /* the host's transfer reads board memory (the screen: no GL present writes it) */
     if (v->scanFormat == RGBFB_CLUT) {
         clutToShadow(v, v->scanSrc, v->scanBpr, v->scanW, x, y, w, h);
         stride = v->scanW * 4;
@@ -497,7 +497,12 @@ static void flushTask(void) {
                                                               ASOIOR_ReplyPort, port, TAG_DONE)
                                   : NULL;
     int timerOpen = 0, timerPending = 0;
-    uint32 ticks = 0;
+    uint32 ticks = 0, lateTicks = 0;
+#ifdef VGC_FLUSHSTATS
+    uint32 wakeLate5 = 0, wakeLateMax = 0, workMax = 0, work5 = 0;
+    uint64 tickStart = 0;
+#endif
+    uint64 nextTick = 0; /* 1.14: when the pending tick is due (vgc_UsNow) */
     int deferred = 0; /* this tick's update waits for a present to end */
     v->mouseRect[2] = v->mouseRect[3] = -1;
     empty(v->pending);
@@ -520,9 +525,32 @@ static void flushTask(void) {
             findTimer(v);
         }
         if (timerOpen && !timerPending) {
+            /* 1.14: the ticks keep to a fixed rhythm: each one is due a refresh period after the
+               last one was due, not after the last one's work ended. The request used to be a
+               period from here, after the tick's update (and its wait for a GL present): with
+               a 3D game running the ticks, which are also the vblank WaitTOF waits for, came at
+               49-55 Hz instead of 60. More than a period behind: from now on. */
+            uint32 period = v->refreshUs ? v->refreshUs : 16667;
+            uint64 now = vgc_UsNow();
+#ifdef VGC_FLUSHSTATS
+            if (tickStart) {
+                uint32 w = (uint32)(now - tickStart);
+                workMax = w > workMax ? w : workMax;
+                work5 += w > 5000;
+                tickStart = 0;
+            }
+#endif
+            nextTick += period;
+            if (nextTick <= now || nextTick > now + period) {
+                if (nextTick != period) {
+                    lateTicks++;
+                }
+                nextTick = now + period;
+            }
+            uint32 wait = now ? (uint32)(nextTick - now) : period;
             tr->Request.io_Command = TR_ADDREQUEST;
             tr->Time.Seconds = 0;
-            tr->Time.Microseconds = v->refreshUs;
+            tr->Time.Microseconds = wait ? wait : 1;
             IExec->SendIO((struct IORequest *)tr);
             timerPending = 1;
         }
@@ -536,16 +564,19 @@ static void flushTask(void) {
         }
 #ifdef VGC_FLUSHSTATS
         {
-            static uint32 wakes, lastTicks, lastFlushes, lastBusy;
+            static uint32 wakes, lastTicks, lastFlushes, lastBusy, lastLate;
             static uint64 since;
             wakes++;
             uint64 now = vgc_UsNow();
             if (since == 0) {
                 since = now;
             } else if (now - since >= 5000000) {
-                IExec->DebugPrintF("[vgcstat] 5 s: %lu wakes, %lu ticks, %lu updates, %lu put off (busy)\n",
-                                   wakes, ticks - lastTicks, v->flushes - lastFlushes, v->flushBusy - lastBusy);
-                wakes = 0, lastTicks = ticks, lastFlushes = v->flushes, lastBusy = v->flushBusy;
+                IExec->DebugPrintF("[vgcstat] 5 s: %lu wakes, %lu ticks (%lu late by a period), %lu updates, %lu put off "
+                                   "(busy); woke late >5 ms %lu (max %lu us), tick work >5 ms %lu (max %lu us)\n",
+                                   wakes, ticks - lastTicks, lateTicks - lastLate, v->flushes - lastFlushes,
+                                   v->flushBusy - lastBusy, wakeLate5, wakeLateMax, work5, workMax);
+                wakeLate5 = wakeLateMax = work5 = workMax = 0;
+                wakes = 0, lastTicks = ticks, lastFlushes = v->flushes, lastBusy = v->flushBusy, lastLate = lateTicks;
                 since = now;
             }
         }
@@ -558,6 +589,15 @@ static void flushTask(void) {
         }
         if (tick) {
             ticks++;
+#ifdef VGC_FLUSHSTATS
+            {
+                uint64 now = vgc_UsNow();
+                uint32 late = now > nextTick ? (uint32)(now - nextTick) : 0;
+                wakeLateMax = late > wakeLateMax ? late : wakeLateMax;
+                wakeLate5 += late > 5000;
+                tickStart = now;
+            }
+#endif
             vblank(v);
             if (ticks % (v->refreshUs ? 1000000 / v->refreshUs : 60) == 1 || v->panMem != v->composePan) {
                 v->composePan = v->panMem;

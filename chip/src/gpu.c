@@ -430,8 +430,19 @@ void vgc_GpuWait(struct VGC *v) {
     if (v == NULL) {
         return;
     }
-    struct ExecIFace *IExec = v->IExec;
     presentWait(v);
+    vgc_GpuWaitBoard(v);
+}
+
+/* 1.14: only the board's own GPU copies, not the GL presents into windows' off-screen bitmaps:
+   for a reader of the screen bitmap (the flush task's update), which no GL present writes. The
+   update waited for each GL present (host GPU time, ms), and the tick (the vblank) waited
+   with it. */
+void vgc_GpuWaitBoard(struct VGC *v) {
+    if (v == NULL) {
+        return;
+    }
+    struct ExecIFace *IExec = v->IExec;
     if (!v->gpuOn || v->gpuSubmitted == v->gpuWaited) {
         return;
     }

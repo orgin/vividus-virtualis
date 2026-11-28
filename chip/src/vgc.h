@@ -206,6 +206,7 @@ int vgc_ComposeScanFailed(void);
 void vgc_GpuInit(struct VGC *v);
 void vgc_ShareInfo(struct VGC *v);
 void vgc_GpuWait(struct VGC *v);
+void vgc_GpuWaitBoard(struct VGC *v);
 BOOL vgc_GpuCopy(struct VGC *v, const uint8 *src, uint32 sp, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 op);
 BOOL vgc_GpuFill(struct VGC *v, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 bpp, uint32 color, uint32 op);
 BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp,

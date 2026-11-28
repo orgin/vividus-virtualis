@@ -284,6 +284,17 @@ struct VGPUSession {
        context) and the fence of the last such present */
     uint32 snap;
     uint64 lastPresentFence;
+    /* 1.18: the GPU present's damage call (the compositor copies the window into the screen),
+       made by the helper once the present is done, so the caller does not wait for the host
+       GPU; a newer present before it is made only updates it (see deferDamage) */
+    volatile int dmgPending, dmgBusy;
+    struct Layer *dLayer;
+    struct Screen *dScreen;
+    struct BitMap *dObm;
+    int32 ddx, ddy;
+    uint32 dw, dh;
+    uint64 dFence;
+    uint64 lastOffPresentUs; /* when presentOffscreen began the last time (for deferDamage) */
 };
 
 struct Capset {
@@ -306,6 +317,15 @@ struct VGPUBase {
     uint32 ringPhys;
     volatile uint8 *desc, *avail, *used, *qnotify;
     uint16 availIdx, lastUsed, freeHead, numFree;
+    /* 1.18: the screen update's transfer waits for its flush's notify (see kick) */
+    volatile uint32 notifyPending;
+    uint32 noDefer, holdForFlush, heldForFlush, xferScan;
+    uint32 noDeferDamage, damagesDeferred, damagesDropped, damagesMerged, damagesSync; /* 1.18 */
+    uint32 isrReads, isrSlow; /* -DVGPU_NOTIFY_TIMING */
+    uint64 isrTb;
+    uint32 ntKind;            /* -DVGPU_NOTIFY_TIMING: the kind of request being notified */
+    uint32 kN[6], kSlow[6];
+    uint64 kTb[6];
     uint16 nextDesc[QSIZE];
     struct Req *slot[QSIZE];
     struct Req *inFlight;
@@ -389,6 +409,18 @@ struct VGPUBase {
 
 static struct VGPUBase *base;
 
+/* the device's queue notify (notifyDev, with the time base); -DVGPU_NOTIFY_TIMING times it by
+   call site (test builds) */
+enum { NT_QUEUE, NT_FULL, NT_NUDGE, NT_BATCH, NT_DEFER, NT_SITES };
+static uint64 readTB(void);
+#ifdef VGPU_NOTIFY_TIMING
+static void notifyDev(int site);
+#define NOTIFY(site) notifyDev(site)
+#else
+static void notifyDev(void);
+#define NOTIFY(site) notifyDev()
+#endif
+
 #define LOG(level, ...)                                                                                              \
     do {                                                                                                             \
         if ((int32)base->debug >= (level)) {                                                                              \
@@ -436,7 +468,18 @@ static uint32 irqHandler(APTR ctx, struct ExecBase *sysBase, APTR data) {
     if (base->isr == NULL) {
         return 0;
     }
+#ifdef VGPU_NOTIFY_TIMING
+    uint64 t0 = base->tbSpeed ? readTB() : 0;
+#endif
     uint8 isr = rd8(base->isr); /* reading clears it */
+#ifdef VGPU_NOTIFY_TIMING
+    if (base->tbSpeed) {
+        uint64 dt = readTB() - t0;
+        base->isrReads++;
+        base->isrTb += dt;
+        base->isrSlow += dt > base->tbSpeed / 20000; /* over 50 us */
+    }
+#endif
     if (isr & 3) {
         base->irqCount++;
         processUsed();
@@ -532,6 +575,73 @@ static uint64 readTB(void) {
 
 static uint64 tbToUs(uint64 tb) {
     return tb / base->tbSpeed * 1000000 + tb % base->tbSpeed * 1000000 / base->tbSpeed;
+}
+
+/* Tells the device that the control queue has new requests. Under TCG the write takes QEMU's
+   big lock, which its main thread holds while it runs the commands before (virgl, the display):
+   the whole guest CPU waits here then. -DVGPU_NOTIFY_TIMING (test builds) times it. */
+#ifdef VGPU_NOTIFY_TIMING
+static uint32 ntCount, ntN[NT_SITES], ntSlow[NT_SITES];
+static uint64 ntTb[NT_SITES];
+static void notifyDev(int site) {
+    uint64 t0 = base->tbSpeed ? readTB() : 0;
+    base->notifyPending = 0; /* a notify covers every request in the ring */
+    wr16le(base->qnotify, 0);
+    if (base->tbSpeed) {
+        uint64 dt = readTB() - t0;
+        ntN[site]++;
+        ntTb[site] += dt;
+        ntSlow[site] += tbToUs(dt) > 50;
+        if (site == NT_QUEUE || site == NT_BATCH) {
+            uint32 k = base->ntKind < 6 ? base->ntKind : 5;
+            base->kN[k]++;
+            base->kTb[k] += dt;
+            base->kSlow[k] += tbToUs(dt) > 50;
+        }
+        static uint32 nextPrint = 500;
+        if (++ntCount >= nextPrint && site != NT_DEFER) { /* NT_DEFER: maybe in the interrupt */
+            nextPrint = ntCount + 500;
+            IExec->DebugPrintF("[vividus.library] notify kinds (count us slow): flush %lu %lu %lu scanxfer %lu %lu %lu "
+                               "xfer %lu %lu %lu glsubmit %lu %lu %lu present %lu %lu %lu other %lu %lu %lu dmg %lu %lu %lu tb %lu\n",
+                               base->kN[0], (uint32)tbToUs(base->kTb[0]), base->kSlow[0], base->kN[1],
+                               (uint32)tbToUs(base->kTb[1]), base->kSlow[1], base->kN[2], (uint32)tbToUs(base->kTb[2]),
+                               base->kSlow[2], base->kN[3], (uint32)tbToUs(base->kTb[3]), base->kSlow[3], base->kN[4],
+                               (uint32)tbToUs(base->kTb[4]), base->kSlow[4], base->kN[5], (uint32)tbToUs(base->kTb[5]),
+                               base->kSlow[5], base->damagesDeferred, base->damagesDropped, base->damagesSync,
+                               (uint32)(readTB() / (base->tbSpeed / 1000)));
+            IExec->DebugPrintF("[vividus.library] notify sites (count us slow): queue %lu %lu %lu full %lu %lu %lu "
+                               "nudge %lu %lu %lu batch %lu %lu %lu defer %lu %lu %lu held %lu forflush %lu isr %lu %lu %lu irqs %lu "
+                               "tb %lu\n",
+                               ntN[0], (uint32)tbToUs(ntTb[0]), ntSlow[0], ntN[1], (uint32)tbToUs(ntTb[1]), ntSlow[1],
+                               ntN[2], (uint32)tbToUs(ntTb[2]), ntSlow[2], ntN[3], (uint32)tbToUs(ntTb[3]), ntSlow[3],
+                               ntN[4], (uint32)tbToUs(ntTb[4]), ntSlow[4], 0UL, base->heldForFlush,
+                               base->isrReads, (uint32)tbToUs(base->isrTb), base->isrSlow, base->irqCount,
+                               (uint32)(readTB() / (base->tbSpeed / 1000)));
+        }
+    }
+}
+#else
+static void notifyDev(void) {
+    base->notifyPending = 0; /* a notify covers every request in the ring */
+    wr16le(base->qnotify, 0);
+}
+#endif
+
+/* 1.18: under TCG every guest access to a device register takes QEMU's big lock, which QEMU's
+   main thread holds while it runs the device's commands: a notify meanwhile stops the whole
+   guest CPU until they are done. The board's screen update is a transfer into the scanout
+   (about 1 ms of the main thread for a 960x624 window) and then a flush: the flush's notify
+   waited for the transfer, 1.5-1.7 ms each, 7% of the guest's time with a 3D game. So the
+   transfer's notify is held (notifyPending) and the flush's notify sends both; if no flush
+   follows, the next request or a wait sends it. ENV:Vividus/DeferNotify=0 turns it off.
+   Mutex held. */
+static void kick(int site) {
+    if (base->holdForFlush) {
+        base->notifyPending = 1;
+        base->heldForFlush++;
+        return;
+    }
+    NOTIFY(site);
 }
 
 /* Microseconds since boot (timer.device's GetUpTime clock).
@@ -681,8 +791,10 @@ static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeo
         if (end && usNow() >= end) {
             break;
         }
-        if (base->nudge && base->qnotify) {
-            wr16le(base->qnotify, 0);
+        if (base->notifyPending) {
+            NOTIFY(NT_DEFER); /* 1.18: a held notify without its flush (see kick) */
+        } else if (base->nudge && base->qnotify) {
+            NOTIFY(NT_NUDGE);
         }
         tr->Request.io_Command = TR_ADDREQUEST;
         tr->Time.Seconds = 0;
@@ -873,7 +985,7 @@ static int notDone(void *a) { return ((struct Req *)a)->done; }
 static int queueDescs(struct Req *r, uint32 n, const uint32 *bufs, const uint32 *lens, uint32 respPhys) {
     uint32 need = n + 1;
     for (reap(); base->numFree < need; reap()) {
-        wr16le(base->qnotify, 0); /* a batch may still hold its notify */
+        NOTIFY(NT_FULL); /* a batch may still hold its notify */
         IExec->MutexRelease(base->mutex);
         sleepTick();
         IExec->MutexObtain(base->mutex);
@@ -913,8 +1025,19 @@ static int queueDescs(struct Req *r, uint32 n, const uint32 *bufs, const uint32 
     base->availIdx++;
     put16(base->avail + 2, base->availIdx);
     barrier();
+#ifdef VGPU_NOTIFY_TIMING
+    {
+        uint32 t = get32(r->buf), c = get32(r->buf + 16);
+        base->ntKind = t == CMD_RESOURCE_FLUSH                                     ? 0
+                       : base->xferScan                                           ? 1
+                       : t == CMD_TRANSFER_TO_HOST_3D || t == CMD_TRANSFER_FROM_HOST_3D ? 2
+                       : t == CMD_SUBMIT_3D && c != base->pctx                    ? 3
+                       : t == CMD_SUBMIT_3D                                       ? 4
+                                                                                   : 5;
+    }
+#endif
     if (!base->holdNotify) {
-        wr16le(base->qnotify, 0);
+        kick(NT_QUEUE);
     }
     base->commands++;
     return 1;
@@ -1043,7 +1166,7 @@ static int batchQueue(struct Req **q, int n, struct Task *waiter, uint32 mask, i
     }
     base->holdNotify = 0;
     if (last >= 0) {
-        wr16le(base->qnotify, 0);
+        kick(NT_BATCH);
     }
     return last;
 }
@@ -1157,6 +1280,7 @@ static int setUpQueue(void) {
     base->freeHead = 0;
     base->numFree = QSIZE;
     base->availIdx = base->lastUsed = 0;
+    base->notifyPending = 0;
     put16(base->avail, base->pollMode ? 1 : 0); /* VIRTQ_AVAIL_F_NO_INTERRUPT in poll mode */
     wr16le(cc + CC_QSIZE, QSIZE);
     wr16le(cc + CC_QMSIX, 0xFFFF);
@@ -1278,6 +1402,9 @@ static void readSessionSettings(void) {
         base->debug = d < 0 ? 0 : (uint32)d;
         base->syncPresent = readEnvFlag("Vividus/SyncPresent") == 1;
         base->noDirect = readEnvFlag("Vividus/Direct") == 0;
+        base->nudge = readEnvFlag("Vividus/Nudge") != 0; /* 1.18: also when set after the boot */
+        base->noDefer = readEnvFlag("Vividus/DeferNotify") == 0;
+        base->noDeferDamage = readEnvFlag("Vividus/AsyncDamage") == 0;
         int m = readEnvFlag("Vividus/DirectMode");
         base->directMode = m < 0 ? 0 : m;
         base->cacheOps = readEnvFlag("Vividus/CacheOps") == 1;
@@ -2515,7 +2642,12 @@ static int transfer(struct VGPUSession *s, uint32 type, uint32 ctx, uint32 handl
     put32(req + HDR + 40, stride);
     put32(req + HDR + 44, layerStride);
     uint64 f = 0;
+    /* 1.18: a transfer into the scanout is the first half of the board's screen update: its
+       notify goes with the flush that follows (kick) */
+    base->xferScan = type == CMD_TRANSFER_TO_HOST_3D && r == base->scanRes;
+    base->holdForFlush = base->xferScan && !base->noDefer;
     rc = fencedCmd(req, HDR + 48, &f);
+    base->holdForFlush = base->xferScan = 0;
     if (rc == VGPU_OK) {
         r->lastFence = f;
         if (type == CMD_TRANSFER_FROM_HOST_3D) {
@@ -2825,10 +2957,16 @@ static void presentShow(struct VGPUSession *s, struct RastPort *rp, int32 dx, in
 
 static int presentIdle(void *a) { return !((struct VGPUSession *)a)->pending; }
 
-/* Waits until the session's asynchronous present (if any) has been shown. Mutex NOT held. */
-static void presentFinish(struct VGPUSession *s) {
+static int presentIdleAll(void *a) {
+    struct VGPUSession *s = a;
+    return !s->pending && !s->dmgPending && !s->dmgBusy;
+}
+
+/* Waits until the session's asynchronous present (if any) has been shown, with all: also its
+   GPU present's damage call (1.18). Mutex NOT held. */
+static void presentFinishOf(struct VGPUSession *s, int all) {
     IExec->MutexObtain(base->mutex);
-    if (!s->pending) {
+    if (all ? presentIdleAll(s) : presentIdle(s)) {
         IExec->MutexRelease(base->mutex);
         return;
     }
@@ -2840,7 +2978,7 @@ static void presentFinish(struct VGPUSession *s) {
     }
     IExec->MutexRelease(base->mutex);
     uint64 tw = usNow();
-    waitUntil(presentIdle, s, s->finMask, -1);
+    waitUntil(all ? presentIdleAll : presentIdle, s, s->finMask, -1);
     IExec->MutexObtain(base->mutex);
     base->sumFinishWait += usNow() - tw;
     s->finTask = NULL;
@@ -2851,15 +2989,17 @@ static void presentFinish(struct VGPUSession *s) {
     }
 }
 
+static void presentFinish(struct VGPUSession *s) { presentFinishOf(s, 1); }
+
 /* The layer an asynchronous present goes to, if it still exists: its screen is still open and
    the layer is still in the screen's list. On success the screen's Layer_Info is locked (no
    window can close until it is unlocked) and returned. A window closed before its last picture
    was shown is simply skipped. */
-static struct Layer_Info *lockLiveLayer(struct VGPUSession *s) {
+static struct Layer_Info *lockLiveLayerOf(struct Screen *scr, struct Layer *layer) {
     int open = 0;
     uint32 ib = IIntuition->LockIBase(0);
     for (struct Screen *x = ((struct IntuitionBase *)IntuitionBase)->FirstScreen; x; x = x->NextScreen) {
-        if (x == s->pScreen) {
+        if (x == scr) {
             open = 1;
             break;
         }
@@ -2868,15 +3008,78 @@ static struct Layer_Info *lockLiveLayer(struct VGPUSession *s) {
     if (!open) {
         return NULL;
     }
-    struct Layer_Info *li = &s->pScreen->LayerInfo;
+    struct Layer_Info *li = &scr->LayerInfo;
     ILayers->LockLayerInfo(li);
     for (struct Layer *l = li->top_layer; l; l = l->back) {
-        if (l == s->pLayer) {
+        if (l == layer) {
             return li;
         }
     }
     ILayers->UnlockLayerInfo(li);
     return NULL;
+}
+
+static struct Layer_Info *lockLiveLayer(struct VGPUSession *s) { return lockLiveLayerOf(s->pScreen, s->pLayer); }
+
+/* 1.18 (helper task, mutex NOT held): the damage call of a session's last GPU present, once
+   the host GPU has written the frame. Under the screen's Layer_Info lock and the layer's lock,
+   and only while the window and its off-screen bitmap are the ones the frame went to (a closed
+   or resized window: dropped, its next picture follows). The place is taken from the layer
+   now (a window moved since). */
+static void damageComplete(struct VGPUSession *s) {
+    IExec->MutexObtain(base->mutex);
+    struct Layer *l = s->dLayer;
+    struct Screen *scr = s->dScreen;
+    struct BitMap *bm = s->dObm;
+    int32 dx = s->ddx, dy = s->ddy;
+    uint32 w = s->dw, h = s->dh;
+    uint64 f = s->dFence;
+    s->dmgBusy = 1;
+    s->dmgPending = 0;
+    IExec->MutexRelease(base->mutex);
+    if (f) {
+        waitFence(f, 2000); /* no lock held meanwhile */
+    }
+    int done = 0;
+    struct Layer_Info *li = lockLiveLayerOf(scr, l);
+    if (li) {
+        ILayers->LockLayer(0, l);
+        struct Rectangle ob = {0, 0, -1, -1};
+        struct BitMap *obm = ILayers->GetOffScreenLayerBitMap(l, NULL, &ob);
+        struct Hook *hook = NULL;
+        ILayers->GetLayerInfoAttrs(li, LAYERINFO_ComposeHook, &hook, TAG_DONE);
+        int32 x0 = l->bounds.MinX + dx, y0 = l->bounds.MinY + dy;
+        int32 x1 = x0 + (int32)w - 1, y1 = y0 + (int32)h - 1;
+        x1 = x1 < l->bounds.MaxX ? x1 : l->bounds.MaxX;
+        y1 = y1 < l->bounds.MaxY ? y1 : l->bounds.MaxY;
+        if (obm == bm && hook && x0 <= x1 && y0 <= y1) {
+            struct LayerComposeMsg m;
+            m.Action = LCM_DAMAGE;
+            m.LayerInfo = li;
+            m.BackBitMap = NULL;
+            m.Bounds.MinX = x0;
+            m.Bounds.MinY = y0;
+            m.Bounds.MaxX = x1;
+            m.Bounds.MaxY = y1;
+            IUtility->CallHookPkt(hook, l, &m);
+            done = 1;
+        }
+        ILayers->UnlockLayer(l);
+        ILayers->UnlockLayerInfo(li);
+    }
+    IExec->MutexObtain(base->mutex);
+    if (done) {
+        base->damagesDeferred++;
+    } else {
+        base->damagesDropped++;
+    }
+    s->dmgBusy = 0;
+    struct Task *t = s->finTask;
+    uint32 m = s->finMask;
+    IExec->MutexRelease(base->mutex);
+    if (t && m) {
+        IExec->Signal(t, m);
+    }
 }
 
 /* The helper: completes a session's queued present (helper task, mutex NOT held). */
@@ -2924,10 +3127,12 @@ static int32 helperMain(STRPTR args, int32 len, struct ExecBase *sysBase) {
         for (;;) {
             struct VGPUSession *s = NULL;
             IExec->MutexObtain(base->mutex);
+            int dmg = 0;
             for (struct MinNode *m = base->sessions.mlh_Head; m->mln_Succ; m = m->mln_Succ) {
                 struct VGPUSession *x = (struct VGPUSession *)m;
-                if (x->pending) {
+                if (x->pending || x->dmgPending) {
                     s = x;
+                    dmg = !x->pending;
                     break;
                 }
             }
@@ -2935,7 +3140,11 @@ static int32 helperMain(STRPTR args, int32 len, struct ExecBase *sysBase) {
             if (s == NULL) {
                 break;
             }
-            presentComplete(s);
+            if (dmg) {
+                damageComplete(s);
+            } else {
+                presentComplete(s);
+            }
         }
     }
     if (a >= 0) {
@@ -3021,6 +3230,8 @@ static void helperStopNow(void) {
    obscured parts kept in backing-store bitmaps, too many pieces): the caller then does the
    1.5 present. Mutex NOT held on entry. */
 #define DIRECT_NO 1
+#define DAMAGE_DEFERRED 0x7fff0001 /* presentOffscreen: the helper makes the damage call */
+#define DAMAGE_DEFER_GAP_US 8000    /* ... only when the last present began at least this long ago */
 #define DIRECT_MAX 32
 
 struct DRect {
@@ -3633,7 +3844,7 @@ static struct Res *snapshotOf(struct VGPUSession *s, uint32 ctx, struct Res *fr)
 }
 
 static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
-                            struct RastPort *rp, int32 dx, int32 dy) {
+                            struct RastPort *rp, int32 dx, int32 dy, int deferDamage) {
     struct Layer *l = rp ? rp->Layer : NULL;
     if (base->noOffscreen || base->scanRes == NULL || l == NULL || !(l->Flags & LAYEROFFSCREEN) || l->SuperBitMap ||
         rp->BitMap == NULL || ILayers == NULL || IGraphics == NULL || IUtility == NULL || box->w == 0 ||
@@ -3678,6 +3889,7 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
     int rc = DIRECT_NO;
     uint32 pieces = 0;
     uint64 gpuFence = 0;
+    int asyncGpu = 0; /* the host GPU writes the frame, not waited for here */
     if (bml && addr && bpr && lpf == spf && (lpf == PIXF_A8R8G8B8 || lpf == PIXF_R5G6B5PC) && ox >= 0 && oy >= 0 &&
         w > 0 && h > 0) {
         uint8 *rows = (uint8 *)addr + (uint32)oy * bpr + (uint32)ox * bpp;
@@ -3699,6 +3911,7 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
             rc = VGPU_OK;
             if (async) {
                 s->lastPresentFence = gpuFence;
+                asyncGpu = 1;
                 IExec->Forbid();
                 base->share.presentFence = gpuFence;
                 base->share.presentSerial++;
@@ -3789,7 +4002,43 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
     }
     presentingDone(me);
     uint64 tHost = usNow();
-    if (rc == VGPU_OK) {
+    uint64 sincePrev = t0 - s->lastOffPresentUs;
+    s->lastOffPresentUs = t0;
+    if (rc == VGPU_OK && asyncGpu && deferDamage && !base->noDeferDamage && l->Window && IIntuition) {
+        /* 1.18: the damage call by the helper, once the host GPU has written the frame: the
+           compositor's copy (on the board it waits for the present) cost the caller the host
+           GPU's whole time for the frame, 3-5 ms a picture for a 3D game (damageComplete) */
+        IExec->MutexObtain(base->mutex);
+        if (sincePrev < DAMAGE_DEFER_GAP_US || s->dmgPending || s->dmgBusy) {
+            /* only for programs that present at most about once a display frame (those that
+               wait for it): one that presents faster than the host finishes a frame (Seascape:
+               ~200 a second) lost 12-40% with the helper's call (it waits for the newer present
+               while holding the layer, and the program's next present waits for the layer).
+               The caller makes the call itself, as before 1.18; it shows this frame, so a call
+               not begun yet is dropped. */
+            if (s->dmgPending) {
+                s->dmgPending = 0;
+                base->damagesMerged++;
+            }
+            base->damagesSync++;
+        } else if (helperStart()) {
+            s->dLayer = l;
+            s->dScreen = ((struct Window *)l->Window)->WScreen;
+            s->dObm = obm;
+            s->ddx = dx;
+            s->ddy = dy;
+            s->dw = (uint32)w;
+            s->dh = (uint32)h;
+            s->dFence = s->lastPresentFence;
+            s->dmgPending = 1;
+            IExec->Signal(base->helper, base->helperNew);
+            rc = DAMAGE_DEFERRED;
+        }
+        IExec->MutexRelease(base->mutex);
+    }
+    if (rc == DAMAGE_DEFERRED) {
+        rc = VGPU_OK;
+    } else if (rc == VGPU_OK) {
         struct LayerComposeMsg m;
         m.Action = LCM_DAMAGE;
         m.LayerInfo = li;
@@ -3812,7 +4061,7 @@ static int32 APICALL m_PresentToRastPort(struct VividusIFace *Self, struct VGPUS
     presentFinish(s);
     int d = presentDirect(s, ctx, handle, box, rp, dx, dy);
     if (d == DIRECT_NO) {
-        d = presentOffscreen(s, ctx, handle, box, rp, dx, dy);
+        d = presentOffscreen(s, ctx, handle, box, rp, dx, dy, 0);
     }
     if (d != DIRECT_NO) {
         return d;
@@ -3854,10 +4103,10 @@ static int32 APICALL m_PresentToRastPortAsync(struct VividusIFace *Self, struct 
     if (s == NULL) {
         return VGPU_ERR_INVALID;
     }
-    presentFinish(s);
+    presentFinishOf(s, 0); /* 1.18: a damage call still to be made is updated, not waited for */
     int d = presentDirect(s, ctx, handle, box, rp, dx, dy);
     if (d == DIRECT_NO) {
-        d = presentOffscreen(s, ctx, handle, box, rp, dx, dy);
+        d = presentOffscreen(s, ctx, handle, box, rp, dx, dy, 1);
     }
     if (d != DIRECT_NO) {
         return d;
