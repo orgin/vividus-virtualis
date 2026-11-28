@@ -325,6 +325,9 @@ static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1) {
     g_tTransfer += tb - ta;
     g_tFlush += vgc_UsNow() - tb;
     if (trc != VGPU_OK || frc != VGPU_OK) {
+#elif defined(VGC_NOUPLOAD)
+    /* measurement only (phase 4 estimate): the update without its copy up (the display goes stale) */
+    if ((v->asyncFlush ? flushAsync(v, &box) : v->IVGPU->FlushResource(v->session, v->scanRes, &box)) != VGPU_OK) {
 #else
     if (v->IVGPU->TransferToHost(v->session, v->ctx, v->scanRes, &box, 0, stride, 0, offset) != VGPU_OK ||
         (v->asyncFlush ? flushAsync(v, &box) : v->IVGPU->FlushResource(v->session, v->scanRes, &box)) != VGPU_OK) {
