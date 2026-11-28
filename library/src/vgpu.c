@@ -356,8 +356,12 @@ struct VGPUBase {
        always emulated by the hypervisor on the same CPU and reads and writes guest memory
        through the CPU's own caches (QEMU's emulation has no cache model; KVM shares the
        physical caches): they are not needed, and under emulation they cost about 1 ms per
-       MB (8 ms for each full 1920x1080x32 screen update, 4 ms per GL frame read back). */
+       MB (8 ms for each full 1920x1080x32 screen update, 4 ms per GL frame read back).
+       1.17: also those on pooled requests (three per command; each is a system call). */
     int cacheOps;
+    /* 1.17: usNow() from the CPU's time base (see there) */
+    int tbState;               /* 0 not set up, 1 set up (checked after a second), 2 checked, -1 GetUpTime */
+    uint64 tbSpeed, tb0, up0;  /* time base Hz; the time base and GetUpTime (us) at the set-up */
     int noOffscreen; /* ENV:Vividus/Offscreen=0 (tests; 1.8): no presents into off-screen bitmaps */
     int noReadback;  /* ENV:Vividus/Readback=0 (measurements; 1.11): off-screen presents skip the transfer */
     /* 1.11: GL frames written by the host GPU into bitmaps in blob board memory (gpuPresent) */
@@ -440,16 +444,23 @@ static uint32 irqHandler(APTR ctx, struct ExecBase *sysBase, APTR data) {
     return 0; /* the line may be shared: let the other servers run too */
 }
 
-static void poll(void) {
-    IExec->Disable();
-    processUsed();
-    IExec->Enable();
-}
-
 /* The device's used index moved past what processUsed has taken (read without Disable: a
    stale answer only means one more look) */
 static int usedChanged(void) {
     return base->used != NULL && base->lastUsed != get16(base->used + 2);
+}
+
+/* 1.17: only when the device has answered something new. Otherwise processUsed finds nothing,
+   and Disable and Enable are two system calls, slow under emulation (reap() polls before
+   every request and after every wait). A stale "nothing new" only means the interrupt, or the
+   next look, takes the answer. */
+static void poll(void) {
+    if (!usedChanged()) {
+        return;
+    }
+    IExec->Disable();
+    processUsed();
+    IExec->Enable();
 }
 
 /* Libraries that are not there yet when the library starts at boot from the Kickstart (1.5:
@@ -502,6 +513,32 @@ static void lateLibs(void) {
     }
 }
 
+static uint64 upTime(void) {
+    struct TimeVal tv;
+    ITimer->GetUpTime(&tv);
+    return (uint64)tv.Seconds * 1000000 + tv.Microseconds;
+}
+
+/* The CPU's time base (user mode may read it); the upper word twice, for a carry between */
+static uint64 readTB(void) {
+    uint32 hi, lo, hi2;
+    do {
+        __asm__ volatile("mftbu %0" : "=r"(hi));
+        __asm__ volatile("mftb %0" : "=r"(lo));
+        __asm__ volatile("mftbu %0" : "=r"(hi2));
+    } while (hi != hi2);
+    return ((uint64)hi << 32) | lo;
+}
+
+static uint64 tbToUs(uint64 tb) {
+    return tb / base->tbSpeed * 1000000 + tb % base->tbSpeed * 1000000 / base->tbSpeed;
+}
+
+/* Microseconds since boot (timer.device's GetUpTime clock).
+   1.17: from the CPU's time base instead of a GetUpTime call each time: GetUpTime is a system
+   call, slow under emulation, and every wait reads the clock in each round of its spin. Set up
+   once against GetUpTime (the same clock, so the values do not jump) and checked against it
+   once a second later; an unknown speed or a time base more than 1% off keeps GetUpTime. */
 static uint64 usNow(void) {
     if (ITimer == NULL) {
         lateLibs();
@@ -511,9 +548,41 @@ static uint64 usNow(void) {
         static uint64 fake;
         return fake += 50;
     }
-    struct TimeVal tv;
-    ITimer->GetUpTime(&tv);
-    return (uint64)tv.Seconds * 1000000 + tv.Microseconds;
+    if (base->tbState > 0) {
+        uint64 us = base->up0 + tbToUs(readTB() - base->tb0);
+        if (base->tbState == 1 && us - base->up0 >= 1000000) {
+            uint64 up = upTime(), a = us - base->up0, b = up - base->up0;
+            if ((a > b ? a - b : b - a) > b / 100) {
+                base->tbState = -1;
+                LOG(1, "time base (%lu Hz) does not match GetUpTime: %lu against %lu us; GetUpTime kept\n",
+                    (uint32)base->tbSpeed, (uint32)a, (uint32)b);
+                return up;
+            }
+            base->tbState = 2;
+            LOG(2, "time base %lu Hz: %lu us against GetUpTime's %lu\n", (uint32)base->tbSpeed, (uint32)a, (uint32)b);
+        }
+        return us;
+    }
+    if (base->tbState == 0) {
+        uint64 speed = 0;
+        IExec->Forbid();
+        if (base->tbState == 0) {
+            IExec->GetCPUInfoTags(GCIT_TimeBaseSpeed, &speed, TAG_DONE);
+            if (speed >= 1000000 && speed <= 10000000000ULL) {
+                base->tbSpeed = speed;
+                base->up0 = upTime();
+                base->tb0 = readTB();
+                base->tbState = 1;
+            } else {
+                base->tbState = -1;
+            }
+        }
+        IExec->Permit();
+        if (base->tbState > 0) {
+            return usNow();
+        }
+    }
+    return upTime();
 }
 
 /* About one tick (20 ms): Delay() once DOS runs; before that (boot) a busy wait. */
@@ -853,8 +922,10 @@ static int queueDescs(struct Req *r, uint32 n, const uint32 *bufs, const uint32 
 
 /* A pooled request: its buffers are contiguous and their addresses known. */
 static int queuePooled(struct Req *r) {
-    IExec->CacheClearE(r->buf, r->len, CACRF_ClearD);
-    IExec->CacheClearE(r->resp, r->respLen, CACRF_InvalidateD);
+    if (base->cacheOps) { /* 1.17: as for resource data (see cacheOps) */
+        IExec->CacheClearE(r->buf, r->len, CACRF_ClearD);
+        IExec->CacheClearE(r->resp, r->respLen, CACRF_InvalidateD);
+    }
     uint32 b = r->bufPhys, l = r->len;
     return queueDescs(r, 1, &b, &l, r->respPhys);
 }
@@ -913,7 +984,9 @@ static uint32 commandSync(struct Req *r, void *out, uint32 outLen) {
         waitUntil(notDone, r, r->sigmask, -1);
         IExec->MutexObtain(base->mutex);
         reap(); /* returns its descriptors (not freed: not async) */
-        IExec->CacheClearE(r->resp, r->respLen, CACRF_InvalidateD);
+        if (base->cacheOps || !r->poolClass) {
+            IExec->CacheClearE(r->resp, r->respLen, CACRF_InvalidateD);
+        }
         type = get32(r->resp);
         if (out) {
             memcpy(out, r->resp, outLen < r->respLen ? outLen : r->respLen);
@@ -992,7 +1065,9 @@ static int batchFinish(struct Req **q, int n, int last, int rc) {
             continue;
         }
         if (i <= last) {
-            IExec->CacheClearE(q[i]->resp, q[i]->respLen, CACRF_InvalidateD);
+            if (base->cacheOps || !q[i]->poolClass) {
+                IExec->CacheClearE(q[i]->resp, q[i]->respLen, CACRF_InvalidateD);
+            }
             uint32 t = get32(q[i]->resp);
             if (t != RESP_OK_NODATA) {
                 rc = VGPU_ERR_HOST;
@@ -2481,6 +2556,11 @@ static int32 APICALL m_Wait(struct VividusIFace *Self, struct VGPUSession *s, ui
 
 static int32 APICALL m_WaitFence(struct VividusIFace *Self, struct VGPUSession *s, uint64 fence,
                                  int32 timeoutMs) {
+    /* 1.17: a fence that has passed already returns at once, without the mutex and reap()
+       (the next request reaps anyway) */
+    if (fence == 0 || base->doneFence >= fence) {
+        return VGPU_OK;
+    }
     int rc = waitFence(fence, timeoutMs);
     IExec->MutexObtain(base->mutex);
     reap();

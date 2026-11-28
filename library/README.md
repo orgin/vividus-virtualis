@@ -1,7 +1,7 @@
 # vividus.library
 
 AmigaOS 4 driver for QEMU's virtio-gpu with virgl (3D): the host GPU through
-`-device virtio-gpu-gl-pci`. Version 1.16 (`$VER: vividus.library 1.16 (27.11.2026)`).
+`-device virtio-gpu-gl-pci`. Version 1.17 (`$VER: vividus.library 1.17 (28.11.2026)`).
 Interface `main` version 1. Made for a virgl winsys in Mesa: the interface follows the Linux
 virtio-gpu DRM interface that Mesa's Linux winsys uses.
 
