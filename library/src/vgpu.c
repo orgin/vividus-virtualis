@@ -321,6 +321,7 @@ struct VGPUBase {
     volatile uint32 notifyPending;
     uint32 noDefer, holdForFlush, heldForFlush, xferScan;
     uint32 noDeferDamage, damagesDeferred, damagesDropped, damagesMerged, damagesSync; /* 1.18 */
+    uint32 cpuFamily; /* 1.19: GCIT_Family, for the time base (usNow) */
     uint32 isrReads, isrSlow; /* -DVGPU_NOTIFY_TIMING */
     uint64 isrTb;
     uint32 ntKind;            /* -DVGPU_NOTIFY_TIMING: the kind of request being notified */
@@ -648,7 +649,10 @@ static void kick(int site) {
    1.17: from the CPU's time base instead of a GetUpTime call each time: GetUpTime is a system
    call, slow under emulation, and every wait reads the clock in each round of its spin. Set up
    once against GetUpTime (the same clock, so the values do not jump) and checked against it
-   once a second later; an unknown speed or a time base more than 1% off keeps GetUpTime. */
+   once a second later; an unknown speed or a time base more than 1% off keeps GetUpTime.
+   1.19: only on CPU families with the classic mftb/mftbu instructions (603/604, 750, 74xx, e300,
+   PA6T: QEMU's AmigaOne and Pegasos II). Book E cores (the Sam460ex's 460EX, e500, e5500) read
+   the time base differently; there GetUpTime is kept, as before 1.17. */
 static uint64 usNow(void) {
     if (ITimer == NULL) {
         lateLibs();
@@ -677,14 +681,19 @@ static uint64 usNow(void) {
         uint64 speed = 0;
         IExec->Forbid();
         if (base->tbState == 0) {
-            IExec->GetCPUInfoTags(GCIT_TimeBaseSpeed, &speed, TAG_DONE);
-            if (speed >= 1000000 && speed <= 10000000000ULL) {
+            uint32 family = CPUFAMILY_UNKNOWN;
+            IExec->GetCPUInfoTags(GCIT_TimeBaseSpeed, &speed, GCIT_Family, &family, TAG_DONE);
+            int classic = family == CPUFAMILY_60X || family == CPUFAMILY_7X0 || family == CPUFAMILY_74XX ||
+                          family == CPUFAMILY_E300 || family == CPUFAMILY_PA6T;
+            base->cpuFamily = family;
+            if (classic && speed >= 1000000 && speed <= 10000000000ULL) {
                 base->tbSpeed = speed;
                 base->up0 = upTime();
                 base->tb0 = readTB();
                 base->tbState = 1;
             } else {
                 base->tbState = -1;
+                LOG(1, "CPU family %lu, time base %lu Hz: the clock stays GetUpTime\n", family, (uint32)speed);
             }
         }
         IExec->Permit();

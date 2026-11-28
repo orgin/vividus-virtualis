@@ -1,7 +1,7 @@
 # vividus.library
 
 AmigaOS 4 driver for QEMU's virtio-gpu with virgl (3D): the host GPU through
-`-device virtio-gpu-gl-pci`. Version 1.18 (`$VER: vividus.library 1.18 (28.11.2026)`).
+`-device virtio-gpu-gl-pci`. Version 1.19 (`$VER: vividus.library 1.19 (28.11.2026)`).
 Interface `main` version 1. Made for a virgl winsys in Mesa: the interface follows the Linux
 virtio-gpu DRM interface that Mesa's Linux winsys uses.
 
@@ -65,6 +65,11 @@ asynchronous presents (queueing, the host's answer, the blit, and how long the c
 
 Waiting: quick polls for at most 100 microseconds, then the interrupt signal plus a timer.device
 request (no 20 ms `Delay` ticks).
+
+Clock: the CPU's time base (1.17) on CPU families with the classic `mftb` instructions (603/604,
+750, 74xx, e300, PA6T: QEMU's AmigaOne and Pegasos II); on others (Book E: the Sam460ex's 460EX,
+e500, e5500) timer.device's GetUpTime (1.19). `tools/tbcheck` shows the CPU family and compares
+the two clocks.
 
 Requests: request and response buffers up to 64 KB come from a pool of locked, contiguous
 blocks whose physical addresses are known, so a command costs no allocation and no DMA mapping.
