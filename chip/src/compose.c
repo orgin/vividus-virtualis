@@ -167,6 +167,11 @@ static uint32 composeHook(struct Hook *h, APTR obj, struct LayerComposeMsg *m) {
            LCM_COMPOSE: an area composed now. Both are what changes in the screen. */
         VGC_COUNT(m->Action == LCM_COMPOSE ? 17 : 18);
         note(v, w, &m->Bounds);
+        /* 1.15: wake the flush task: a tick that found the compositor writing sends its update now
+           (flush.c), and when timer.device answers late, this wake makes the overdue tick */
+        if (v->flushTask && v->flushSig) {
+            v->IExec->Signal(v->flushTask, v->flushSig);
+        }
 #ifdef VGC_TIMING
         static uint32 shown;
         if (shown < 10 && m->Bounds.MinX >= 100 && m->Bounds.MinX <= 330 && m->Bounds.MinY >= 100) {

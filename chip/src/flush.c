@@ -339,6 +339,17 @@ static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1) {
         return TRUE;
     }
     v->flushes++;
+#ifdef VGC_FLUSHSTATS
+    {
+        uint64 now = vgc_UsNow();
+        if (v->lastUpdateUs) {
+            uint32 gap = (uint32)(now - v->lastUpdateUs);
+            v->gaps30 += gap > 30000;
+            v->gapMax = gap > v->gapMax ? gap : v->gapMax;
+        }
+        v->lastUpdateUs = now;
+    }
+#endif
     return TRUE;
 }
 
@@ -485,6 +496,13 @@ static void takeShared(struct VGC *v) {
     unite(v->pending, r);
 }
 
+#ifdef VGC_FLUSHSTATS
+#define VGC_STAT(f) (v->f++)
+#else
+#define VGC_STAT(f) ((void)0)
+#endif
+#define TICK_SLACK_US 2000 /* 1.15: a tick this much past its deadline is made by any wake */
+
 static void flushTask(void) {
     struct VGC *v = g_vgc;
     struct ExecIFace *IExec = v->IExec;
@@ -503,7 +521,9 @@ static void flushTask(void) {
     uint64 tickStart = 0;
 #endif
     uint64 nextTick = 0; /* 1.14: when the pending tick is due (vgc_UsNow) */
+    uint64 lastTickDue = 0; /* 1.15: the deadline of the last tick made (by the timer or another wake) */
     int deferred = 0; /* this tick's update waits for a present to end */
+    int afterCompose = 0; /* 1.15: a tick found the compositor writing: the update follows its end */
     v->mouseRect[2] = v->mouseRect[3] = -1;
     empty(v->pending);
     v->composeDirty[2] = v->composeDirty[3] = -1;
@@ -541,6 +561,9 @@ static void flushTask(void) {
             }
 #endif
             nextTick += period;
+            if (nextTick <= lastTickDue) {
+                nextTick = lastTickDue + period; /* 1.15: that one was made already, by another wake */
+            }
             if (nextTick <= now || nextTick > now + period) {
                 if (nextTick != period) {
                     lateTicks++;
@@ -564,18 +587,25 @@ static void flushTask(void) {
         }
 #ifdef VGC_FLUSHSTATS
         {
-            static uint32 wakes, lastTicks, lastFlushes, lastBusy, lastLate;
+            static uint32 wakes, lastTicks, lastFlushes, lastBusy, lastLate, lastEarly;
             static uint64 since;
             wakes++;
             uint64 now = vgc_UsNow();
             if (since == 0) {
                 since = now;
             } else if (now - since >= 5000000) {
-                IExec->DebugPrintF("[vgcstat] 5 s: %lu wakes, %lu ticks (%lu late by a period), %lu updates, %lu put off "
-                                   "(busy); woke late >5 ms %lu (max %lu us), tick work >5 ms %lu (max %lu us)\n",
-                                   wakes, ticks - lastTicks, lateTicks - lastLate, v->flushes - lastFlushes,
-                                   v->flushBusy - lastBusy, wakeLate5, wakeLateMax, work5, workMax);
+                IExec->DebugPrintF("[vgcstat] 5 s: %lu wakes, %lu ticks (%lu late by a period, %lu made early), %lu "
+                                   "updates, %lu put off (busy); woke late >5 ms %lu (max %lu us), tick work >5 ms %lu "
+                                   "(max %lu us); update gaps >30 ms %lu (max %lu us); skipped: composing %lu (sent after "
+                                   "it %lu), presenting %lu, paced %lu\n",
+                                   wakes, ticks - lastTicks, lateTicks - lastLate, v->earlyTicks - lastEarly,
+                                   v->flushes - lastFlushes, v->flushBusy - lastBusy, wakeLate5, wakeLateMax, work5,
+                                   workMax, v->gaps30, v->gapMax, v->composeSkips, v->afterCompose, v->presentSkips,
+                                   v->holdSkips);
                 wakeLate5 = wakeLateMax = work5 = workMax = 0;
+                v->gaps30 = v->gapMax = 0;
+                v->composeSkips = v->afterCompose = v->presentSkips = v->holdSkips = 0;
+                lastEarly = v->earlyTicks;
                 wakes = 0, lastTicks = ticks, lastFlushes = v->flushes, lastBusy = v->flushBusy, lastLate = lateTicks;
                 since = now;
             }
@@ -585,8 +615,28 @@ static void flushTask(void) {
         if (timerPending && IExec->CheckIO((struct IORequest *)tr)) {
             IExec->WaitIO((struct IORequest *)tr);
             timerPending = 0;
-            tick = 1;
+            if (nextTick > lastTickDue) {
+                tick = 1;
+                lastTickDue = nextTick;
+            }
         }
+#ifndef VGC_NO_EARLY_TICK /* (measurement: 1.14's ticks) */
+        if (!tick && timerOpen && lastTickDue) {
+            /* 1.15: timer.device sometimes answers 35-50 ms late (about every 2-4 s, on an idle
+               machine too, with no Vividus in it): the tick, and with it the screen's picture
+               and the vblank, stopped for that long ("the whole emulation stops, the mouse
+               too"). Any other wake past the deadline (a GL frame or a pointer move through the
+               compositor, an update's answer) makes the tick now; the late answer, when it
+               comes, only sends the next request. More than a period behind: from now on. */
+            uint32 period = v->refreshUs ? v->refreshUs : 16667;
+            uint64 now = vgc_UsNow(), due = lastTickDue + period;
+            if (now >= due + TICK_SLACK_US) {
+                tick = 1;
+                v->earlyTicks++;
+                lastTickDue = now - due >= period ? now : due;
+            }
+        }
+#endif
         if (tick) {
             ticks++;
 #ifdef VGC_FLUSHSTATS
@@ -607,6 +657,14 @@ static void flushTask(void) {
                 v->composePan = v->panMem;
                 vgc_ComposeScanLater(v); /* new composited screens: their compose hooks get wrapped */
             }
+        } else if (afterCompose && !v->composing) {
+            /* 1.15: the compose the tick found has ended (the compose hook woke us): its update
+               now. Up to 1.14 it waited for the next tick, which a program composing ~250 times a
+               second (Seascape) found composing again nearly every time: 6 updates a second, the
+               picture standing still for up to a second. The next compose waits for the host to
+               have read this update (compose.c), so it is not read half written. */
+            afterCompose = 0;
+            VGC_STAT(afterCompose);
         } else if (deferred && !(v->share && v->share->presenting)) {
             deferred = 0; /* the present this tick waited for has ended (the library woke us) */
         } else {
@@ -628,14 +686,18 @@ static void flushTask(void) {
         uint32 second = v->refreshUs ? 1000000 / v->refreshUs : 60;
         if (v->composing) {
             /* 1.11: the compositor is writing into the screen (the soft pointer may be off):
-               the host would read it later, half drawn. Next tick. */
+               the host would read it later, half drawn. 1.15: as soon as it has ended (above). */
             VGC_COUNT(21);
+            VGC_STAT(composeSkips);
+            afterCompose = 1;
             continue;
         }
+        afterCompose = 0;
         if (v->share && v->share->presenting) {
             /* a direct present is between its write and the pointer's repair: the screen is
                not whole now. The library wakes us when it is (library 1.7), else next tick. */
             VGC_COUNT(14);
+            VGC_STAT(presentSkips);
             if (v->shareDirty) {
                 v->share->driverWaiting = 1;
                 deferred = v->share->presenting != NULL; /* it may have ended meanwhile */
@@ -658,6 +720,7 @@ static void flushTask(void) {
         uint64 t0 = vgc_UsNow();
         if (t0 < v->holdUntil) {
             VGC_COUNT(16);
+            VGC_STAT(holdSkips);
             continue;
         }
         BOOL full = v->fullPending > 0 || ticks - v->lastFull >= second;

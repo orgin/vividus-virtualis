@@ -145,6 +145,12 @@ struct VGC {
     uint64 flushSentUs;         /* when it was sent */
     WORD pending[4];            /* flush task: rectangle to show with the next update (empty: [2] < [0]) */
     uint64 holdUntil;           /* flush task: no update before this (us): the host's time for the last one, again */
+    /* 1.15: ticks made by another wake because timer.device answered late; for VGC_FLUSHSTATS the
+       gaps between screen updates */
+    uint32 earlyTicks;
+    uint64 lastUpdateUs;
+    uint32 gaps30, gapMax;
+    uint32 composeSkips, afterCompose, holdSkips, presentSkips; /* VGC_FLUSHSTATS: why a tick sent nothing */
     int composeHooks;           /* wrap the compositor's hooks (compose.c) */
     struct Task *volatile composing; /* the task inside a wrapped compose hook: its WaitBlitter calls do not count */
     WORD composeDirty[4];       /* what the compositor wrote since the flush task last looked (scanout coordinates) */
