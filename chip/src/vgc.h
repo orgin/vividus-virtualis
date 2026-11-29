@@ -151,6 +151,7 @@ struct VGC {
     uint64 lastUpdateUs;
     uint32 gaps30, gapMax;
     uint32 composeSkips, afterCompose, holdSkips, presentSkips; /* VGC_FLUSHSTATS: why a tick sent nothing */
+    uint32 composeBusySkips;                                     /* VGC_FLUSHSTATS: compose.task interrupted (1.16) */
     int composeHooks;           /* wrap the compositor's hooks (compose.c) */
     struct Task *volatile composing; /* the task inside a wrapped compose hook: its WaitBlitter calls do not count */
     WORD composeDirty[4];       /* what the compositor wrote since the flush task last looked (scanout coordinates) */

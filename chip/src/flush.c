@@ -502,6 +502,9 @@ static void takeShared(struct VGC *v) {
 #define VGC_STAT(f) ((void)0)
 #endif
 #define TICK_SLACK_US 2000 /* 1.15: a tick this much past its deadline is made by any wake */
+/* 1.16: an update put off while compose.task was interrupted: tried again this soon, this many times */
+#define COMPOSE_RETRY_US 1000
+#define COMPOSE_BUSY_MAX 8
 
 static void flushTask(void) {
     struct VGC *v = g_vgc;
@@ -514,6 +517,9 @@ static void flushTask(void) {
     struct TimeRequest *tr = port ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
                                                               ASOIOR_ReplyPort, port, TAG_DONE)
                                   : NULL;
+    /* 1.16: a short wait after an update put off because compose.task was interrupted (below) */
+    struct TimeRequest *rt = NULL; /* (a copy of tr once it is open) */
+    int retryPending = 0, composeWait = 0, composeBusy = 0;
     int timerOpen = 0, timerPending = 0;
     uint32 ticks = 0, lateTicks = 0;
 #ifdef VGC_FLUSHSTATS
@@ -543,6 +549,9 @@ static void flushTask(void) {
         }
         if (timerOpen && v->ITimer == NULL) {
             findTimer(v);
+        }
+        if (timerOpen && rt == NULL) {
+            rt = IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Duplicate, tr, TAG_DONE);
         }
         if (timerOpen && !timerPending) {
             /* 1.14: the ticks keep to a fixed rhythm: each one is due a refresh period after the
@@ -597,20 +606,26 @@ static void flushTask(void) {
                 IExec->DebugPrintF("[vgcstat] 5 s: %lu wakes, %lu ticks (%lu late by a period, %lu made early), %lu "
                                    "updates, %lu put off (busy); woke late >5 ms %lu (max %lu us), tick work >5 ms %lu "
                                    "(max %lu us); update gaps >30 ms %lu (max %lu us); skipped: composing %lu (sent after "
-                                   "it %lu), presenting %lu, paced %lu\n",
+                                   "it %lu), compose.task busy %lu, presenting %lu, paced %lu\n",
                                    wakes, ticks - lastTicks, lateTicks - lastLate, v->earlyTicks - lastEarly,
                                    v->flushes - lastFlushes, v->flushBusy - lastBusy, wakeLate5, wakeLateMax, work5,
-                                   workMax, v->gaps30, v->gapMax, v->composeSkips, v->afterCompose, v->presentSkips,
-                                   v->holdSkips);
+                                   workMax, v->gaps30, v->gapMax, v->composeSkips, v->afterCompose, v->composeBusySkips,
+                                   v->presentSkips, v->holdSkips);
                 wakeLate5 = wakeLateMax = work5 = workMax = 0;
                 v->gaps30 = v->gapMax = 0;
-                v->composeSkips = v->afterCompose = v->presentSkips = v->holdSkips = 0;
+                v->composeSkips = v->afterCompose = v->composeBusySkips = v->presentSkips = v->holdSkips = 0;
                 lastEarly = v->earlyTicks;
                 wakes = 0, lastTicks = ticks, lastFlushes = v->flushes, lastBusy = v->flushBusy, lastLate = lateTicks;
                 since = now;
             }
         }
 #endif
+        int retried = 0;
+        if (retryPending && IExec->CheckIO((struct IORequest *)rt)) {
+            IExec->WaitIO((struct IORequest *)rt);
+            retryPending = 0;
+            retried = 1;
+        }
         int tick = !timerOpen; /* before timer.device: every wake is a tick */
         if (timerPending && IExec->CheckIO((struct IORequest *)tr)) {
             IExec->WaitIO((struct IORequest *)tr);
@@ -667,6 +682,8 @@ static void flushTask(void) {
             VGC_STAT(afterCompose);
         } else if (deferred && !(v->share && v->share->presenting)) {
             deferred = 0; /* the present this tick waited for has ended (the library woke us) */
+        } else if (composeWait && retried) {
+            composeWait = 0; /* 1.16: the update put off for compose.task, again */
         } else {
             continue; /* changes are presented at the next tick */
         }
@@ -693,6 +710,27 @@ static void flushTask(void) {
             continue;
         }
         afterCompose = 0;
+        if (v->composeTask && v->composeTask->tc_State == TS_READY && composeBusy < COMPOSE_BUSY_MAX) {
+            /* 1.16: compose.task was interrupted, by this task (which runs above it) or another: it may be
+               writing the screen with the soft pointer taken off for it, outside a compose hook (the 1.11
+               wait and the composing skip see only the hooks). An update now showed the pointer gone for
+               one or two of the host's pictures, over every GL window (a 3D game: in 3-7% of the updates,
+               the pointer flickered). Tried again in a millisecond, at most COMPOSE_BUSY_MAX times in a row
+               (a compositor starved by busier tasks does not stop the picture). */
+            composeBusy++;
+            composeWait = 1;
+            VGC_STAT(composeBusySkips);
+            if (rt && !retryPending) {
+                rt->Request.io_Command = TR_ADDREQUEST;
+                rt->Time.Seconds = 0;
+                rt->Time.Microseconds = COMPOSE_RETRY_US;
+                IExec->SendIO((struct IORequest *)rt);
+                retryPending = 1;
+            }
+            continue;
+        }
+        composeBusy = 0;
+        composeWait = 0;
         if (v->share && v->share->presenting) {
             /* a direct present is between its write and the pointer's repair: the screen is
                not whole now. The library wakes us when it is (library 1.7), else next tick. */
