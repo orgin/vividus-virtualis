@@ -57,16 +57,52 @@ static const char verstag[] __attribute__((used)) = VERSTAG;
 
 /* ---- small C library -------------------------------------------------------------------- */
 
-void *memcpy(void *d, const void *s, unsigned long n) {
+/* 1.20: whole words where both sides allow it (Submit copies each command stream, up to 256 KB:
+   the byte loop took ~4.5 instructions a byte on the emulated CPU). The loops must not become
+   calls to memcpy/memset themselves (GCC's loop distribution would make them recursive). */
+typedef uint32 __attribute__((may_alias)) u32a;
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) void *memcpy(void *d, const void *s, unsigned long n) {
     uint8 *dd = d;
     const uint8 *ss = s;
+    if (n >= 16 && (((uint32)dd ^ (uint32)ss) & 3) == 0) {
+        while ((uint32)dd & 3) {
+            *dd++ = *ss++;
+            n--;
+        }
+        u32a *dw = (u32a *)dd;
+        const u32a *sw = (const u32a *)ss;
+        for (; n >= 32; n -= 32, dw += 8, sw += 8) {
+            uint32 a = sw[0], b = sw[1], c = sw[2], e = sw[3], f = sw[4], g = sw[5], h = sw[6], i = sw[7];
+            dw[0] = a, dw[1] = b, dw[2] = c, dw[3] = e, dw[4] = f, dw[5] = g, dw[6] = h, dw[7] = i;
+        }
+        for (; n >= 4; n -= 4) {
+            *dw++ = *sw++;
+        }
+        dd = (uint8 *)dw;
+        ss = (const uint8 *)sw;
+    }
     while (n--) {
         *dd++ = *ss++;
     }
     return d;
 }
-void *memset(void *d, int c, unsigned long n) {
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) void *memset(void *d, int c, unsigned long n) {
     uint8 *dd = d;
+    if (n >= 16) {
+        while ((uint32)dd & 3) {
+            *dd++ = (uint8)c;
+            n--;
+        }
+        uint32 v = (uint8)c * 0x01010101u;
+        u32a *dw = (u32a *)dd;
+        for (; n >= 16; n -= 16, dw += 4) {
+            dw[0] = v, dw[1] = v, dw[2] = v, dw[3] = v;
+        }
+        for (; n >= 4; n -= 4) {
+            *dw++ = v;
+        }
+        dd = (uint8 *)dw;
+    }
     while (n--) {
         *dd++ = (uint8)c;
     }
@@ -202,6 +238,10 @@ enum { CAP_COMMON = 1, CAP_NOTIFY = 2, CAP_ISR = 3, CAP_DEVICE = 4, CAP_SHM = 8,
 /* waiting: spin this long for a quick answer before sleeping on the interrupt */
 #define SPIN_US 100
 #define LEFTOVER_GAP 256 /* takeover: stop the resource scan after this many unknown ids */
+/* 1.20: a command the host has not answered after this long is given up (the caller gets an
+   error instead of waiting forever: a host that stopped answering hung every client, the
+   display driver too) */
+#define CMD_TIMEOUT_MS 10000
 /* 1.10: blobs take their ids from the top. Textures whose backing lies in a mapped blob hold
    it on the host (QEMU's DMA map references the memory region), and unmapping a held blob
    stops QEMU's command queue until the region is free: so blobs go last, at takeover too. */
@@ -295,6 +335,7 @@ struct VGPUSession {
     uint32 dw, dh;
     uint64 dFence;
     uint64 lastOffPresentUs; /* when presentOffscreen began the last time (for deferDamage) */
+    uint32 presentAllocPixf;  /* 1.20: the pixel format the present bitmap / RAM copy was made for */
 };
 
 struct Capset {
@@ -406,6 +447,13 @@ struct VGPUBase {
     uint32 ringReset;          /* RING_RESET negotiated */
     uint32 gpuPresentFailed;   /* the GPU present's set-up failed (until one works) */
     uint32 offTransfers, showBoard, showRam, formatRefused;
+    /* 1.20 */
+    int starting;              /* startDevice runs (it waits for the host with the mutex released) */
+    int ringMapped;            /* StartDMA was done on the ring */
+    int helperStopping;        /* helperStopNow waits for the old helper to leave */
+    int pSetup;                /* gpuPresentReady sets the present context up (mutex released meanwhile) */
+    uint32 timeouts;           /* commands the host did not answer in time */
+    struct TimerSlot { struct MsgPort *port; struct TimeRequest *tr; int used; } timers[8]; /* waitUntil's */
 };
 
 static struct VGPUBase *base;
@@ -720,13 +768,93 @@ static void sleepTick(void) {
     }
 }
 
+/* 1.20: the timer requests of waitUntil, opened once and reused (each wait allocated a port and
+   a request and opened and closed timer.device: slow calls under emulation, on every fence and
+   present wait). A slot's port signals the task that holds the slot, with a signal of its own. */
+static struct TimerSlot *timerGet(void) {
+    int n = sizeof(base->timers) / sizeof(base->timers[0]);
+    IExec->Forbid();
+    for (int i = 0; i < n; i++) {
+        struct TimerSlot *t = &base->timers[i];
+        if (t->tr && !t->used) {
+            t->used = 1;
+            IExec->Permit();
+            return t;
+        }
+    }
+    int freeSlot = -1;
+    for (int i = 0; i < n && freeSlot < 0; i++) {
+        if (base->timers[i].tr == NULL && !base->timers[i].used) {
+            freeSlot = i;
+            base->timers[i].used = 1; /* reserved while it is opened */
+        }
+    }
+    IExec->Permit();
+    if (freeSlot < 0) {
+        return NULL; /* all in use: the caller opens one for itself */
+    }
+    struct TimerSlot *t = &base->timers[freeSlot];
+    t->port = IExec->AllocSysObjectTags(ASOT_PORT, ASOPORT_AllocSig, FALSE, ASOPORT_Action, PA_IGNORE, TAG_DONE);
+    t->tr = t->port ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
+                                                ASOIOR_ReplyPort, t->port, TAG_DONE)
+                    : NULL;
+    if (t->tr == NULL || IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)t->tr, 0) != 0) {
+        if (t->tr) {
+            IExec->FreeSysObject(ASOT_IOREQUEST, t->tr);
+        }
+        if (t->port) {
+            IExec->FreeSysObject(ASOT_PORT, t->port);
+        }
+        t->tr = NULL;
+        t->port = NULL;
+        IExec->Forbid();
+        t->used = 0;
+        IExec->Permit();
+        return NULL;
+    }
+    return t;
+}
+
+static void timerPut(struct TimerSlot *t) {
+    IExec->Forbid();
+    t->used = 0;
+    IExec->Permit();
+}
+
+static void timersFree(void) {
+    for (uint32 i = 0; i < sizeof(base->timers) / sizeof(base->timers[0]); i++) {
+        struct TimerSlot *t = &base->timers[i];
+        if (t->tr) {
+            IExec->CloseDevice((struct IORequest *)t->tr);
+            IExec->FreeSysObject(ASOT_IOREQUEST, t->tr);
+            IExec->FreeSysObject(ASOT_PORT, t->port);
+        }
+        t->tr = NULL;
+        t->port = NULL;
+        t->used = 0;
+    }
+}
+
+/* The fence the device has finished (written by the interrupt: a 64-bit value is two loads on
+   this CPU, so read until two reads agree) */
+static uint64 doneNow(void) {
+    uint64 a, b;
+    do {
+        a = base->doneFence;
+        b = base->doneFence;
+    } while (a != b);
+    return a;
+}
+
 /* Waits (task context, mutex NOT held) until cond() is true, or timeoutMs has passed (< 0: no
    limit). First polls a few times (the host often answers within microseconds), then sleeps on
    sig (the interrupt) and a timer.device request.
    Nudge: QEMU before 11.0 signals fences only when it polls virglrenderer, which it does after
    every queue notify and otherwise every 10 ms. While waiting, a notify every millisecond makes
    it poll (cuts a fence wait from ~22 ms to about a millisecond). QEMU 11 signals fences at
-   once and just ignores the empty notify. ENV:Vividus/Nudge = 0 turns it off. */
+   once and just ignores the empty notify. ENV:Vividus/Nudge = 0 turns it off.
+   1.20: the first nudge only after one timer step without an answer: under TCG each notify
+   takes QEMU's big lock, and with QEMU 11 nearly every wait ends within that step. */
 static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeoutMs) {
     /* spin briefly (the host often answers within microseconds); under emulation each round is
        slow, so the limit is time, not rounds (1.2 spun 50 rounds: up to 14 ms of busy CPU) */
@@ -753,16 +881,31 @@ static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeo
             break;
         }
     }
-    struct MsgPort *port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
-    struct TimeRequest *tr = port ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
-                                                              ASOIOR_ReplyPort, port, TAG_DONE)
-                                  : NULL;
-    if (tr == NULL || IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)tr, 0) != 0) {
-        if (tr) {
-            IExec->FreeSysObject(ASOT_IOREQUEST, tr);
+    struct TimerSlot *ts = timerGet(), own = {NULL, NULL, 0};
+    BYTE tbit = IExec->AllocSignal(-1);
+    if (ts == NULL && tbit >= 0) {
+        /* every pooled request in use: one for this wait */
+        own.port = IExec->AllocSysObjectTags(ASOT_PORT, ASOPORT_AllocSig, FALSE, ASOPORT_Action, PA_IGNORE, TAG_DONE);
+        own.tr = own.port ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
+                                                      ASOIOR_ReplyPort, own.port, TAG_DONE)
+                          : NULL;
+        if (own.tr && IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)own.tr, 0) == 0) {
+            ts = &own;
+        } else {
+            if (own.tr) {
+                IExec->FreeSysObject(ASOT_IOREQUEST, own.tr);
+            }
+            if (own.port) {
+                IExec->FreeSysObject(ASOT_PORT, own.port);
+            }
         }
-        if (port) {
-            IExec->FreeSysObject(ASOT_PORT, port);
+    }
+    if (ts == NULL || tbit < 0) {
+        if (ts && ts != &own) {
+            timerPut(ts);
+        }
+        if (tbit >= 0) {
+            IExec->FreeSignal(tbit);
         }
         /* no timer: tick-sized steps */
         for (int32 ticks = timeoutMs < 0 ? -1 : (timeoutMs + 19) / 20;; ) {
@@ -782,12 +925,17 @@ static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeo
             }
         }
     }
+    struct TimeRequest *tr = ts->tr;
+    struct MsgPort *port = ts->port;
+    port->mp_SigTask = IExec->FindTask(NULL);
+    port->mp_SigBit = tbit;
+    port->mp_Flags = PA_SIGNAL;
     const int irqs = !base->pollMode && base->irqCount != 0 && sigmask != 0;
     const uint32 step = base->nudge ? base->nudgeUs : !irqs ? 1000 : 20000; /* with interrupts: only a safety net */
     const uint64 end = timeoutMs < 0 ? 0 : usNow() + (uint64)timeoutMs * 1000;
-    const uint32 tsig = 1UL << port->mp_SigBit;
+    const uint32 tsig = 1UL << tbit;
     int ok = 0;
-    for (;;) {
+    for (int round = 0;; round++) {
         if (cond(arg)) {
             ok = 1;
             break;
@@ -802,12 +950,12 @@ static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeo
         }
         if (base->notifyPending) {
             NOTIFY(NT_DEFER); /* 1.18: a held notify without its flush (see kick) */
-        } else if (base->nudge && base->qnotify) {
+        } else if (base->nudge && base->qnotify && round > 0) {
             NOTIFY(NT_NUDGE);
         }
         tr->Request.io_Command = TR_ADDREQUEST;
-        tr->Time.Seconds = 0;
-        tr->Time.Microseconds = step;
+        tr->Time.Seconds = step / 1000000;
+        tr->Time.Microseconds = step % 1000000;
         IExec->SendIO((struct IORequest *)tr);
         IExec->Wait((irqs ? sigmask : 0) | tsig);
         if (!IExec->CheckIO((struct IORequest *)tr)) {
@@ -815,9 +963,17 @@ static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeo
         }
         IExec->WaitIO((struct IORequest *)tr);
     }
-    IExec->CloseDevice((struct IORequest *)tr);
-    IExec->FreeSysObject(ASOT_IOREQUEST, tr);
-    IExec->FreeSysObject(ASOT_PORT, port);
+    port->mp_Flags = PA_IGNORE;
+    port->mp_SigTask = NULL;
+    IExec->SetSignal(0, tsig);
+    IExec->FreeSignal(tbit);
+    if (ts == &own) {
+        IExec->CloseDevice((struct IORequest *)own.tr);
+        IExec->FreeSysObject(ASOT_IOREQUEST, own.tr);
+        IExec->FreeSysObject(ASOT_PORT, own.port);
+    } else {
+        timerPut(ts);
+    }
     return ok;
 }
 
@@ -1101,8 +1257,26 @@ static void header(uint8 *req, uint32 type, uint32 ctx) {
     put32(req + 16, ctx);
 }
 
+/* 1.20: a request the host has not answered in time. The device may still write its answer,
+   so it stays queued: nobody is signalled for it any more and reap() frees it if the answer
+   comes. Mutex held. */
+static void abandonReq(struct Req *r) {
+    IExec->Disable();
+    r->waiter = NULL;
+    r->sigmask = 0;
+    r->async = 1;
+    IExec->Enable();
+    base->timeouts++;
+    if (base->timeouts <= 4) {
+        uint32 st = base->common ? rd8(base->common + CC_STATUS) : 0;
+        LOG(0, "command 0x%04lx not answered after %lu ms (device status 0x%02lx%s)\n", get32(r->buf),
+            (uint32)CMD_TIMEOUT_MS, st, (st & ST_NEEDS_RESET) ? ": the device needs a reset" : "");
+    }
+}
+
 /* Sends and waits. Mutex held on entry and exit (released while waiting). Returns the response
-   type; the response is copied to out (outLen bytes) if given. */
+   type (0: not sent or not answered in time); the response is copied to out (outLen bytes) if
+   given. */
 static uint32 commandSync(struct Req *r, void *out, uint32 outLen) {
     BYTE sig = IExec->AllocSignal(-1);
     r->waiter = sig >= 0 ? IExec->FindTask(NULL) : NULL;
@@ -1113,22 +1287,26 @@ static uint32 commandSync(struct Req *r, void *out, uint32 outLen) {
     uint32 type = 0;
     if (queueReq(r)) {
         IExec->MutexRelease(base->mutex);
-        waitUntil(notDone, r, r->sigmask, -1);
+        int answered = waitUntil(notDone, r, r->sigmask, CMD_TIMEOUT_MS);
         IExec->MutexObtain(base->mutex);
         reap(); /* returns its descriptors (not freed: not async) */
-        if (base->cacheOps || !r->poolClass) {
-            IExec->CacheClearE(r->resp, r->respLen, CACRF_InvalidateD);
+        if (!answered && !r->done) {
+            abandonReq(r); /* type 0: no device */
+        } else {
+            if (base->cacheOps || !r->poolClass) {
+                IExec->CacheClearE(r->resp, r->respLen, CACRF_InvalidateD);
+            }
+            type = get32(r->resp);
+            if (out) {
+                memcpy(out, r->resp, outLen < r->respLen ? outLen : r->respLen);
+            }
+            if (type >= RESP_ERR_FIRST) {
+                base->hostErrors++;
+                base->lastHostError = type;
+                LOG(1, "command 0x%04lx failed: 0x%04lx\n", get32(r->buf), type);
+            }
+            freeReq(r);
         }
-        type = get32(r->resp);
-        if (out) {
-            memcpy(out, r->resp, outLen < r->respLen ? outLen : r->respLen);
-        }
-        if (type >= RESP_ERR_FIRST) {
-            base->hostErrors++;
-            base->lastHostError = type;
-            LOG(1, "command 0x%04lx failed: 0x%04lx\n", get32(r->buf), type);
-        }
-        freeReq(r);
     } else {
         LOG(1, "could not queue a request of %lu bytes\n", r->len);
         discardReq(r);
@@ -1186,8 +1364,11 @@ static int batchQueue(struct Req **q, int n, struct Task *waiter, uint32 mask, i
 static int batchFinish(struct Req **q, int n, int last, int rc) {
     if (last >= 0) {
         IExec->MutexRelease(base->mutex);
-        for (int i = 0; i <= last; i++) {
-            waitUntil(notDone, q[i], i == last ? q[i]->sigmask : 0, -1);
+        /* 1.20: the last one first, on its signal: the earlier ones are answered by then (the
+           host takes the queue in order), where waiting for each in turn polled the timer */
+        int ok = waitUntil(notDone, q[last], q[last]->sigmask, CMD_TIMEOUT_MS);
+        for (int i = 0; ok && i < last; i++) {
+            ok = waitUntil(notDone, q[i], 0, 1000);
         }
         IExec->MutexObtain(base->mutex);
         reap();
@@ -1196,7 +1377,10 @@ static int batchFinish(struct Req **q, int n, int last, int rc) {
         if (q[i] == NULL) {
             continue;
         }
-        if (i <= last) {
+        if (i <= last && !q[i]->done) {
+            abandonReq(q[i]);
+            rc = VGPU_ERR_TIMEOUT;
+        } else if (i <= last) {
             if (base->cacheOps || !q[i]->poolClass) {
                 IExec->CacheClearE(q[i]->resp, q[i]->respLen, CACRF_InvalidateD);
             }
@@ -1313,9 +1497,7 @@ static void removeLeftovers(void) {
     base->debug = 0; /* the misses are expected */
     for (uint32 c = 1; c <= MAX_CTX; c++) {
         header(req, CMD_CTX_DESTROY, c);
-        if (simpleCmd(req, HDR) == VGPU_OK) {
-            n++;
-        }
+        simpleCmd(req, HDR); /* not counted: QEMU answers OK for any context (1.20) */
     }
     uint32 gap = 0;
     for (uint32 id = 1; id < BLOB_FIRST && gap < LEFTOVER_GAP; id++) {
@@ -1341,7 +1523,7 @@ static void removeLeftovers(void) {
     base->hostErrors = 0;
     base->lastHostError = 0;
     base->leftovers = n;
-    LOG(1, "takeover: removed %lu leftover contexts and resources\n", n);
+    LOG(1, "takeover: removed %lu leftover resources\n", n);
 }
 
 /* 1.15: sends a command that creates resource id (RESOURCE_CREATE_3D or _BLOB). If the host
@@ -1399,7 +1581,8 @@ static void readSettings(void) {
     base->pollMode = readEnvFlag("Vividus/Poll") == 1;
     base->pollWhy = base->pollMode ? VGPU_WHY_SETTING : VGPU_WHY_NONE;
     base->nudge = readEnvFlag("Vividus/Nudge") != 0;
-    base->nudgeUs = (uint32)readEnvNum("Vividus/NudgeUs", 1000);
+    int32 nu = readEnvNum("Vividus/NudgeUs", 1000); /* 1.20: 100 us to 100 ms (0 made every wait a busy loop) */
+    base->nudgeUs = nu < 100 ? 100 : nu > 100000 ? 100000 : (uint32)nu;
     base->syncPresent = readEnvFlag("Vividus/SyncPresent") == 1;
     base->noDirect = readEnvFlag("Vividus/Direct") == 0;
 }
@@ -1425,17 +1608,43 @@ static void readSessionSettings(void) {
     }
 }
 
-/* Finds and starts the device. Mutex held. */
 static void addResetCallback(void);
 
+/* 1.20: undoes what a start that failed had set up. permanent: the device is missing or in a
+   state this library cannot use (no new try until the library is loaded again); else (memory)
+   the next OpenSession tries again. Mutex held. */
+static void stopDevice(void);
+static int startFailed(int rc, int permanent) {
+    stopDevice();
+    base->common = base->notify = base->isr = base->devcfg = NULL;
+    base->broken = permanent;
+    return rc;
+}
+
+/* Finds and starts the device (once; tasks that come meanwhile wait). Mutex held. */
+static int startDeviceNow(void);
 static int startDevice(void) {
+    /* 1.20: startDeviceNow waits for the host with the mutex released (capsets, the takeover's
+       scan): a session opened meanwhile could create resources the scan then removed, or find
+       the capsets not read yet */
+    while (base->starting) {
+        IExec->MutexRelease(base->mutex);
+        sleepTick();
+        IExec->MutexObtain(base->mutex);
+    }
     if (base->ready) {
         return VGPU_OK;
     }
     if (base->broken) {
         return VGPU_ERR_NODEVICE;
     }
-    base->broken = 1; /* until it works */
+    base->starting = 1;
+    int rc = startDeviceNow();
+    base->starting = 0;
+    return rc;
+}
+
+static int startDeviceNow(void) {
     lateLibs();
     if (IDOS) {
         readSettings();
@@ -1452,12 +1661,12 @@ static int startDevice(void) {
         IPCI->FindDeviceTags(FDT_VendorID, VIRTIO_VENDOR, FDT_DeviceID, VIRTIO_GPU_ID, TAG_DONE);
     if (dev == NULL) {
         LOG(0, "no virtio-gpu (1af4:1050)\n");
-        return VGPU_ERR_NODEVICE;
+        return startFailed(VGPU_ERR_NODEVICE, 1);
     }
     base->pci = dev;
     if (!dev->Lock(PCI_LOCK_EXCLUSIVE)) {
         LOG(0, "the device is locked by someone else\n");
-        return VGPU_ERR_NODEVICE;
+        return startFailed(VGPU_ERR_NODEVICE, 1);
     }
     base->locked = 1;
 
@@ -1482,7 +1691,7 @@ static int startDevice(void) {
     }
     if (!caps[CAP_COMMON].present || !caps[CAP_NOTIFY].present || !caps[CAP_ISR].present) {
         LOG(0, "no virtio 1.x capabilities\n");
-        return VGPU_ERR_NODEVICE;
+        return startFailed(VGPU_ERR_NODEVICE, 1);
     }
     int bar = caps[CAP_COMMON].bar;
     /* AmigaOS leaves the upper half of the 64-bit BAR at 0xffffffff */
@@ -1520,7 +1729,7 @@ static int startDevice(void) {
     }
     if (virt == 0) {
         LOG(0, "no CPU mapping for BAR%ld at 0x%08lx\n", (int32)bar, phys);
-        return VGPU_ERR_NODEVICE;
+        return startFailed(VGPU_ERR_NODEVICE, 1);
     }
     volatile uint8 *win = (volatile uint8 *)virt;
     base->common = win + caps[CAP_COMMON].offset;
@@ -1553,12 +1762,14 @@ static int startDevice(void) {
     base->offeredHi = dhi;
     if (!(dlo & (1 << F_VIRGL)) || !(dhi & (1 << F_VERSION_1))) {
         LOG(0, "no virgl (3D) on this virtio-gpu\n");
-        return VGPU_ERR_NODEVICE;
+        return startFailed(VGPU_ERR_NODEVICE, 1);
     }
 
     base->ring = allocDma(RING_BYTES, TRUE);
-    if (base->ring == NULL || IExec->StartDMA(base->ring, RING_BYTES, 0) != 1) {
-        return VGPU_ERR_NOMEM;
+    uint32 rn = base->ring ? IExec->StartDMA(base->ring, RING_BYTES, 0) : 0;
+    base->ringMapped = rn != 0;
+    if (rn != 1) {
+        return startFailed(VGPU_ERR_NOMEM, 0); /* tried again by the next OpenSession (1.20) */
     }
     struct DMAEntry e;
     IExec->GetDMAList(base->ring, RING_BYTES, 0, &e);
@@ -1604,7 +1815,7 @@ static int startDevice(void) {
         }
         if (!ok || !setUpQueue()) {
             LOG(0, "queue reset failed\n");
-            return VGPU_ERR_NODEVICE;
+            return startFailed(VGPU_ERR_NODEVICE, 1);
         }
         rd8(base->isr);
         wr32le(cc + CC_GFSELECT, 0); /* the features the earlier start negotiated */
@@ -1613,16 +1824,15 @@ static int startDevice(void) {
         base->blob = base->hostmem && ((gf >> F_RESOURCE_BLOB) & 1);
         base->ringReset = 1;
         base->started = 2;
-        base->ready = 1;
+        base->ready = 1; /* other tasks wait in startDevice until the takeover is done (1.20) */
         addResetCallback();
-        base->broken = 0;
         LOG(1, "took over the live device (status 0x%02lx)\n", (uint32)st);
         removeLeftovers();
     } else {
         if (st != 0) {
             LOG(0, "device live without RING_RESET (status 0x%02lx): full reset, QEMU may hang\n", (uint32)st);
             if (!resetDevice(cc)) {
-                return VGPU_ERR_NODEVICE;
+                return startFailed(VGPU_ERR_NODEVICE, 1);
             }
             base->started = 3;
         } else {
@@ -1641,13 +1851,13 @@ static int startDevice(void) {
         wr8(cc + CC_STATUS, ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK);
         if (!(rd8(cc + CC_STATUS) & ST_FEATURES_OK) || !setUpQueue()) {
             LOG(0, "feature negotiation failed\n");
-            return VGPU_ERR_NODEVICE;
+            wr8(cc + CC_STATUS, rd8(cc + CC_STATUS) | ST_FAILED); /* 1.20: the driver gives up */
+            return startFailed(VGPU_ERR_NODEVICE, 1);
         }
         rd8(base->isr);
         wr8(cc + CC_STATUS, ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
         base->ready = 1;
         addResetCallback();
-        base->broken = 0;
         LOG(1, "device started (features 0x%08lx%08lx)\n", ghi, dlo);
     }
 
@@ -1676,6 +1886,13 @@ static int startDevice(void) {
         c->data = IExec->AllocVecTags(c->size + HDR, AVT_ClearWithValue, 0, TAG_DONE);
         r = newReq(HDR + 8, HDR + c->size);
         if (c->data == NULL || r == NULL) {
+            if (c->data) {
+                IExec->FreeVec(c->data); /* 1.20: was left allocated */
+                c->data = NULL;
+            }
+            if (r) {
+                discardReq(r);
+            }
             break;
         }
         header(r->buf, CMD_GET_CAPSET, 0);
@@ -1705,6 +1922,9 @@ static uint32 resetCallback(APTR ctx, struct ExecBase *sysBase, APTR data) {
        reboot would be written into our ring's memory, which then belongs to someone else
        (the display driver keeps commands in flight all the time) */
     if (base->used) {
+        if (base->notifyPending && base->qnotify) {
+            NOTIFY(NT_DEFER); /* 1.20: a held notify: else the device never sees that request */
+        }
         for (uint32 i = 0; i < 20000000 && get16(base->used + 2) != base->availIdx; i++) {
         }
     }
@@ -1733,11 +1953,35 @@ static void stopDevice(void) {
         IExec->RemResetCallback(&base->resetCb);
         base->resetAdded = 0;
     }
+    int ringFree = 1;
     if (base->ready && base->common) {
         wr32le(base->common + CC_GFSELECT, 1);
         if (rd32le(base->common + CC_GF) & (1 << F_RING_RESET)) {
             wr16le(base->common + CC_QSELECT, 0);
             wr16le(base->common + CC_QRESET, 1);
+            for (int i = 0; i < 100 && rd16le(base->common + CC_QRESET) != 0; i++) {
+                sleepTick();
+            }
+        } else if (base->used) {
+            /* 1.20: no queue reset: the device keeps the ring, so let it answer what it was given
+               first (its answers are written into the ring's memory); a ring it may still write
+               is not freed */
+            if (base->notifyPending && base->qnotify) {
+                NOTIFY(NT_DEFER);
+            }
+            uint64 end = usNow() + 1000000;
+            while (get16(base->used + 2) != base->availIdx && usNow() < end) {
+                sleepTick();
+            }
+            ringFree = get16(base->used + 2) == base->availIdx;
+        }
+    }
+    if (base->pci && base->irqAdded) {
+        /* 1.20: INTx off before the server goes (the line may be shared and level-triggered: an
+           interrupt nobody acknowledges would repeat); the next start switches it on again */
+        base->pci->WriteConfigWord(PCI_COMMAND, base->pci->ReadConfigWord(PCI_COMMAND) | 0x0400);
+        if (base->isr) {
+            rd8(base->isr);
         }
     }
     if (base->irqAdded) {
@@ -1745,18 +1989,28 @@ static void stopDevice(void) {
         base->irqAdded = 0;
     }
     if (base->ring) {
-        IExec->EndDMA(base->ring, RING_BYTES, 0);
-        IExec->FreeVec(base->ring);
+        if (ringFree) {
+            if (base->ringMapped) {
+                IExec->EndDMA(base->ring, RING_BYTES, 0);
+            }
+            IExec->FreeVec(base->ring);
+        } else {
+            LOG(0, "expunge: the device still holds requests; its ring is left allocated\n");
+        }
         base->ring = NULL;
         base->used = NULL;
+        base->desc = base->avail = base->qnotify = NULL;
+        base->ringMapped = 0;
     }
     for (uint32 i = 0; i < base->numCaps; i++) {
         IExec->FreeVec(base->caps[i].data);
+        base->caps[i].data = NULL;
     }
     base->numCaps = 0;
     if (base->pci) {
         if (base->locked) {
             base->pci->Unlock();
+            base->locked = 0;
         }
         IPCI->FreeDevice(base->pci);
         base->pci = NULL;
@@ -1767,7 +2021,7 @@ static void stopDevice(void) {
 /* ---- objects ----------------------------------------------------------------------------- */
 
 static struct Res *findRes(struct VGPUSession *s, uint32 handle) {
-    if (handle == 0 || handle >= MAX_RES) {
+    if (s == NULL || handle == 0 || handle >= MAX_RES) { /* NULL: ids being created, orphaned blobs */
         return NULL;
     }
     struct Res *r = base->res[handle];
@@ -1778,16 +2032,16 @@ static int ctxOwned(struct VGPUSession *s, uint32 ctx) {
     return ctx >= 1 && ctx <= MAX_CTX && (s->contexts & (1ULL << (ctx - 1)));
 }
 
-static int fenceDone(void *a) { return base->doneFence >= *(uint64 *)a; }
+static int fenceDone(void *a) { return doneNow() >= *(uint64 *)a; }
 
 /* Waits for a fence (mutex NOT held). */
 static int waitFence(uint64 fence, int32 timeoutMs) {
-    if (fence == 0 || base->doneFence >= fence) {
+    if (fence == 0 || doneNow() >= fence) {
         return VGPU_OK;
     }
     if (timeoutMs == 0) {
         poll();
-        return base->doneFence >= fence ? VGPU_OK : VGPU_ERR_BUSY;
+        return doneNow() >= fence ? VGPU_OK : VGPU_ERR_BUSY;
     }
     BYTE sig = IExec->AllocSignal(-1);
     int slot = -1;
@@ -1813,6 +2067,15 @@ static int waitFence(uint64 fence, int32 timeoutMs) {
         IExec->FreeSignal(sig);
     }
     return ok ? VGPU_OK : VGPU_ERR_TIMEOUT;
+}
+
+/* 1.20: waitFence for a caller that holds the mutex: released meanwhile (other clients, the
+   display driver's update among them, waited for this host round trip) */
+static int waitFenceReleased(uint64 fence, int32 timeoutMs) {
+    IExec->MutexRelease(base->mutex);
+    int rc = waitFence(fence, timeoutMs);
+    IExec->MutexObtain(base->mutex);
+    return rc;
 }
 
 /* Waits until a resource is idle and its read-back data is visible to the CPU. Mutex held. */
@@ -1895,13 +2158,13 @@ static int blobInUse(struct Res *b) {
 
 static void destroyRes(struct Res *r) {
     uint8 req[HDR + 8];
-    resIdle(r, -1);
+    resIdle(r, CMD_TIMEOUT_MS); /* 1.20: not forever (a host that stopped answering) */
     if (r->pview && base->pctx) { /* 1.11: its sampler view in the present context */
         uint32 w[2] = {__builtin_bswap32((1u << 16) | (6u << 8) | 3u /* DESTROY_OBJECT, SAMPLER_VIEW, 1 word */),
                        __builtin_bswap32(0x10000 + r->id)};
         uint64 f = submitFenced(base->pctx, w, 2);
         if (f) {
-            waitFence(f, 2000);
+            waitFenceReleased(f, 2000);
         }
         ctxAttach(base->pctx, r->id, 0);
         r->pview = 0;
@@ -1951,7 +2214,26 @@ static void destroyCtx(uint32 ctx) {
     base->ctxUsed &= ~(1ULL << (ctx - 1));
 }
 
-static void closeSession(struct VGPUSession *s) {
+/* 1.20: a session's present bitmap, freed by the caller once it has released the mutex
+   (FreeBitMap reaches the display driver, which may wait for this library's mutex) */
+struct PresentBits {
+    APTR lock;
+    struct BitMap *bm;
+};
+static void presentBitsFree(struct PresentBits *b) {
+    if (b->lock) {
+        IGraphics->UnlockBitMapFromBoard(b->lock, TRUE);
+    }
+    if (b->bm) {
+        IGraphics->FreeBitMap(b->bm);
+    }
+    b->lock = NULL;
+    b->bm = NULL;
+}
+
+/* Mutex held. The present bitmap goes to keep (freed by the caller after the mutex), or is freed
+   here when keep is NULL (expunge: nobody else runs). */
+static void closeSession(struct VGPUSession *s, struct PresentBits *keep) {
     struct Res *r, *next;
     for (r = (struct Res *)IExec->GetHead((struct List *)&s->resources); r != NULL; r = next) {
         next = (struct Res *)IExec->GetSucc((struct Node *)&r->node);
@@ -1974,11 +2256,11 @@ static void closeSession(struct VGPUSession *s) {
             destroyCtx(c);
         }
     }
-    if (s->presentLock) {
-        IGraphics->UnlockBitMapFromBoard(s->presentLock, TRUE);
-    }
-    if (s->presentBm) {
-        IGraphics->FreeBitMap(s->presentBm);
+    struct PresentBits b = {s->presentLock, s->presentBm};
+    if (keep) {
+        *keep = b;
+    } else {
+        presentBitsFree(&b);
     }
     if (s->presentRam) {
         IExec->FreeVec(s->presentRam);
@@ -2016,7 +2298,7 @@ static int32 APICALL m_OpenSession(struct VividusIFace *Self, struct VGPUSession
     return rc;
 }
 
-static void presentFinish(struct VGPUSession *s);
+static int presentFinishOf(struct VGPUSession *s, int all, int32 timeoutMs);
 static void helperStopNow(void);
 static int32 presentSync(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
                          struct RastPort *rp, int32 dx, int32 dy);
@@ -2025,11 +2307,13 @@ static void APICALL m_CloseSession(struct VividusIFace *Self, struct VGPUSession
     if (s == NULL) {
         return;
     }
-    presentFinish(s);
+    presentFinishOf(s, 1, -1); /* the helper may still use the session: no time limit here */
+    struct PresentBits b = {NULL, NULL};
     IExec->MutexObtain(base->mutex);
-    closeSession(s);
+    closeSession(s, &b);
     reap();
     IExec->MutexRelease(base->mutex);
+    presentBitsFree(&b);
     helperStopNow();
 }
 
@@ -2099,11 +2383,15 @@ static int32 APICALL m_CreateContext(struct VividusIFace *Self, struct VGPUSessi
         if (n) {
             memcpy(req + HDR + 8, name, n);
         }
+        /* 1.20: the id is taken before the command: simpleCmd releases the mutex while it
+           waits, and another task picked the same free id (two sessions on one host context) */
+        base->ctxUsed |= 1ULL << (ctx - 1);
         rc = simpleCmd(req, HDR + 72);
         if (rc == VGPU_OK) {
-            base->ctxUsed |= 1ULL << (ctx - 1);
             s->contexts |= 1ULL << (ctx - 1);
             *ctxOut = ctx;
+        } else {
+            base->ctxUsed &= ~(1ULL << (ctx - 1));
         }
     }
     IExec->MutexRelease(base->mutex);
@@ -2119,7 +2407,7 @@ static int32 APICALL m_DestroyContext(struct VividusIFace *Self, struct VGPUSess
             struct Res *r = (struct Res *)n;
             if (r->ctx == ctx) {
                 uint8 req[HDR + 8];
-                resIdle(r, -1);
+                resIdle(r, CMD_TIMEOUT_MS);
                 header(req, CMD_CTX_DETACH_RESOURCE, ctx);
                 put32(req + HDR, r->id);
                 put32(req + HDR + 4, 0);
@@ -2156,8 +2444,11 @@ static int32 createRes(struct VGPUSession *s, uint32 ctx, const struct VGPUResou
         goto out;
     }
     r->id = id;
-    r->session = s;
     r->p = *p;
+    /* 1.20: the id is taken (session NULL: nobody's yet) before the command, which waits with
+       the mutex released: another task picked the same free id, and the leftover handling of
+       its create (createCmd) then removed this one's resource on the host */
+    base->res[id] = r;
     uint8 req[HDR + 48];
     header(req, CMD_RESOURCE_CREATE_3D, 0);
     const uint32 w[12] = {id, p->target, p->format, p->bind, p->width, p->height, p->depth, p->arraySize,
@@ -2166,10 +2457,11 @@ static int32 createRes(struct VGPUSession *s, uint32 ctx, const struct VGPUResou
         put32(req + HDR + 4 * i, w[i]);
     }
     if ((rc = createCmd(req, HDR + 48, id)) != VGPU_OK) {
+        base->res[id] = NULL;
         IExec->FreeVec(r);
         goto out;
     }
-    base->res[id] = r;
+    r->session = s;
     base->numRes++;
     IExec->AddTail((struct List *)&s->resources, (struct Node *)&r->node);
     if (mem || p->size) {
@@ -2384,6 +2676,8 @@ static int32 APICALL m_CreateBlobBuffer(struct VividusIFace *Self, struct VGPUSe
         goto out;
     }
     uint32 blobId = ++base->nextBlobId;
+    r->id = id;
+    base->res[id] = r; /* 1.20: taken before the commands (see createRes) */
     /* the context makes the buffer (PIPE_BUFFER, R8, width = size) under the blob id */
     uint8 req[HDR + 8 + 48];
     header(req, CMD_SUBMIT_3D, ctx);
@@ -2396,6 +2690,7 @@ static int32 APICALL m_CreateBlobBuffer(struct VividusIFace *Self, struct VGPUSe
     }
     if ((rc = simpleCmd(req, HDR + 8 + 48)) != VGPU_OK) {
         LOG(1, "blob: the context did not take the buffer (%ld)\n", (int32)rc);
+        base->res[id] = NULL;
         IExec->FreeVec(r);
         goto out;
     }
@@ -2409,10 +2704,10 @@ static int32 APICALL m_CreateBlobBuffer(struct VividusIFace *Self, struct VGPUSe
     put64(cb + HDR + 24, size);
     if ((rc = createCmd(cb, HDR + 32, id)) != VGPU_OK) {
         LOG(1, "blob: RESOURCE_CREATE_BLOB failed (%ld)\n", (int32)rc);
+        base->res[id] = NULL;
         IExec->FreeVec(r);
         goto out;
     }
-    r->id = id;
     r->session = s;
     r->blob = 1;
     r->size = size;
@@ -2422,7 +2717,6 @@ static int32 APICALL m_CreateBlobBuffer(struct VividusIFace *Self, struct VGPUSe
     r->p.width = size;
     r->p.height = r->p.depth = r->p.arraySize = 1;
     r->p.flags = flags;
-    base->res[id] = r;
     base->numRes++;
     IExec->AddTail((struct List *)&s->resources, (struct Node *)&r->node);
     header(req, CMD_CTX_ATTACH_RESOURCE, ctx);
@@ -2685,7 +2979,7 @@ static int32 APICALL m_Wait(struct VividusIFace *Self, struct VGPUSession *s, ui
     struct Res *r = findRes(s, handle);
     /* fast path (Mesa asks "busy?" once per draw): the resource's last fence is known to be done
        and there is no read-back to make visible, so neither the device nor the queue needs a look */
-    if (r && (r->lastFence == 0 || base->doneFence >= r->lastFence) && !(r->readBack && r->backing)) {
+    if (r && (r->lastFence == 0 || doneNow() >= r->lastFence) && !(r->readBack && r->backing)) {
         IExec->MutexRelease(base->mutex);
         return VGPU_OK;
     }
@@ -2699,13 +2993,18 @@ static int32 APICALL m_WaitFence(struct VividusIFace *Self, struct VGPUSession *
                                  int32 timeoutMs) {
     /* 1.17: a fence that has passed already returns at once, without the mutex and reap()
        (the next request reaps anyway) */
-    if (fence == 0 || base->doneFence >= fence) {
+    if (fence == 0 || doneNow() >= fence) {
         return VGPU_OK;
     }
     int rc = waitFence(fence, timeoutMs);
-    IExec->MutexObtain(base->mutex);
-    reap();
-    IExec->MutexRelease(base->mutex);
+    /* 1.20: the reap only if the mutex is free. The display driver waits here from FreeCardMem
+       and WaitBlitter, which graphics.library may call while this library holds the mutex and
+       waits for a graphics lock the caller holds (a bitmap freed under the mutex): never wait
+       for the mutex here. The next request reaps anyway. */
+    if (IExec->MutexAttempt(base->mutex)) {
+        reap();
+        IExec->MutexRelease(base->mutex);
+    }
     return rc;
 }
 
@@ -2722,10 +3021,17 @@ static uint32 virglFormatOf(uint32 pixf) {
 }
 
 /* Makes sure the session's present bitmap (a friend of dbm, locked to the board) or, where the
-   board cannot lock one, its RAM copy holds at least bw x bh (it only grows). Mutex held. */
+   board cannot lock one, its RAM copy holds at least bw x bh (it only grows) in pixel format
+   pixf. 1.20: mutex NOT held (graphics.library calls, see presentPrepare); made again for another
+   pixel format (a 16-bit window after a 32-bit one: the old bitmap's rows were too short). */
 static int presentAlloc(struct VGPUSession *s, struct BitMap *dbm, uint32 pixf, uint32 bw, uint32 bh) {
     int ram = s->presentRam != NULL; /* this session already found the board path missing */
-    if ((s->presentBm == NULL && s->presentRam == NULL) || s->presentW < bw || s->presentH < bh) {
+    int other = s->presentAllocPixf != pixf;
+    if ((s->presentBm == NULL && s->presentRam == NULL) || s->presentW < bw || s->presentH < bh || other) {
+        if (other) {
+            s->presentW = s->presentH = 0; /* sized for this format alone */
+            ram = 0;                        /* the board path is tried again for it */
+        }
         if (s->presentLock) {
             IGraphics->UnlockBitMapFromBoard(s->presentLock, TRUE);
             s->presentLock = NULL;
@@ -2787,15 +3093,48 @@ static int presentAlloc(struct VGPUSession *s, struct BitMap *dbm, uint32 pixf, 
         s->presentH = h;
         s->presentAddr = (uint32)addr;
         s->presentBpr = bpr;
+        s->presentAllocPixf = pixf;
     }
     return VGPU_OK;
+}
+
+/* 1.20: the present bitmap for a present of box into rp, made before the mutex is taken: freeing
+   or allocating a bitmap reaches the display driver (FreeCardMem waits for its GPU work, which
+   waits for this library) while graphics.library holds its own locks: under the mutex that
+   could deadlock with a task that holds such a lock and waits for the mutex. The session's
+   asynchronous present must be finished (else BUSY: the helper still reads the bitmap). */
+static int presentPrepare(struct VGPUSession *s, uint32 handle, const struct VGPUBox *box, struct RastPort *rp) {
+    if (IGraphics == NULL) {
+        return VGPU_ERR_INVALID; /* boot, before graphics.library */
+    }
+    if (rp == NULL || rp->BitMap == NULL || box->w == 0 || box->h == 0) {
+        return VGPU_ERR_INVALID;
+    }
+    if (s->pending) {
+        return VGPU_ERR_BUSY;
+    }
+    uint32 pixf = IGraphics->GetBitMapAttr(rp->BitMap, BMA_PIXELFORMAT);
+    IExec->MutexObtain(base->mutex);
+    struct Res *r = findRes(s, handle);
+    uint32 fmt = r ? r->p.format : 0;
+    if (r && virglFormatOf(pixf) != fmt) {
+        base->formatRefused++;
+    }
+    IExec->MutexRelease(base->mutex);
+    if (r == NULL) {
+        return VGPU_ERR_INVALID;
+    }
+    if (virglFormatOf(pixf) != fmt) {
+        return VGPU_ERR_FORMAT;
+    }
+    return presentAlloc(s, rp->BitMap, pixf, box->w, box->h);
 }
 
 /* Builds the commands of a present (mutex held): the resource's backing is swapped for the
    present bitmap's video memory for one transfer (video memory is mapped 1:1 on AmigaOne: CPU
    address = PCI address). No waiting for the resource's fences: the host handles the queue in
    order, so drawing submitted earlier comes first, and the readback makes the host GPU finish it.
-   The bitmap is allocated (and locked to the board) here, and only grows. */
+   The bitmap was made by presentPrepare (1.20; it was allocated here, under the mutex). */
 static int presentBuild(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
                         struct RastPort *rp, struct Req **q, int *nOut) {
     *nOut = 0;
@@ -2809,9 +3148,10 @@ static int presentBuild(struct VGPUSession *s, uint32 ctx, uint32 handle, const 
         base->formatRefused++;
         return VGPU_ERR_FORMAT;
     }
-    int arc = presentAlloc(s, dbm, pixf, box->w, box->h);
-    if (arc != VGPU_OK) {
-        return arc;
+    /* 1.20: made by presentPrepare, without the mutex */
+    if ((s->presentBm == NULL && s->presentRam == NULL) || s->presentW < box->w || s->presentH < box->h ||
+        s->presentAllocPixf != pixf) {
+        return VGPU_ERR_INVALID;
     }
     s->presentPixf = pixf;
     uint32 bpr = s->presentBpr;
@@ -2852,16 +3192,53 @@ static int presentBuild(struct VGPUSession *s, uint32 ctx, uint32 handle, const 
 static void putTransfer(uint8 *req, uint32 type, uint32 ctx, uint32 id, uint32 x, uint32 y, uint32 w, uint32 h,
                         uint64 offset, uint32 stride);
 
-/* 1.6: the present by task me has ended (share.presenting); 1.7: wakes the display driver
-   if its update waits for that. */
+/* 1.6: task me presents (share.presenting: the display driver's WaitBlitter calls from it are
+   the library's). 1.20: every presenting task in share.presenters (two GL programs presenting
+   at once overwrote each other's mark), bit 0 set for a blit through graphics.library
+   (presentShow), whose WaitBlitter calls must still wait for the board's GPU work;
+   share.presenting stays one of them, for drivers before 1.17. */
+#define PRESENTERS (sizeof(base->share.presenters) / sizeof(base->share.presenters[0]))
+static void presentingBegin(struct Task *me, int blit) {
+    IExec->Forbid();
+    for (uint32 i = 0; i < PRESENTERS; i++) {
+        if (base->share.presenters[i] == 0) {
+            base->share.presenters[i] = (uint32)me | (blit ? 1 : 0);
+            break;
+        }
+    }
+    base->share.presenting = me;
+    IExec->Permit();
+}
+
+/* 1.6: the present by task me has ended; 1.7: wakes the display driver if its update waits for
+   the last present to end. */
 static void presentingDone(struct Task *me) {
-    if (base->share.presenting != me) {
+    IExec->Forbid();
+    int found = 0;
+    struct Task *other = NULL;
+    for (uint32 i = 0; i < PRESENTERS; i++) {
+        uint32 p = base->share.presenters[i];
+        if (!found && (p & ~1u) == (uint32)me) {
+            base->share.presenters[i] = 0;
+            found = 1;
+        } else if (p) {
+            other = (struct Task *)(p & ~1u);
+        }
+    }
+    if (!found && base->share.presenting != me) {
+        IExec->Permit();
         return;
     }
-    base->share.presenting = NULL;
+    if (base->share.presenting == me || other == NULL) {
+        base->share.presenting = other;
+    }
     struct Task *t = base->share.driverTask;
-    if (base->share.driverWaiting && t) {
+    int wake = base->share.presenting == NULL && base->share.driverWaiting && t;
+    if (wake) {
         base->share.driverWaiting = 0;
+    }
+    IExec->Permit();
+    if (wake) {
         IExec->Signal(t, base->share.driverSignal);
     }
 }
@@ -2932,7 +3309,7 @@ static void presentShow(struct VGPUSession *s, struct RastPort *rp, int32 dx, in
     struct Task *me = IExec->FindTask(NULL);
     int ours = base->scanRes != NULL;
     if (ours) {
-        base->share.presenting = me; /* this blit's WaitBlitter calls are ours */
+        presentingBegin(me, 1); /* this blit's WaitBlitter calls are ours (not drawing to upload) */
     }
     if (s->presentRam) {
         if (base->cacheOps) {
@@ -2972,12 +3349,14 @@ static int presentIdleAll(void *a) {
 }
 
 /* Waits until the session's asynchronous present (if any) has been shown, with all: also its
-   GPU present's damage call (1.18). Mutex NOT held. */
-static void presentFinishOf(struct VGPUSession *s, int all) {
+   GPU present's damage call (1.18). 1.20: at most timeoutMs (< 0: no limit); FALSE when it is
+   still pending then (a program that presents again while it holds the screen's Layer_Info, in
+   BeginRefresh: the helper needs that lock to show the earlier picture). Mutex NOT held. */
+static int presentFinishOf(struct VGPUSession *s, int all, int32 timeoutMs) {
     IExec->MutexObtain(base->mutex);
     if (all ? presentIdleAll(s) : presentIdle(s)) {
         IExec->MutexRelease(base->mutex);
-        return;
+        return 1;
     }
     BYTE sig = IExec->AllocSignal(-1);
     s->finTask = IExec->FindTask(NULL);
@@ -2987,7 +3366,7 @@ static void presentFinishOf(struct VGPUSession *s, int all) {
     }
     IExec->MutexRelease(base->mutex);
     uint64 tw = usNow();
-    waitUntil(all ? presentIdleAll : presentIdle, s, s->finMask, -1);
+    int idle = waitUntil(all ? presentIdleAll : presentIdle, s, s->finMask, timeoutMs);
     IExec->MutexObtain(base->mutex);
     base->sumFinishWait += usNow() - tw;
     s->finTask = NULL;
@@ -2996,9 +3375,13 @@ static void presentFinishOf(struct VGPUSession *s, int all) {
     if (sig >= 0) {
         IExec->FreeSignal(sig);
     }
+    if (!idle) {
+        LOG(1, "present: the previous picture is not shown after %ld ms: this one is dropped\n", timeoutMs);
+    }
+    return idle;
 }
 
-static void presentFinish(struct VGPUSession *s) { presentFinishOf(s, 1); }
+#define PRESENT_WAIT_MS 2000 /* 1.20: a present waits this long at most for the previous one */
 
 /* The layer an asynchronous present goes to, if it still exists: its screen is still open and
    the layer is still in the screen's list. On success the screen's Layer_Info is locked (no
@@ -3169,6 +3552,13 @@ static int32 helperMain(STRPTR args, int32 len, struct ExecBase *sysBase) {
 
 /* Starts the helper if it is not running. Mutex held. */
 static int helperStart(void) {
+    /* 1.20: an old helper still on its way out (helperStopNow): a new one only after it has gone
+       (resetting helperStop meanwhile kept the old one running, and its stopper waited forever) */
+    while (base->helperStopping) {
+        IExec->MutexRelease(base->mutex);
+        sleepTick();
+        IExec->MutexObtain(base->mutex);
+    }
     if (base->helper) {
         return 1;
     }
@@ -3203,18 +3593,28 @@ static void helperStopNow(void) {
         IExec->MutexRelease(base->mutex);
         return;
     }
+    if (base->helperStopping) {
+        IExec->MutexRelease(base->mutex);
+        return; /* another task stops it */
+    }
     BYTE sig = IExec->AllocSignal(-1);
     base->helperAckTask = IExec->FindTask(NULL);
     base->helperAckMask = sig >= 0 ? 1UL << sig : SIGBREAKF_CTRL_F;
     IExec->SetSignal(0, base->helperAckMask);
     base->helperStop = 1;
-    base->helper = NULL;
+    base->helperStopping = 1; /* helperStart waits until it has gone (1.20) */
     IExec->Signal(h, SIGBREAKF_CTRL_C);
     IExec->MutexRelease(base->mutex);
     IExec->Wait(base->helperAckMask);
     if (sig >= 0) {
         IExec->FreeSignal(sig);
     }
+    /* without the mutex: helperStart may be waiting for this while its caller holds it */
+    IExec->Forbid();
+    base->helper = NULL;
+    base->helperStop = 0;
+    base->helperStopping = 0;
+    IExec->Permit();
 }
 
 /* 1.6: present straight into the screen, for windows on vividus.chip's screen (the one on
@@ -3301,7 +3701,7 @@ static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const
     APTR addr = NULL;
     uint32 bpr = 0, lpf = 0;
     struct Task *me = IExec->FindTask(NULL);
-    base->share.presenting = me; /* the lock's WaitBlitter is ours (see VGPUDisplayShare) */
+    presentingBegin(me, 0); /* the lock's WaitBlitter is ours (see VGPUDisplayShare) */
     APTR bml = IGraphics->LockBitMapTags(bm, LBM_BaseAddress, &addr, LBM_BytesPerRow, &bpr, LBM_PixelFormat, &lpf,
                                          TAG_DONE);
     uint64 tLock = usNow();
@@ -3665,7 +4065,23 @@ static struct Res *blobHolding(const uint8 *p, uint32 len) {
 }
 
 /* The present context with its kernels and blob as buffer 0. Mutex held. */
+static int gpuPresentSetUp(struct Res *blob);
 static int gpuPresentReady(struct Res *blob) {
+    if (base->pSetup) {
+        return 0; /* 1.20: another task sets it up (the mutex is released while it waits): this
+                     frame goes the other way */
+    }
+    int ready = base->pctx != 0 && base->pReady && base->pBlob == blob->id;
+    if (!ready) {
+        base->pSetup = 1;
+        ready = gpuPresentSetUp(blob);
+        base->pSetup = 0;
+    }
+    return ready;
+}
+
+/* Mutex held (released while waiting); base->pSetup set. */
+static int gpuPresentSetUp(struct Res *blob) {
     if (base->pctx == 0) {
         uint32 ctx = 0;
         for (uint32 c = 1; c <= MAX_CTX && ctx == 0; c++) {
@@ -3676,6 +4092,7 @@ static int gpuPresentReady(struct Res *blob) {
         if (ctx == 0) {
             return 0;
         }
+        base->ctxUsed |= 1ULL << (ctx - 1); /* 1.20: taken before the command (m_CreateContext) */
         uint8 req[HDR + 72];
         static const char name[] = "vividus present";
         header(req, CMD_CTX_CREATE, ctx);
@@ -3684,9 +4101,9 @@ static int gpuPresentReady(struct Res *blob) {
         memset(req + HDR + 8, 0, 64);
         memcpy(req + HDR + 8, name, sizeof(name) - 1);
         if (simpleCmd(req, HDR + 72) != VGPU_OK) {
+            base->ctxUsed &= ~(1ULL << (ctx - 1));
             return 0;
         }
-        base->ctxUsed |= 1ULL << (ctx - 1);
         base->pctx = ctx;
     }
     if (!base->pReady || base->pBlob != blob->id) {
@@ -3729,7 +4146,7 @@ static int gpuPresentReady(struct Res *blob) {
         uint32 errs = base->hostErrors;
         uint64 f = submitFenced(base->pctx, w, s.n);
         IExec->FreeVec(w);
-        if (f == 0 || waitFence(f, 2000) != VGPU_OK || base->hostErrors != errs) {
+        if (f == 0 || waitFenceReleased(f, 2000) != VGPU_OK || base->hostErrors != errs) {
             LOG(0, "GPU presents: setup failed (host errors %lu)\n", base->hostErrors - errs);
             base->noGpuPresent = 1;
             base->gpuPresentFailed = 1;
@@ -3874,7 +4291,7 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
     APTR bml = NULL, addr = NULL;
     uint32 bpr = 0, lpf = 0;
     if (obm) {
-        base->share.presenting = me; /* a WaitBlitter call of the lock is ours */
+        presentingBegin(me, 0); /* a WaitBlitter call of the lock is ours */
         bml = IGraphics->LockBitMapTags(obm, LBM_BaseAddress, &addr, LBM_BytesPerRow, &bpr, LBM_PixelFormat, &lpf,
                                         TAG_DONE);
     }
@@ -4067,7 +4484,9 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
 static int32 APICALL m_PresentToRastPort(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx,
                                          uint32 handle, const struct VGPUBox *box, struct RastPort *rp, int32 dx,
                                          int32 dy) {
-    presentFinish(s);
+    if (!presentFinishOf(s, 1, PRESENT_WAIT_MS)) {
+        return VGPU_ERR_BUSY;
+    }
     int d = presentDirect(s, ctx, handle, box, rp, dx, dy);
     if (d == DIRECT_NO) {
         d = presentOffscreen(s, ctx, handle, box, rp, dx, dy, 0);
@@ -4082,15 +4501,14 @@ static int32 APICALL m_PresentToRastPort(struct VividusIFace *Self, struct VGPUS
 static int32 presentSync(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
                          struct RastPort *rp, int32 dx, int32 dy) {
     uint64 t0 = usNow();
-    IExec->MutexObtain(base->mutex);
-    lateLibs();
-    if (IGraphics == NULL) {
-        IExec->MutexRelease(base->mutex);
-        return VGPU_ERR_INVALID; /* boot, before graphics.library */
+    int rc = presentPrepare(s, handle, box, rp);
+    if (rc != VGPU_OK) {
+        return rc;
     }
+    IExec->MutexObtain(base->mutex);
     struct Req *q[5];
     int n;
-    int rc = presentBuild(s, ctx, handle, box, rp, q, &n);
+    rc = presentBuild(s, ctx, handle, box, rp, q, &n);
     if (rc == VGPU_OK) {
         rc = commandBatch(q, n);
     }
@@ -4112,7 +4530,9 @@ static int32 APICALL m_PresentToRastPortAsync(struct VividusIFace *Self, struct 
     if (s == NULL) {
         return VGPU_ERR_INVALID;
     }
-    presentFinishOf(s, 0); /* 1.18: a damage call still to be made is updated, not waited for */
+    if (!presentFinishOf(s, 0, PRESENT_WAIT_MS)) { /* 1.18: a damage call still to be made is updated, not waited for */
+        return VGPU_ERR_BUSY;
+    }
     int d = presentDirect(s, ctx, handle, box, rp, dx, dy);
     if (d == DIRECT_NO) {
         d = presentOffscreen(s, ctx, handle, box, rp, dx, dy, 1);
@@ -4123,6 +4543,10 @@ static int32 APICALL m_PresentToRastPortAsync(struct VividusIFace *Self, struct 
     if (rp == NULL || rp->Layer == NULL || rp->Layer->Window == NULL || base->syncPresent || IIntuition == NULL ||
         ILayers == NULL) {
         return presentSync(s, ctx, handle, box, rp, dx, dy);
+    }
+    int prc = presentPrepare(s, handle, box, rp);
+    if (prc != VGPU_OK) {
+        return prc;
     }
     IExec->MutexObtain(base->mutex);
     if (!helperStart()) {
@@ -4163,7 +4587,7 @@ static int32 APICALL m_PresentToRastPortAsync(struct VividusIFace *Self, struct 
 /* 1.3: waits until the session's asynchronous present has been shown (or dropped). */
 static void APICALL m_PresentFinish(struct VividusIFace *Self, struct VGPUSession *s) {
     if (s) {
-        presentFinish(s);
+        presentFinishOf(s, 1, CMD_TIMEOUT_MS);
     }
 }
 
@@ -4316,11 +4740,12 @@ static BPTR APICALL lm_Expunge(struct LibraryManagerInterface *Self) {
         IExec->MutexObtain(base->mutex);
         struct VGPUSession *s;
         while ((s = (struct VGPUSession *)IExec->GetHead((struct List *)&base->sessions)) != NULL) {
-            closeSession(s); /* left open by a program that crashed */
+            closeSession(s, NULL); /* left open by a program that crashed */
         }
         reap();
         stopDevice();
         poolFreeAll();
+        timersFree();
         IExec->MutexRelease(base->mutex);
         IExec->FreeSysObject(ASOT_MUTEX, base->mutex);
         IExec->FreeVec(base->res);

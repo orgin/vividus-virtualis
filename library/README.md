@@ -1,7 +1,7 @@
 # vividus.library
 
 AmigaOS 4 driver for QEMU's virtio-gpu with virgl (3D): the host GPU through
-`-device virtio-gpu-gl-pci`. Version 1.19 (`$VER: vividus.library 1.19 (28.11.2026)`).
+`-device virtio-gpu-gl-pci`. Version 1.20 (`$VER: vividus.library 1.20 (30.11.2026)`).
 Interface `main` version 1. Made for a virgl winsys in Mesa: the interface follows the Linux
 virtio-gpu DRM interface that Mesa's Linux winsys uses.
 
@@ -37,8 +37,8 @@ the session that created them.
 | `WaitFence(s, fence, timeoutMs)` | sync_wait on a fence fd | Same timeouts. |
 | `PresentToRastPort(s, ctx, handle, box, rp, dx, dy)` | (AmigaOS only) | Reads `box` of a 2D resource straight into an off-screen bitmap in video memory and blits it to `rp` at `dx, dy`. The resource must be in the format of `rp`'s bitmap (`VGPU_ERR_FORMAT` otherwise). Does not wait for fences: the host handles commands in order and the readback makes it finish the drawing. Its commands go out together with one notify; only the last answer is waited for. |
 | `GetStatus(&status)` | (debug) | Device state, interrupts, sessions, objects, fences, host errors. |
-| `PresentToRastPortAsync(s, ctx, handle, box, rp, dx, dy)` | (AmigaOS only, 1.3) | `PresentToRastPort` that returns once the commands are queued, without waiting for the host. The library's helper task ("vividus present", priority 1, started on first use, stopped when the last session closes) blits the picture when the host has copied it. Before blitting it checks, with the screen's `Layer_Info` locked, that the window's layer still exists; a picture whose window has closed is dropped. A present still in flight in the same session is waited for first. A RastPort without a window layer falls back to the synchronous present. `ENV:Vividus/SyncPresent` = 1 makes it synchronous (for comparisons). 1.18: when the host GPU writes the frame into a composited window's off-screen bitmap (the board's shared memory), the compositor's damage call (it copies the window into the screen) is also made by the helper, once the host GPU is done, so the caller does not wait for the host. Only for programs that present at most about once a display frame (the last present began 8 ms or more before, and the helper has no call of the session still to make): a program that presents faster than the host finishes a frame makes the call itself, as before (it lost 12-40% with the helper's call). Under the screen's `Layer_Info` lock and the layer's lock, and only while the window and its off-screen bitmap are still the ones the frame went to. `ENV:Vividus/AsyncDamage` = 0 makes the call in the caller again. |
-| `PresentFinish(s)` | (AmigaOS only, 1.3) | Waits until the session's last asynchronous present has been shown (or dropped), 1.18 also its damage call. `CloseSession` and the synchronous present do this too. |
+| `PresentToRastPortAsync(s, ctx, handle, box, rp, dx, dy)` | (AmigaOS only, 1.3) | `PresentToRastPort` that returns once the commands are queued, without waiting for the host. The library's helper task ("vividus present", priority 1, started on first use, stopped when the last session closes) blits the picture when the host has copied it. Before blitting it checks, with the screen's `Layer_Info` locked, that the window's layer still exists; a picture whose window has closed is dropped. A present still in flight in the same session is waited for first (1.20: at most 2 seconds; if it is still pending then, as when a program presents again while it holds the screen's `Layer_Info`, the new frame is dropped with `VGPU_ERR_BUSY`, also for `PresentToRastPort`). A RastPort without a window layer falls back to the synchronous present. `ENV:Vividus/SyncPresent` = 1 makes it synchronous (for comparisons). 1.18: when the host GPU writes the frame into a composited window's off-screen bitmap (the board's shared memory), the compositor's damage call (it copies the window into the screen) is also made by the helper, once the host GPU is done, so the caller does not wait for the host. Only for programs that present at most about once a display frame (the last present began 8 ms or more before, and the helper has no call of the session still to make): a program that presents faster than the host finishes a frame makes the call itself, as before (it lost 12-40% with the helper's call). Under the screen's `Layer_Info` lock and the layer's lock, and only while the window and its off-screen bitmap are still the ones the frame went to. `ENV:Vividus/AsyncDamage` = 0 makes the call in the caller again. |
+| `PresentFinish(s)` | (AmigaOS only, 1.3) | Waits until the session's last asynchronous present has been shown (or dropped), 1.18 also its damage call; 1.20: at most 10 seconds. `CloseSession` (without a limit) and the synchronous present do this too. |
 | `GetFeatures(&features)` | (AmigaOS only, 1.16) | What this system uses and, where something is off, why (`VGPU_WHY_*`): EDID, blob, RING_RESET, interrupts, the present paths and their settings, the GL presents since start-up by the way they went, and the display driver's decisions (vividus.chip 1.12 or newer: board memory, GPU 2D, GPU compositing, screen updates). Changes nothing. `VGPU_ERR_NODEVICE` (`device` 0) without a running virtio-gpu. `tools/vividusprobe` prints it. |
 
 Methods added in 1.3 and later are at the end of the interface: check the library's version
@@ -78,7 +78,9 @@ mapped for DMA one by one.
 
 **Nudge:** QEMU before 11.0 signals fences only when it polls virglrenderer,
 after each queue notify or every 10 ms. While a task waits, the library notifies the queue every
-`ENV:Vividus/NudgeUs` microseconds (default 1000), so fences are noticed sooner.
+`ENV:Vividus/NudgeUs` microseconds (default 1000, 1.20: 100 to 100000), so fences are noticed sooner.
+1.20: the first notify only after one such step without an answer (each notify stops the guest
+CPU while QEMU runs the commands before it; with QEMU 11 nearly every wait ends within the step).
 `ENV:Vividus/Nudge` = 0 turns it off (1.18: also when set after the boot, for the next session). QEMU 11
 signals fences from its own thread and ignores the empty notify.
 
@@ -88,6 +90,24 @@ meanwhile stops the whole guest CPU until they are done. The display driver's sc
 transfer into the scanout and then a flush: the transfer's notify is held back and the flush's
 notify sends both (if no flush follows, the next request or a wait sends it), so the flush no
 longer waits for the transfer to be done. `ENV:Vividus/DeferNotify` = 0 turns it off.
+
+**Robustness (1.20):**
+- A command the host has not answered after 10 seconds is given up: the call returns an error
+  (`VGPU_ERR_NODEVICE`, a batch `VGPU_ERR_TIMEOUT`) and the request stays queued until the host
+  answers, instead of every client waiting forever. The first few are logged with the device's
+  status.
+- Resource, blob and context ids are taken before their create command is sent (the command
+  waits with the library's lock released: two tasks took the same id).
+- A device start that fails gives back what it had taken; after a memory shortage the next
+  `OpenSession` tries again. Sessions opened while a takeover runs wait until it is done.
+- The present bitmap is allocated and freed without the library's lock held (it reaches the
+  display driver, which may wait for that lock), and is made again when the pixel format changes.
+- `VGPUDisplayShare.presenters` lists every presenting task (two GL programs presenting at once
+  overwrote each other's mark in `presenting`).
+- `WaitFence` never waits for the library's lock (the display driver calls it from inside
+  graphics.library).
+- Waits reuse a few timer requests instead of opening `timer.device` each time; memory copies
+  move whole words.
 
 ## Tests (vividustest)
 

@@ -7,7 +7,10 @@
 #include <proto/exec.h>
 
 static const char chipName[] __attribute__((used)) = VGC_NAME;
-static const char chipId[] __attribute__((used)) = "$VER: vividus.chip 1.16 (29.11.2026)\r\n";
+#define STR_(x) #x
+#define STR(x) STR_(x)
+static const char chipId[] __attribute__((used)) =
+    "$VER: vividus.chip " STR(VGC_VERSION) "." STR(VGC_REVISION) " (" VGC_DATE ")\r\n";
 
 struct ExecIFace *g_IExec;
 
@@ -59,8 +62,8 @@ static struct Library *libInit(struct Library *lib, BPTR seglist, struct ExecIFa
     lib->lib_Node.ln_Type = NT_LIBRARY;
     lib->lib_Node.ln_Name = (STRPTR)chipName;
     lib->lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
-    lib->lib_Version = 1;
-    lib->lib_Revision = 16;
+    lib->lib_Version = VGC_VERSION;
+    lib->lib_Revision = VGC_REVISION;
     lib->lib_IdString = (STRPTR)chipId;
     return lib;
 }

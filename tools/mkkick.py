@@ -32,26 +32,32 @@ def main():
         if name in OLD_NAMES:
             remove.add("Kickstart/" + OLD_NAMES[name])
     with zipfile.ZipFile(src) as zi:
-        layout = zi.read("Kickstart/Kicklayout").decode("latin-1").split("\n")
-        gone = [m for m in sorted(remove) if "MODULE " + m in layout or m in zi.namelist()]
+        raw = zi.read("Kickstart/Kicklayout").decode("latin-1")
+        nl = "\r\n" if "\r\n" in raw else "\n"  # kept as the file has it
+        layout = raw.replace("\r\n", "\n").split("\n")
+        gone = [m for m in sorted(remove) if any(l.strip() == "MODULE " + m for l in layout) or m in zi.namelist()]
         layout = [l for l in layout if not any(l.strip() == "MODULE " + m for m in remove)]
+        # each module goes into every configuration (LABEL up to the next LABEL): after
+        # pcigraphics.card where it has one, else at its end. (It went into the first one only;
+        # a CRLF file got a second line; a file without LABEL stopped the script.)
         for member in add:
             line = "MODULE " + member
-            if line in layout:
-                continue
-            at = next((i + 1 for i, l in enumerate(layout) if l.strip() == "MODULE Kickstart/pcigraphics.card"), None)
-            if at is None:
-                first = next(i for i, l in enumerate(layout) if l.startswith("LABEL"))
-                nxt = next((i for i, l in enumerate(layout) if i > first and l.startswith("LABEL")), len(layout))
-                at = nxt
-            layout.insert(at, line)
+            starts = [i for i, l in enumerate(layout) if l.startswith("LABEL")] or [0]
+            for k in range(len(starts) - 1, -1, -1):  # the last first: earlier indices stay right
+                a = starts[k]
+                b = starts[k + 1] if k + 1 < len(starts) else len(layout)
+                sec = layout[a:b]
+                if any(l.strip() == line for l in sec):
+                    continue
+                at = next((a + j + 1 for j, l in enumerate(sec) if l.strip() == "MODULE Kickstart/pcigraphics.card"), b)
+                layout.insert(at, line)
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zo:
             done = set()
             for info in zi.infolist():
                 if info.filename in remove:
                     continue
                 if info.filename == "Kickstart/Kicklayout":
-                    zo.writestr(info, "\n".join(layout).encode("latin-1"), zipfile.ZIP_DEFLATED)
+                    zo.writestr(info, nl.join(layout).encode("latin-1"), zipfile.ZIP_DEFLATED)
                 elif info.filename in add:
                     zo.writestr(info, add[info.filename], zipfile.ZIP_DEFLATED)
                     done.add(info.filename)

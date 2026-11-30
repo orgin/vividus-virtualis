@@ -401,9 +401,29 @@ static int submit(struct VGC *v, struct Stream *s) {
     if (s->n > s->max || v->IVGPU->Submit(v->session, v->ctx, s->w, s->n, &v->memBlob, 1, &fence) != VGPU_OK) {
         return 0;
     }
+    /* 1.17: under Forbid, not gpuLock, for the readers (gpuState): see vgc_GpuWaitBoard */
+    v->IExec->Forbid();
     v->gpuFence = fence;
     v->gpuSubmitted++;
+    v->IExec->Permit();
     return 1;
+}
+
+/* 1.17: the last fence submitted and the submit count, read together (the fence is two words) */
+static void gpuState(struct VGC *v, uint64 *fence, uint32 *serial) {
+    v->IExec->Forbid();
+    *fence = v->gpuFence;
+    *serial = v->gpuSubmitted;
+    v->IExec->Permit();
+}
+
+/* 1.17: up to serial has been waited for */
+static void gpuWaitedUpTo(struct VGC *v, uint32 serial) {
+    v->IExec->Forbid();
+    if ((int32)(serial - v->gpuWaited) > 0) {
+        v->gpuWaited = serial;
+    }
+    v->IExec->Permit();
 }
 
 /* Waits for every GPU operation queued so far: the library's asynchronous GL presents into
@@ -437,7 +457,10 @@ void vgc_GpuWait(struct VGC *v) {
 /* 1.14: only the board's own GPU copies, not the GL presents into windows' off-screen bitmaps:
    for a reader of the screen bitmap (the flush task's update), which no GL present writes. The
    update waited for each GL present (host GPU time, ms), and the tick (the vblank) waited
-   with it. */
+   with it.
+   1.17: without gpuLock. The copies hold it while vividus.library queues them (Submit takes the
+   library's mutex), and the library could hold its mutex while it freed a bitmap, which waits
+   here (FreeCardMem): both waited for the other for ever. */
 void vgc_GpuWaitBoard(struct VGC *v) {
     if (v == NULL) {
         return;
@@ -446,10 +469,9 @@ void vgc_GpuWaitBoard(struct VGC *v) {
     if (!v->gpuOn || v->gpuSubmitted == v->gpuWaited) {
         return;
     }
-    IExec->MutexObtain(v->gpuLock);
-    uint64 fence = v->gpuFence;
-    uint32 serial = v->gpuSubmitted;
-    IExec->MutexRelease(v->gpuLock);
+    uint64 fence;
+    uint32 serial;
+    gpuState(v, &fence, &serial);
 #ifdef VGC_TIMING
     uint64 t0 = vgc_UsNow();
 #endif
@@ -468,11 +490,7 @@ void vgc_GpuWaitBoard(struct VGC *v) {
             IExec->DebugPrintF("[vividus.chip] GPU 2D: fence %ld not done after 2 s\n", (int32)fence);
         }
     }
-    IExec->MutexObtain(v->gpuLock);
-    if ((int32)(serial - v->gpuWaited) > 0) {
-        v->gpuWaited = serial;
-    }
-    IExec->MutexRelease(v->gpuLock);
+    gpuWaitedUpTo(v, serial);
 }
 
 /* Queued GPU work not finished yet? (marks it waited for when it is done) */
@@ -480,19 +498,13 @@ static int gpuBusy(struct VGC *v) {
     if (v->gpuSubmitted == v->gpuWaited) {
         return 0;
     }
-    struct ExecIFace *IExec = v->IExec;
-    IExec->MutexObtain(v->gpuLock);
-    uint64 fence = v->gpuFence;
-    uint32 serial = v->gpuSubmitted;
-    IExec->MutexRelease(v->gpuLock);
+    uint64 fence;
+    uint32 serial;
+    gpuState(v, &fence, &serial); /* 1.17: without gpuLock (vgc_GpuWaitBoard) */
     if (v->IVGPU->WaitFence(v->session, fence, 0) != VGPU_OK) {
         return 1;
     }
-    IExec->MutexObtain(v->gpuLock);
-    if ((int32)(serial - v->gpuWaited) > 0) {
-        v->gpuWaited = serial;
-    }
-    IExec->MutexRelease(v->gpuLock);
+    gpuWaitedUpTo(v, serial);
     return 0;
 }
 
@@ -531,6 +543,7 @@ BOOL vgc_GpuCopy(struct VGC *v, const uint8 *src, uint32 sp, uint8 *dst, uint32 
         return FALSE;
     }
     struct ExecIFace *IExec = v->IExec;
+    presentWait(v); /* 1.17: a GL frame presented into either bitmap (another context) first, as for composites */
     IExec->MutexObtain(v->gpuLock);
     struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
 #ifdef VGC_GPUDELAY
@@ -577,6 +590,7 @@ BOOL vgc_GpuFill(struct VGC *v, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint
     }
     uint32 d0 = (uint32)(dst - v->mem);
     struct ExecIFace *IExec = v->IExec;
+    presentWait(v); /* 1.17: a GL frame presented into the bitmap first (its writes would come after) */
     IExec->MutexObtain(v->gpuLock);
     struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
     putCopy(v, &s, d0, dp, d0, dp, wb, h, op, 1, pattern);

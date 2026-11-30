@@ -79,6 +79,12 @@ BOOL vgc_FreeCardMem(struct BoardInfo *bi, APTR mem) {
 
 /* ---- pixel helpers ---- */
 
+static void damage(const void *mem, uint32 bpr, int32 x, int32 y, uint32 w, uint32 h, uint32 bpp);
+/* 1.17: for slot 50 (composite.c) */
+void vgc_Damage(const void *mem, uint32 bpr, int32 x, int32 y, uint32 w, uint32 h, uint32 bpp) {
+    damage(mem, bpr, x, y, w, h, bpp);
+}
+
 static inline uint32 bppOf(RGBFTYPE f) { return vgc_Bpp(f); }
 
 /* A 2D function changed w x h pixels at x,y of the surface at mem (bytes per row bpr):
@@ -517,23 +523,27 @@ static void DrawLine(struct BoardInfo *bi, struct RenderInfoChip *ri, APTR lp, U
     damage(base, bpr, minX, minY, maxX - minX + 1, maxY - minY + 1, bpp);
 }
 
+/* 1.17: a plane pointer of NULL is all zeros and (PLANEPTR)-1 all ones (Intuition's PlaneOnOff
+   images use both; -1 was read as an address) */
 static uint8 planarPixel(struct BitMap *bm, uint32 x, uint32 y, UBYTE mask) {
     uint32 off = y * bm->BytesPerRow + (x >> 3);
     uint8 bit = 0x80 >> (x & 7), v = 0;
     for (uint32 p = 0; p < bm->Depth && p < 8; p++) {
-        if ((mask & (1 << p)) && bm->Planes[p] && (bm->Planes[p][off] & bit)) {
+        PLANEPTR pl = bm->Planes[p];
+        if ((mask & (1 << p)) && pl && (pl == (PLANEPTR)-1 || (pl[off] & bit))) {
             v |= 1 << p;
         }
     }
     return v;
 }
 
+/* Picasso96 passes (..., MinTerm, Mask) (1.17: the minterm was taken for the mask) */
 static void BlitPlanar2Chunky(struct BoardInfo *bi, struct BitMap *bm, struct RenderInfoChip *ri, WORD x, WORD y,
-                              WORD dx, WORD dy, UWORD w, UWORD h, UBYTE mask, UBYTE layer) {
+                              WORD dx, WORD dy, UWORD w, UWORD h, UBYTE minterm, UBYTE mask) {
     VGC_COUNT(7);
     vgc_GpuWait(g_vgc); /* queued GPU work first (gpu.c) */
     (void)bi;
-    (void)layer;
+    (void)minterm; /* callers use 0xC0 (copy), as for BlitPlanar2Direct */
     if (!bm || !ri || !ri->Memory || !w || !h) {
         return;
     }
@@ -567,6 +577,26 @@ static void BlitPlanar2Direct(struct BoardInfo *bi, struct BitMap *bm, struct Re
     damage(ri->Memory, bpr, dx, dy, (uint32)w, (uint32)h, bpp);
 }
 
+/* 1.17: is task me inside a present of vividus.library? 0 no, 1 the library writes the frame
+   through the host (its WaitBlitter calls need no GPU wait), 2 it blits the picture through
+   graphics.library (library 1.20: it writes with the CPU, so it waits for the GPU's work) */
+int vgc_PresenterKind(struct VGC *v, struct Task *me) {
+    struct VGPUDisplayShare *sh = v->share;
+    if (sh == NULL) {
+        return 0;
+    }
+    if (v->sharePresenters) {
+        for (int i = 0; i < 4; i++) {
+            uint32 p = sh->presenters[i];
+            if ((p & ~1u) == (uint32)me) {
+                return (p & 1) ? 2 : 1;
+            }
+        }
+        return 0;
+    }
+    return sh->presenting == me ? 1 : 0;
+}
+
 /* graphics.library calls this before every CPU access to board memory (drawing, LockBitMap).
    In the direct-access regime (-DVGC_DIRECTACCESS) it is the only sign we get that the
    screen is about to change (graphics.library draws everything itself); in the blitter
@@ -583,16 +613,20 @@ static void WaitBlitter(struct BoardInfo *bi) {
        compositor too; except the task presenting a GL frame: its lock is the library's, which
        then writes the window's own bitmap through the host, and the board's GPU copies (the
        compositor's back buffer onto the screen, application blits) do not write there. Its
-       wait stood behind the host GPU's queue with the GL frame in it: 3.6 ms per frame. */
-    if (v->share == NULL || v->share->presenting != me) {
+       wait stood behind the host GPU's queue with the GL frame in it: 3.6 ms per frame.
+       1.17: a present that blits its picture through graphics.library (kind 2, library 1.20)
+       does write with the CPU: it waits too. */
+    int kind = vgc_PresenterKind(v, me);
+    if (kind != 1) {
         vgc_GpuWait(v);
-    } else {
+    }
+    if (kind) {
         v->presentSeen = vgc_UsNow(); /* GL frames come: 2D stays on the CPU for a while (gpu.c) */
     }
-    if (v->composing == me || (v->composeWrapped && me == v->composeTask)) {
+    if (vgc_IsCompositor(v, me)) {
         return; /* the compositor: the wrapped compose hooks say what it writes (compose.c) */
     }
-    if (v->share == NULL || v->share->presenting == NULL || v->share->presenting != me) {
+    if (kind == 0) {
         v->drawSerial++;
 #if defined(VGC_TIMING) && !defined(VGC_DIRECTACCESS)
         static int told;

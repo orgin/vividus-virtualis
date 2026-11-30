@@ -258,6 +258,12 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
     uint32 mode = (override ? 1 : 0) | (mask ? 2 : 0) | (ignore ? 4 : 0);
     if (vgc_GpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
         cpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)) {
+        /* 1.17: what it wrote goes to the next update, as for the 2D functions (a composite onto
+           the shown screen waited for the once-a-second full update); the compositor's own are
+           announced by its hooks (compose.c) */
+        if (!vgc_IsCompositor(v, g_IExec->FindTask(NULL))) {
+            vgc_Damage(dst, dp, 0, 0, w, h, 4);
+        }
         return COMPERR_Success;
     }
     return COMPERR_SoftwareFallback;

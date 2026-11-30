@@ -141,14 +141,65 @@ static void note(struct VGC *v, struct Wrap *w, const struct Rectangle *b) {
     v->IExec->Permit();
 }
 
+/* 1.17: is task me composing (inside a wrapped compose hook, or compose.task while the shown
+   screen's hook is ours)? Their WaitBlitter calls and composites are announced by the hooks. */
+int vgc_IsCompositor(struct VGC *v, struct Task *me) {
+    if (v->composeWrapped && me == v->composeTask) {
+        return 1;
+    }
+    for (int i = 0; i < MAX_COMPOSERS; i++) {
+        if (v->composers[i] == me) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1.17: every composing task is listed (composing was one task: with two composing at once, the
+   first to finish cleared it while the other still wrote, and the flush task sent a half
+   composed screen); composing is any of them. Returns the slot taken (-1: listed already, or
+   no room). */
+static int composerEnter(struct VGC *v, struct Task *me) {
+    int slot = -1, there = 0;
+    v->IExec->Forbid();
+    for (int i = 0; i < MAX_COMPOSERS; i++) {
+        if (v->composers[i] == me) {
+            there = 1;
+        } else if (v->composers[i] == NULL && slot < 0) {
+            slot = i;
+        }
+    }
+    if (there) {
+        slot = -1;
+    } else if (slot >= 0) {
+        v->composers[slot] = me;
+    }
+    v->composing = me;
+    v->IExec->Permit();
+    return there ? -2 : slot;
+}
+
+static void composerLeave(struct VGC *v, int slot) {
+    if (slot == -2) {
+        return; /* a nested call: the outer one leaves */
+    }
+    v->IExec->Forbid();
+    if (slot >= 0) {
+        v->composers[slot] = NULL;
+    }
+    struct Task *any = NULL;
+    for (int i = 0; i < MAX_COMPOSERS && any == NULL; i++) {
+        any = v->composers[i];
+    }
+    v->composing = any;
+    v->IExec->Permit();
+}
+
 static uint32 composeHook(struct Hook *h, APTR obj, struct LayerComposeMsg *m) {
     struct Wrap *w = h->h_Data;
     struct VGC *v = g_vgc;
     struct Task *me = v->IExec->FindTask(NULL);
-    BOOL outer = v->composing == NULL;
-    if (outer) {
-        v->composing = me; /* its WaitBlitter calls are the compositor's: we learn the area below */
-    }
+    int slot = composerEnter(v, me); /* its WaitBlitter calls are the compositor's: we learn the area below */
     if (m && m->Action == LCM_COMPOSE && v->asyncFlush && v->scanRes) {
         /* 1.11: the compositor is about to write into the screen, and graphics.library takes the
            soft pointer off while it writes near it. An update the board sent before (without
@@ -159,9 +210,7 @@ static uint32 composeHook(struct Hook *h, APTR obj, struct LayerComposeMsg *m) {
         v->IVGPU->Wait(v->session, v->scanRes, 100);
     }
     uint32 rc = IUtility->CallHookPkt(w->orig, obj, m);
-    if (outer && v->composing == me) {
-        v->composing = NULL;
-    }
+    composerLeave(v, slot);
     if (m && (m->Action == LCM_COMPOSE || m->Action == LCM_DAMAGE)) {
         /* LCM_DAMAGE: an area the compositor will compose (compose.task, soon after);
            LCM_COMPOSE: an area composed now. Both are what changes in the screen. */

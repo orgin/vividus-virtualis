@@ -14,7 +14,7 @@
 #include <proto/exec.h>
 
 static const char boardName[] __attribute__((used)) = "VividusBoard";
-static const char boardId[] __attribute__((used)) = "$VER: VividusBoard 1.16 (29.11.2026)\r\n";
+static const char boardId[] __attribute__((used)) = "$VER: VividusBoard 1.17 (30.11.2026)\r\n";
 
 struct Patch {
     struct PCIDevice *pci;

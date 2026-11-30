@@ -178,6 +178,8 @@ static BOOL openLibrary(struct VGC *v) {
     v->shareDirty = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 7);
     /* 1.16: the share ends with our block for status tools (GetFeatures) */
     v->shareInfo = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 16);
+    /* 1.20: every presenting task in the share (and which of them blit through graphics.library) */
+    v->sharePresenters = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 20);
     /* 1.13: updates without waiting for the host's answer (ENV is not readable this early) */
     v->asyncFlush = lib->lib_Version > 1 || lib->lib_Revision >= 13;
 #ifdef VGC_SYNCFLUSH
@@ -264,8 +266,8 @@ void vgc_ShareInfo(struct VGC *v) {
     struct ExecIFace *IExec = v->IExec;
     struct VGPUChipInfo c;
     memset(&c, 0, sizeof(c));
-    c.version = 1;
-    c.revision = 13;
+    c.version = VGC_VERSION;
+    c.revision = VGC_REVISION; /* 1.17: was 13 since 1.13 */
     c.boardMemory = v->memBlob ? VGPU_BOARDMEM_HOST : VGPU_BOARDMEM_RAM;
     c.boardMemoryWhy = v->memBlob ? VGPU_WHY_NONE : v->boardWhy;
     c.boardMemorySize = v->memSize;
@@ -279,6 +281,41 @@ void vgc_ShareInfo(struct VGC *v) {
     IExec->Forbid();
     v->share->chip = c;
     IExec->Permit();
+}
+
+/* 1.17: a board start that failed gives back what it had (it kept the library's session,
+   holding the device, and its memory) */
+static BOOL initFailed(struct VGC *v) {
+    struct ExecIFace *IExec = v->IExec;
+    if (v->IVGPU) {
+        if (v->share) {
+            v->share->driverWaitsPresents = 0;
+        }
+        if (v->session) {
+            v->IVGPU->CloseSession(v->session); /* its context and resources (the shared board memory too) */
+        }
+        IExec->DropInterface((struct Interface *)v->IVGPU);
+    }
+    if (v->vgpuBase) {
+        IExec->CloseLibrary(v->vgpuBase);
+    }
+    if (v->mem && !v->memBlob) {
+        IExec->FreeVec(v->mem);
+    }
+    if (v->gpuLock) {
+        IExec->FreeSysObject(ASOT_MUTEX, v->gpuLock);
+    }
+    if (v->gpuCmd) {
+        IExec->FreeVec(v->gpuCmd);
+    }
+    if (v->allocLock) {
+        IExec->FreeSysObject(ASOT_MUTEX, v->allocLock);
+    }
+    if (v->stateLock) {
+        IExec->FreeSysObject(ASOT_MUTEX, v->stateLock);
+    }
+    IExec->FreeVec(v);
+    return FALSE;
 }
 
 BOOL vgc_InitBoard(struct BoardInfo *bi) {
@@ -295,7 +332,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
     v->allocLock = IExec->AllocSysObjectTags(ASOT_MUTEX, ASOMUTEX_Recursive, FALSE, TAG_DONE);
     v->stateLock = IExec->AllocSysObjectTags(ASOT_MUTEX, ASOMUTEX_Recursive, FALSE, TAG_DONE);
     if (!v->allocLock || !v->stateLock || !openLibrary(v)) {
-        return FALSE;
+        return initFailed(v);
     }
     struct VGPUDisplay *d = IExec->AllocVecTags(sizeof(*d), AVT_Type, MEMF_SHARED, AVT_ClearWithValue, 0, TAG_DONE);
     if (d && v->IVGPU->GetDisplay(v->session, 0, d) == VGPU_OK) {
@@ -321,7 +358,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
     }
     if (v->mem == NULL) {
         IExec->DebugPrintF("[vividus.chip] no board memory\n");
-        return FALSE;
+        return initFailed(v);
     }
     vgc_GpuInit(v); /* sets allocSize; the GPU's 2D on shared board memory */
     vgc_ShareInfo(v);

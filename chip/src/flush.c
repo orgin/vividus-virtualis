@@ -85,8 +85,35 @@ void vgc_WaitVblank(void) {
     IExec->Permit();
     if (slot >= 0) {
         IExec->Wait(mask);
+    } else {
+        /* 1.17: every slot taken (returning at once made such callers spin): wait for the next
+           tick on a timer, a millisecond at a time, at most 100 ms */
+        IExec->FreeSignal(sig);
+        sig = -1;
+        uint32 count = v->vblankCount;
+        struct MsgPort *port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
+        struct TimeRequest *tr = port ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
+                                                                  ASOIOR_ReplyPort, port, TAG_DONE)
+                                      : NULL;
+        if (tr && IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)tr, 0) == 0) {
+            for (int i = 0; i < 100 && v->vblankCount == count && v->flushRunning; i++) {
+                tr->Request.io_Command = TR_ADDREQUEST;
+                tr->Time.Seconds = 0;
+                tr->Time.Microseconds = 1000;
+                IExec->DoIO((struct IORequest *)tr);
+            }
+            IExec->CloseDevice((struct IORequest *)tr);
+        }
+        if (tr) {
+            IExec->FreeSysObject(ASOT_IOREQUEST, tr);
+        }
+        if (port) {
+            IExec->FreeSysObject(ASOT_PORT, port);
+        }
     }
-    IExec->FreeSignal(sig);
+    if (sig >= 0) {
+        IExec->FreeSignal(sig);
+    }
 }
 
 static void vblank(struct VGC *v) {
@@ -143,18 +170,22 @@ static BOOL buildScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 f
     p.arraySize = 1;
     uint8 *mem;
     uint32 size;
+    /* 1.17: a larger shadow replaces the old one only once the new scanout shows: the old
+       scanout's resource still has the old shadow as its backing (it was freed first) */
+    uint8 *oldShadow = NULL;
+    uint32 oldShadowSize = 0;
     if (format == RGBFB_CLUT) {
         uint32 need = w * h * 4;
         if (v->shadowSize < need) {
-            if (v->shadow) {
-                IExec->FreeVec(v->shadow);
-            }
-            v->shadow = IExec->AllocVecTags(need, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
+            uint8 *ns = IExec->AllocVecTags(need, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
                                             AVT_Alignment, 4096, AVT_ClearWithValue, 0, TAG_DONE);
-            v->shadowSize = v->shadow ? need : 0;
-        }
-        if (v->shadow == NULL) {
-            return FALSE;
+            if (ns == NULL) {
+                return FALSE;
+            }
+            oldShadow = v->shadow;
+            oldShadowSize = v->shadowSize;
+            v->shadow = ns;
+            v->shadowSize = need;
         }
         p.format = VIRGL_FORMAT_B8G8R8X8_UNORM;
         mem = v->shadow;
@@ -181,6 +212,11 @@ static BOOL buildScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 f
     int32 rc = v->IVGPU->CreateResourceOn(v->session, v->ctx, &p, mem, size, &handle);
     if (rc != VGPU_OK) {
         IExec->DebugPrintF("[vividus.chip] scanout %ldx%ld format %ld: error %ld\n", w, h, format, rc);
+        if (oldShadow || oldShadowSize) { /* the old scanout stays, with its shadow */
+            IExec->FreeVec(v->shadow);
+            v->shadow = oldShadow;
+            v->shadowSize = oldShadowSize;
+        }
         return FALSE;
     }
     /* the host's texture starts empty: filled before it is shown (else black until the next
@@ -199,10 +235,18 @@ static BOOL buildScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 f
     if (rc != VGPU_OK) {
         IExec->DebugPrintF("[vividus.chip] set scanout: error %ld\n", rc);
         v->IVGPU->DestroyResource(v->session, handle);
+        if (oldShadow || oldShadowSize) {
+            IExec->FreeVec(v->shadow);
+            v->shadow = oldShadow;
+            v->shadowSize = oldShadowSize;
+        }
         return FALSE;
     }
     v->IVGPU->FlushResource(v->session, handle, &box);
     dropScanout(v);
+    if (oldShadow) {
+        IExec->FreeVec(oldShadow); /* no scanout uses it now */
+    }
     v->scanRes = handle;
     v->scanMem = mem;
     v->scanSrc = src;

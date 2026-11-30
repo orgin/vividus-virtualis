@@ -132,6 +132,11 @@ struct VGPUDisplayShare {
     volatile uint32 driverWaitsPresents;
     /* 1.16: written by the driver (only with library 1.16 or newer: older shares end above) */
     struct VGPUChipInfo chip;
+    /* 1.20: every task inside a present (presenting holds one of them, for older drivers), as
+       (uint32)task, with bit 0 set when the task blits the picture through graphics.library: its
+       WaitBlitter calls are not drawing to upload, but must still wait for the driver's own GPU
+       work; 0: free slot. Written under Forbid by the library. */
+    volatile uint32 presenters[4];
 };
 
 /* 1.16: GetFeatures(): what the library uses on this system and why not where something is
@@ -177,7 +182,7 @@ struct VGPUStatus {
     uint32 hostErrors;
     uint32 lastHostError;   /* response type of the last error */
     uint64 lastFence, doneFence;
-    uint32 leftoversRemoved; /* contexts + resources of an earlier session removed at takeover */
+    uint32 leftoversRemoved; /* resources of an earlier session removed at takeover (before 1.20 also 64 for the contexts) */
     uint32 irqNumber;
 };
 

@@ -27,6 +27,9 @@
 
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
+#define VGC_VERSION 1
+#define VGC_REVISION 17
+#define VGC_DATE "30.11.2026"
 
 /* virgl formats and binds (virgl_hw.h) */
 #define VIRGL_FORMAT_B8G8R8X8_UNORM 2
@@ -44,7 +47,8 @@
 #define BOARD_MEM_SIZE (64 * 1024 * 1024)
 #define BOARD_SHARED_MAX (256 * 1024 * 1024) /* board memory in the host-visible region: at most */
 #define MAX_ALLOCS 512 /* OS4 holds about 120 AllocCardMem blocks during Workbench start */
-#define MAX_WAITERS 8
+#define MAX_WAITERS 32 /* 1.17: was 8 (a ninth WaitVerticalSync returned at once); more wait on a timer */
+#define MAX_COMPOSERS 4
 #define VGC_OFFGRACE (500 * 1000) /* us: the display off this long loses its picture (flush.c) */
 
 struct Alloc {
@@ -153,7 +157,9 @@ struct VGC {
     uint32 composeSkips, afterCompose, holdSkips, presentSkips; /* VGC_FLUSHSTATS: why a tick sent nothing */
     uint32 composeBusySkips;                                     /* VGC_FLUSHSTATS: compose.task interrupted (1.16) */
     int composeHooks;           /* wrap the compositor's hooks (compose.c) */
-    struct Task *volatile composing; /* the task inside a wrapped compose hook: its WaitBlitter calls do not count */
+    struct Task *volatile composing; /* a task inside a wrapped compose hook (NULL: none): their WaitBlitter calls do not count */
+    struct Task *volatile composers[MAX_COMPOSERS]; /* 1.17: every task inside one (two composed at once) */
+    int sharePresenters;        /* library 1.20: share->presenters lists every presenting task */
     WORD composeDirty[4];       /* what the compositor wrote since the flush task last looked (scanout coordinates) */
     WORD composeAgain[4];       /* flush task: the last compositor area, shown once more */
     WORD drawDirty[4];          /* what the 2D functions changed on the visible screen (blitter regime) */
@@ -207,6 +213,9 @@ extern uint32 g_calls[24];
 #endif
 
 void vgc_ComposeScan(struct VGC *v);
+int vgc_IsCompositor(struct VGC *v, struct Task *me);
+int vgc_PresenterKind(struct VGC *v, struct Task *me);
+void vgc_Damage(const void *mem, uint32 bpr, int32 x, int32 y, uint32 w, uint32 h, uint32 bpp);
 void vgc_ComposeScanLater(struct VGC *v);
 int vgc_ComposeScanFailed(void);
 #define GPU_CMD_WORDS 1024
