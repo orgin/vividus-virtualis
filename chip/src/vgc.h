@@ -28,8 +28,8 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 17
-#define VGC_DATE "30.11.2026"
+#define VGC_REVISION 20
+#define VGC_DATE "1.12.2026"
 
 /* virgl formats and binds (virgl_hw.h) */
 #define VIRGL_FORMAT_B8G8R8X8_UNORM 2
@@ -80,6 +80,10 @@ struct VGC {
     uint32 gpuMin;                  /* bytes per copy from which the GPU does it */
     uint32 gpuCopies, gpuFills, gpuComps, cpuComps; /* cpuComps: 1.13, composite.c's CPU blends */
     int compOn;                  /* slot 50 on the GPU (composite.c) */
+    int h2dOn;                   /* host 2D through Celeritas (host2d.c) */
+    uint32 h2dOps, h2dRefused;
+    int shareHost2D;             /* 1.19, library 1.21: share->host2D and its counters exist */
+    int shareRefresh;            /* 1.20, library 1.22: share->refreshUs exists */
     uint32 boardWhy, gpuWhy, compWhy; /* 1.12: why board memory is in RAM, GPU 2D / compositing off (VGPU_WHY_*) */
     int shareInfo;               /* library 1.16: share->chip exists (vgc_ShareInfo) */
     uint32 compMin;              /* bytes per composite from which the GPU does it */
@@ -212,6 +216,19 @@ extern uint32 g_calls[24];
 #define VGC_COUNT(i) ((void)0)
 #endif
 
+/* -DVGC_OPSTATS (host 2D plan, phase 0): every 2D function's calls by size and their time */
+#ifdef VGC_OPSTATS
+enum { OPS_FILL, OPS_INVERT, OPS_BLIT, OPS_BLITNM, OPS_TEMPLATE, OPS_PATTERN, OPS_LINE, OPS_P2C, OPS_P2D, OPS_COMP,
+       OPS_KINDS };
+static inline uint32 vgc_Tb(void) {
+    uint32 t;
+    __asm__ volatile("mftb %0" : "=r"(t));
+    return t;
+}
+void vgc_OpStat(int kind, uint32 bytes, uint32 tb0);
+void vgc_OpStatsTick(void);
+#endif
+
 void vgc_ComposeScan(struct VGC *v);
 int vgc_IsCompositor(struct VGC *v, struct Task *me);
 int vgc_PresenterKind(struct VGC *v, struct Task *me);
@@ -220,6 +237,20 @@ void vgc_ComposeScanLater(struct VGC *v);
 int vgc_ComposeScanFailed(void);
 #define GPU_CMD_WORDS 1024
 void vgc_GpuInit(struct VGC *v);
+/* host2d.c: 2D by the host CPU through Celeritas's accelerator device; FALSE: not done */
+void vgc_H2DInit(struct VGC *v);
+BOOL vgc_H2DFill(uint8 *p, uint32 bpr, uint32 w, uint32 h, uint32 bpp, uint32 color);
+BOOL vgc_H2DInvert(uint8 *p, uint32 bpr, uint32 w, uint32 h, uint32 bpp);
+BOOL vgc_H2DCopy(const uint8 *s, uint32 sb, uint8 *d, uint32 db, uint32 w, uint32 h, uint32 bpp, uint32 op,
+                 uint32 flags);
+BOOL vgc_H2DTemplate(uint8 *p, uint32 bpr, const uint8 *t, int32 tbpr, uint32 xo, uint32 dm, uint32 fg, uint32 bg,
+                     uint32 w, uint32 h, uint32 bpp);
+BOOL vgc_H2DPattern(uint8 *p, uint32 bpr, const uint16 *pat, uint32 rows, uint32 xo, uint32 yo, uint32 dm, uint32 fg,
+                    uint32 bg, uint32 w, uint32 h, uint32 bpp);
+struct ChipLine;
+BOOL vgc_H2DLine(uint8 *base, uint32 bpr, const struct ChipLine *l, uint32 bpp, int32 *box);
+BOOL vgc_H2DComposite(uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp, uint32 w,
+                      uint32 h, uint32 mode, uint32 a8);
 void vgc_ShareInfo(struct VGC *v);
 void vgc_GpuWait(struct VGC *v);
 void vgc_GpuWaitBoard(struct VGC *v);

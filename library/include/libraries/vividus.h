@@ -137,6 +137,15 @@ struct VGPUDisplayShare {
        WaitBlitter calls are not drawing to upload, but must still wait for the driver's own GPU
        work; 0: free slot. Written under Forbid by the library. */
     volatile uint32 presenters[4];
+    /* 1.21: written by the driver (only with library 1.21 or newer: older shares end above):
+       host2D 1 while its 2D functions and window blends are drawn by the host CPU (vividus.chip
+       1.19 on Celeritas with its accelerator device, "host 2D"), and the requests it sent there
+       since start-up: done, and refused (those were drawn by the AmigaOS CPU) */
+    volatile uint32 host2D, host2DOps, host2DRefused;
+    /* 1.22: written by the driver (only with library 1.22 or newer): how often it sends its
+       screen to the host, in microseconds a picture (0: not known). The library makes the
+       compositor's copies of GL windows at most about that often. */
+    volatile uint32 refreshUs;
 };
 
 /* 1.16: GetFeatures(): what the library uses on this system and why not where something is
@@ -167,7 +176,14 @@ struct VGPUFeatures {
     uint32 presentsRefused;     /* VGPU_ERR_FORMAT (the caller converts them) */
     uint32 hostErrors;
     struct VGPUChipInfo chip;   /* chip.version 0: no vividus.chip 1.12 or newer */
+    /* 1.21 (filled only when structSize covers them; 1.16-1.20 sized callers still work):
+       host2D 1: vividus.chip's copies, fills and window blends are drawn by the host CPU
+       (Celeritas host 2D); only its large blends while GL frames are presented stay on the host
+       GPU (chip.gpuComposite). Its requests there since start-up: done, and refused (drawn by the
+       AmigaOS CPU instead). */
+    uint32 host2D, host2DOps, host2DRefused;
 };
+#define VGPU_FEATURES_SIZE_116 __builtin_offsetof(struct VGPUFeatures, host2D) /* 1.16-1.20 callers */
 
 /* GetStatus(): for tests and tools */
 struct VGPUStatus {

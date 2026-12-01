@@ -97,6 +97,9 @@ static void SetGC(struct BoardInfo *bi, struct ModeInfo *mi, BOOL border) {
         hz = 240;
     }
     v->refreshUs = 1000000 / hz;
+    if (v->shareRefresh) {
+        v->share->refreshUs = v->refreshUs; /* 1.20: for the library's composes of GL windows */
+    }
     unlockState();
     vgc_Signal();
 }

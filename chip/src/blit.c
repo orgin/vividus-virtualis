@@ -13,6 +13,7 @@
  */
 #include "vgc.h"
 #include <proto/exec.h>
+#include "celeritas_accel.h"
 
 extern struct ExecIFace *g_IExec;
 
@@ -199,7 +200,7 @@ static void FillRect(struct BoardInfo *bi, struct RenderInfoChip *ri, WORD x, WO
     }
     uint32 bpp = bppOf(format), bpr = ri->BytesPerRow;
     uint8 *p = (uint8 *)ri->Memory + (uint32)y * bpr + (uint32)x * bpp;
-    if (vgc_GpuFill(g_vgc, p, bpr, (uint32)w * bpp, h, bpp, color, 0xC)) {
+    if (vgc_GpuFill(g_vgc, p, bpr, (uint32)w * bpp, h, bpp, color, 0xC) || vgc_H2DFill(p, bpr, w, h, bpp, color)) {
         damage(ri->Memory, bpr, x, y, w, h, bpp);
         return;
     }
@@ -220,7 +221,7 @@ static void InvertRect(struct BoardInfo *bi, struct RenderInfoChip *ri, WORD x, 
     }
     uint32 bpp = bppOf(format), bpr = ri->BytesPerRow, n = (uint32)w * bpp;
     uint8 *p = (uint8 *)ri->Memory + (uint32)y * bpr + (uint32)x * bpp;
-    if (vgc_GpuFill(g_vgc, p, bpr, n, h, bpp, 0, 0x5)) { /* op 0x5: ~D */
+    if (vgc_GpuFill(g_vgc, p, bpr, n, h, bpp, 0, 0x5) /* op 0x5: ~D */ || vgc_H2DInvert(p, bpr, w, h, bpp)) {
         damage(ri->Memory, bpr, x, y, w, h, bpp);
         return;
     }
@@ -328,12 +329,16 @@ static void BlitRect(struct BoardInfo *bi, struct RenderInfoChip *ri, WORD x, WO
     uint32 bpp = bppOf(ri->RGBFormat), bpr = ri->BytesPerRow;
     if (!vgc_GpuCopy(g_vgc, (uint8 *)ri->Memory + (uint32)y * bpr + (uint32)x * bpp, bpr,
                      (uint8 *)ri->Memory + (uint32)dy * bpr + (uint32)dx * bpp, bpr, (uint32)w * bpp, h, 0xC)) {
-        vgc_GpuWait(g_vgc);
+        if (!vgc_H2DCopy((uint8 *)ri->Memory + (uint32)y * bpr + (uint32)x * bpp, bpr,
+                         (uint8 *)ri->Memory + (uint32)dy * bpr + (uint32)dx * bpp, bpr, w, h, bpp, 0xC,
+                         CA_F_SAME | (dy > y ? CA_F_UP : 0))) {
+            vgc_GpuWait(g_vgc);
 #if defined(VGC_HOSTCOPY) && !defined(VGC_DIRECTACCESS)
-        if (!hostCopy((uint8 *)ri->Memory + (uint32)y * bpr + (uint32)x * bpp, bpr,
-                      (uint8 *)ri->Memory + (uint32)dy * bpr + (uint32)dx * bpp, bpr, w, h, bpp))
+            if (!hostCopy((uint8 *)ri->Memory + (uint32)y * bpr + (uint32)x * bpp, bpr,
+                          (uint8 *)ri->Memory + (uint32)dy * bpr + (uint32)dx * bpp, bpr, w, h, bpp))
 #endif
-            copyRect(ri->Memory, bpr, ri->Memory, bpr, x, y, dx, dy, w, h, bpp);
+                copyRect(ri->Memory, bpr, ri->Memory, bpr, x, y, dx, dy, w, h, bpp);
+        }
     }
     damage(ri->Memory, bpr, dx, dy, w, h, bpp);
 }
@@ -362,6 +367,15 @@ static void BlitRectNoMaskComplete(struct BoardInfo *bi, struct RenderInfoChip *
                                  (uint8 *)dst->Memory + (uint32)dy * db + (uint32)dx * bpp, db, n, h, op)) {
         damage(dst->Memory, db, dx, dy, w, h, bpp);
         return;
+    }
+    if (op != 0xA) {
+        int same = src->Memory == dst->Memory;
+        uint32 f = (same ? CA_F_SAME : 0) | (same && dy > y ? CA_F_UP : 0) | (same && dy == y && dx > x ? CA_F_BACK : 0);
+        if (vgc_H2DCopy((uint8 *)src->Memory + (uint32)y * sb + (uint32)x * bpp, sb,
+                        (uint8 *)dst->Memory + (uint32)dy * db + (uint32)dx * bpp, db, w, h, bpp, op, f)) {
+            damage(dst->Memory, db, dx, dy, w, h, bpp);
+            return;
+        }
     }
     vgc_GpuWait(g_vgc);
     if (op == 0xC) {
@@ -407,6 +421,10 @@ static void BlitTemplate(struct BoardInfo *bi, struct RenderInfoChip *ri, struct
     uint32 bpp = bppOf(format), bpr = ri->BytesPerRow;
     uint8 dm = t->DrawMode;
     uint8 *row = (uint8 *)ri->Memory + (uint32)y * bpr + (uint32)x * bpp;
+    if (vgc_H2DTemplate(row, bpr, t->Memory, t->BytesPerRow, t->XOffset, dm, t->FgPen, t->BgPen, w, h, bpp)) {
+        damage(ri->Memory, bpr, x, y, w, h, bpp);
+        return;
+    }
     const uint8 *src = t->Memory;
     for (UWORD r = 0; r < h; r++, row += bpr, src += t->BytesPerRow) {
         uint8 *p = row;
@@ -444,6 +462,10 @@ static void BlitPattern(struct BoardInfo *bi, struct RenderInfoChip *ri, struct 
     uint8 dm = pt->DrawMode;
     const uint16 *pat = pt->Memory;
     uint8 *row = (uint8 *)ri->Memory + (uint32)y * bpr + (uint32)x * bpp;
+    if (vgc_H2DPattern(row, bpr, pat, rows, pt->XOffset, pt->YOffset, dm, pt->FgPen, pt->BgPen, w, h, bpp)) {
+        damage(ri->Memory, bpr, x, y, w, h, bpp);
+        return;
+    }
     for (UWORD r = 0; r < h; r++, row += bpr) {
         uint16 bits = pat[(pt->YOffset + r) & (rows - 1)];
         uint8 *p = row;
@@ -478,6 +500,11 @@ static void DrawLine(struct BoardInfo *bi, struct RenderInfoChip *ri, APTR lp, U
     }
     uint32 bpp = bppOf(format), bpr = ri->BytesPerRow;
     uint8 *base = ri->Memory;
+    int32 hbox[4];
+    if (vgc_H2DLine(base, bpr, l, bpp, hbox)) {
+        damage(base, bpr, hbox[0], hbox[1], hbox[2] - hbox[0] + 1, hbox[3] - hbox[1] + 1, bpp);
+        return;
+    }
     /* As graphics.library draws lines itself (checked pixel by pixel, tools/gfxtest lines):
        Length + 1 pixels (the end point too), the minor step at err >= 0 (ties round up),
        and the pattern from bit PatternShift down (the RastPort's linpatcnt, 15 at a new
@@ -638,6 +665,142 @@ static void WaitBlitter(struct BoardInfo *bi) {
 #endif
     }
 }
+
+#ifdef VGC_OPSTATS
+/* phase 0 of the host 2D plan: calls by kind and size (bytes written), emulated-CPU time per
+   kind (timebase ticks; converted with the microseconds of the same interval), printed every 5 s
+   by the flush task */
+#define OPS_BUCKETS 8 /* <64, <256, <1K, <4K, <16K, <64K, <256K, more */
+static struct {
+    uint32 n[OPS_KINDS][OPS_BUCKETS];
+    uint64 bytes[OPS_KINDS], ticks[OPS_KINDS], ticksB[OPS_KINDS][OPS_BUCKETS];
+} ops;
+static uint32 opsTb0;
+static uint64 opsUs0;
+static const char *const opsName[OPS_KINDS] = {"FillRect", "InvertRect", "BlitRect", "BlitRectNM", "BlitTemplate",
+                                               "BlitPattern", "DrawLine", "Planar2Chunky", "Planar2Direct", "Composite"};
+
+void vgc_OpStat(int kind, uint32 bytes, uint32 tb0) {
+    uint32 t = vgc_Tb() - tb0, b = 0;
+    for (uint32 lim = 64; b < OPS_BUCKETS - 1 && bytes >= lim; b++, lim <<= 2) {
+    }
+    ops.n[kind][b]++;
+    ops.bytes[kind] += bytes;
+    ops.ticks[kind] += t;
+    ops.ticksB[kind][b] += t;
+}
+
+void vgc_OpStatsTick(void) {
+    uint64 now = vgc_UsNow();
+    uint32 tb = vgc_Tb();
+    if (opsUs0 == 0) {
+        opsUs0 = now, opsTb0 = tb;
+        return;
+    }
+    if (now - opsUs0 < 5000000) {
+        return;
+    }
+    uint64 us = now - opsUs0;
+    uint32 ticks = tb - opsTb0;
+    struct ExecIFace *IExec = g_IExec;
+    IExec->DebugPrintF("[ops] %lu us, %lu ticks\n", (uint32)us, ticks);
+    for (int k = 0; k < OPS_KINDS; k++) {
+        uint32 total = 0;
+        for (int b = 0; b < OPS_BUCKETS; b++) {
+            total += ops.n[k][b];
+        }
+        if (total == 0) {
+            continue;
+        }
+        uint32 kus = (uint32)(ops.ticks[k] * us / ticks);
+        IExec->DebugPrintF("[ops] %-13s n %6lu bytes %9lu us %8lu | %lu %lu %lu %lu %lu %lu %lu %lu\n", opsName[k], total,
+                           (uint32)ops.bytes[k], kus, ops.n[k][0], ops.n[k][1], ops.n[k][2], ops.n[k][3], ops.n[k][4],
+                           ops.n[k][5], ops.n[k][6], ops.n[k][7]);
+        IExec->DebugPrintF("[ops] %-13s us/bucket       %lu %lu %lu %lu %lu %lu %lu %lu\n", opsName[k],
+                           (uint32)(ops.ticksB[k][0] * us / ticks), (uint32)(ops.ticksB[k][1] * us / ticks),
+                           (uint32)(ops.ticksB[k][2] * us / ticks), (uint32)(ops.ticksB[k][3] * us / ticks),
+                           (uint32)(ops.ticksB[k][4] * us / ticks), (uint32)(ops.ticksB[k][5] * us / ticks),
+                           (uint32)(ops.ticksB[k][6] * us / ticks), (uint32)(ops.ticksB[k][7] * us / ticks));
+    }
+    {
+        extern uint64 g_h2dTicks;
+        extern uint32 g_h2dCalls, g_h2dRefusedOps[8];
+        IExec->DebugPrintF("[ops] host2d calls %lu us %lu refused fill %lu inv %lu copy %lu tmpl %lu pat %lu line %lu comp %lu\n",
+                           g_h2dCalls, (uint32)(g_h2dTicks * us / ticks), g_h2dRefusedOps[1], g_h2dRefusedOps[2],
+                           g_h2dRefusedOps[3], g_h2dRefusedOps[4], g_h2dRefusedOps[5], g_h2dRefusedOps[6],
+                           g_h2dRefusedOps[7]);
+        g_h2dTicks = 0, g_h2dCalls = 0;
+        memset(g_h2dRefusedOps, 0, sizeof(g_h2dRefusedOps));
+    }
+    memset(&ops, 0, sizeof(ops));
+    opsUs0 = now, opsTb0 = tb;
+}
+
+static void sFillRect(struct BoardInfo *bi, struct RenderInfoChip *ri, WORD x, WORD y, UWORD w, UWORD h, ULONG color,
+                      UBYTE mask, RGBFTYPE format) {
+    uint32 t0 = vgc_Tb();
+    FillRect(bi, ri, x, y, w, h, color, mask, format);
+    vgc_OpStat(OPS_FILL, (uint32)w * h * bppOf(format), t0);
+}
+static void sInvertRect(struct BoardInfo *bi, struct RenderInfoChip *ri, WORD x, WORD y, UWORD w, UWORD h, UBYTE mask,
+                        RGBFTYPE format) {
+    uint32 t0 = vgc_Tb();
+    InvertRect(bi, ri, x, y, w, h, mask, format);
+    vgc_OpStat(OPS_INVERT, (uint32)w * h * bppOf(format), t0);
+}
+static void sBlitRect(struct BoardInfo *bi, struct RenderInfoChip *ri, WORD x, WORD y, WORD dx, WORD dy, UWORD w,
+                      UWORD h, UBYTE mask) {
+    uint32 t0 = vgc_Tb();
+    BlitRect(bi, ri, x, y, dx, dy, w, h, mask);
+    vgc_OpStat(OPS_BLIT, ri ? (uint32)w * h * bppOf(ri->RGBFormat) : 0, t0);
+}
+static void sBlitRectNoMaskComplete(struct BoardInfo *bi, struct RenderInfoChip *src, struct RenderInfoChip *dst,
+                                    WORD x, WORD y, WORD dx, WORD dy, UWORD w, UWORD h, UBYTE opcode,
+                                    RGBFTYPE format) {
+    uint32 t0 = vgc_Tb();
+    BlitRectNoMaskComplete(bi, src, dst, x, y, dx, dy, w, h, opcode, format);
+    vgc_OpStat(OPS_BLITNM, (uint32)w * h * bppOf(format), t0);
+}
+static void sBlitTemplate(struct BoardInfo *bi, struct RenderInfoChip *ri, struct ChipTemplate *t, WORD x, WORD y,
+                          UWORD w, UWORD h, UBYTE mask, RGBFTYPE format) {
+    uint32 t0 = vgc_Tb();
+    BlitTemplate(bi, ri, t, x, y, w, h, mask, format);
+    vgc_OpStat(OPS_TEMPLATE, (uint32)w * h * bppOf(format), t0);
+}
+static void sBlitPattern(struct BoardInfo *bi, struct RenderInfoChip *ri, struct ChipPattern *pt, WORD x, WORD y,
+                         UWORD w, UWORD h, UBYTE mask, RGBFTYPE format) {
+    uint32 t0 = vgc_Tb();
+    BlitPattern(bi, ri, pt, x, y, w, h, mask, format);
+    vgc_OpStat(OPS_PATTERN, (uint32)w * h * bppOf(format), t0);
+}
+static void sDrawLine(struct BoardInfo *bi, struct RenderInfoChip *ri, APTR lp, UBYTE mask, RGBFTYPE format) {
+    uint32 t0 = vgc_Tb();
+    DrawLine(bi, ri, lp, mask, format);
+    vgc_OpStat(OPS_LINE, lp ? (((struct ChipLine *)lp)->Length + 1) * bppOf(format) : 0, t0);
+}
+static void sBlitPlanar2Chunky(struct BoardInfo *bi, struct BitMap *bm, struct RenderInfoChip *ri, WORD x, WORD y,
+                               WORD dx, WORD dy, UWORD w, UWORD h, UBYTE minterm, UBYTE mask) {
+    uint32 t0 = vgc_Tb();
+    BlitPlanar2Chunky(bi, bm, ri, x, y, dx, dy, w, h, minterm, mask);
+    vgc_OpStat(OPS_P2C, (uint32)w * h, t0);
+}
+static void sBlitPlanar2Direct(struct BoardInfo *bi, struct BitMap *bm, struct RenderInfoChip *ri,
+                               struct ColorIndexMapping *cim, WORD x, WORD y, WORD dx, WORD dy, WORD w, WORD h,
+                               UBYTE minterm, UBYTE mask) {
+    uint32 t0 = vgc_Tb();
+    BlitPlanar2Direct(bi, bm, ri, cim, x, y, dx, dy, w, h, minterm, mask);
+    vgc_OpStat(OPS_P2D, ri && w > 0 && h > 0 ? (uint32)w * h * bppOf(ri->RGBFormat) : 0, t0);
+}
+#define FillRect sFillRect
+#define InvertRect sInvertRect
+#define BlitRect sBlitRect
+#define BlitRectNoMaskComplete sBlitRectNoMaskComplete
+#define BlitTemplate sBlitTemplate
+#define BlitPattern sBlitPattern
+#define DrawLine sDrawLine
+#define BlitPlanar2Chunky sBlitPlanar2Chunky
+#define BlitPlanar2Direct sBlitPlanar2Direct
+#endif
 
 void vgc_SetBlitFunctions(struct BoardInfo *bi) {
     APTR *f = bi->Functions;

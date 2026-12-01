@@ -180,6 +180,10 @@ static BOOL openLibrary(struct VGC *v) {
     v->shareInfo = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 16);
     /* 1.20: every presenting task in the share (and which of them blit through graphics.library) */
     v->sharePresenters = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 20);
+    /* 1.19: host 2D's state and counters in the share (status tools: GetFeatures) */
+    v->shareHost2D = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 21);
+    /* 1.20: the time per picture sent to the host (the library paces GL windows' composes by it) */
+    v->shareRefresh = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 22);
     /* 1.13: updates without waiting for the host's answer (ENV is not readable this early) */
     v->asyncFlush = lib->lib_Version > 1 || lib->lib_Revision >= 13;
 #ifdef VGC_SYNCFLUSH
@@ -280,6 +284,14 @@ void vgc_ShareInfo(struct VGC *v) {
     c.composeHooksWhy = c.composeHooks ? VGPU_WHY_NONE : VGPU_WHY_NOTASK;
     IExec->Forbid();
     v->share->chip = c;
+    if (v->shareHost2D) {
+        v->share->host2D = v->h2dOn != 0; /* 1.19 (host2d.c, called before) */
+        v->share->host2DOps = v->h2dOps;
+        v->share->host2DRefused = v->h2dRefused;
+    }
+    if (v->shareRefresh) {
+        v->share->refreshUs = v->refreshUs;
+    }
     IExec->Permit();
 }
 
@@ -361,6 +373,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
         return initFailed(v);
     }
     vgc_GpuInit(v); /* sets allocSize; the GPU's 2D on shared board memory */
+    vgc_H2DInit(v); /* Celeritas: 2D by the host CPU instead (host2d.c) */
     vgc_ShareInfo(v);
     g_vgc = v;
 

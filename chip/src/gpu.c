@@ -519,6 +519,11 @@ static BOOL wanted(struct VGC *v, uint32 bytes) {
     if (v == NULL || !v->gpuOn) {
         return FALSE;
     }
+    if (v->h2dOn) {
+        /* host 2D (Celeritas) does copies and fills; only while GPU work is queued (a composite
+           during GL presents) they follow it there instead of waiting for it */
+        return gpuBusy(v);
+    }
     if (bytes >= v->gpuMin && (v->presentSeen == 0 || vgc_UsNow() - v->presentSeen > 250000)) {
         return TRUE;
     }
@@ -625,6 +630,9 @@ BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, ui
     int presenting = v->presentSeen != 0 && vgc_UsNow() - v->presentSeen <= 250000;
     if (bytes < (presenting ? VGC_COMPGLMIN : v->compMin) && !gpuBusy(v)) {
         return FALSE;
+    }
+    if (v->h2dOn && (!presenting || bytes < VGC_COMPGLMIN)) {
+        return FALSE; /* host 2D (Celeritas), except large ones while GL frames come (host2d.c) */
     }
     const uint8 *lo = v->mem, *hi = v->mem + v->allocSize;
     const uint8 *sEnd = src + (h - 1) * sp + w * 4, *dEnd = dst + (h - 1) * dp + w * 4;

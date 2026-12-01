@@ -32,7 +32,8 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe 1.0 (27.11.2026)\0";
+#define PROBE_VERSION "1.1"
+static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe " PROBE_VERSION " (1.12.2026)\0";
 
 struct GraphicsIFace *IGraphics;
 struct IntuitionIFace *IIntuition;
@@ -268,7 +269,7 @@ int main(void) {
     memset(&chip, 0, sizeof(chip));
     memset(&mesa, 0, sizeof(mesa));
 
-    printf("Vividus status (vividusprobe 1.0)\n");
+    printf("Vividus status (vividusprobe " PROBE_VERSION ")\n");
     struct Library *gfxBase = IExec->OpenLibrary("graphics.library", 54);
     struct Library *intuiBase = IExec->OpenLibrary("intuition.library", 51);
     IGraphics = gfxBase ? (struct GraphicsIFace *)IExec->GetInterface(gfxBase, "main", 1, NULL) : NULL;
@@ -420,12 +421,19 @@ int main(void) {
             line("Board memory:", "In RAM, %lu MB (%s)", (unsigned long)(f.chip.boardMemorySize >> 20),
                  why(f.chip.boardMemoryWhy));
         }
-        if (f.chip.gpu2D) {
+        if (f.host2D) {
+            /* 1.1: vividus.chip 1.19 on Celeritas (vividus.library 1.21 reports it) */
+            line("2D copies, fills:", "Via host CPU (Celeritas host 2D), %lu done, %lu refused",
+                 (unsigned long)f.host2DOps, (unsigned long)f.host2DRefused);
+        } else if (f.chip.gpu2D) {
             line("2D copies, fills:", "Via host GPU");
         } else {
             line("2D copies, fills:", "Via CPU (%s)", why(f.chip.gpu2DWhy));
         }
-        if (f.chip.gpuComposite) {
+        if (f.host2D) {
+            line("Window effects:", "Via host CPU (Celeritas host 2D)%s",
+                 f.chip.gpuComposite ? ", large ones during GL frames via host GPU" : "");
+        } else if (f.chip.gpuComposite) {
             line("Window effects:", "Via host GPU");
         } else {
             line("Window effects:", "Via CPU (%s)", why(f.chip.gpuCompositeWhy));

@@ -14,7 +14,10 @@ they went; host errors; and the `ENV:Vividus/` variables that are set.
 
 It works with any mix of installed parts. Each library is looked for before use, and a
 method is only called when the library's version has it (`GetFeatures` needs vividus.library
-1.16, the display driver's lines vividus.chip 1.12). mesa.library is never opened: its version
+1.16, the display driver's lines vividus.chip 1.12). On Celeritas with its accelerator device,
+vividus.chip 1.19 has the host CPU draw its 2D (host 2D); with vividus.library 1.21 the 2D and
+window-effect lines then say "Via host CPU (Celeritas host 2D)", with the requests done and
+refused since start-up. mesa.library is never opened: its version
 comes from the library list or from its file. With vividus.library it opens one session (which
 starts the virtio-gpu if nothing has yet) to read the host's GPU name, and closes it again.
 

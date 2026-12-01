@@ -712,6 +712,9 @@ static void flushTask(void) {
             }
 #endif
             vblank(v);
+#ifdef VGC_OPSTATS
+            vgc_OpStatsTick();
+#endif
             if (ticks % (v->refreshUs ? 1000000 / v->refreshUs : 60) == 1 || v->panMem != v->composePan) {
                 v->composePan = v->panMem;
                 vgc_ComposeScanLater(v); /* new composited screens: their compose hooks get wrapped */
