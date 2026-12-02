@@ -90,13 +90,12 @@ static void SetGC(struct BoardInfo *bi, struct ModeInfo *mi, BOOL border) {
     v->modeH = mi->Height;
     v->modeDepth = mi->Depth;
     uint32 total = (uint32)mi->HorTotal * mi->VerTotal;
-    uint32 hz = total && mi->PixelClock ? mi->PixelClock / total : 60;
-    if (hz < 30) {
-        hz = 30;
-    } else if (hz > 240) {
-        hz = 240;
-    }
-    v->refreshUs = 1000000 / hz;
+    /* 1.21: the host screen's rate when known (the board's tick: its updates to the host and the
+       vblank), else the mode's, to the microsecond (59.94 Hz was 59, the tick 0.9% slow), 30-240 Hz */
+    uint32 us = v->hostMilliHz ? (uint32)(1000000000ULL / v->hostMilliHz)
+                : total && mi->PixelClock ? (uint32)((uint64)total * 1000000 / mi->PixelClock) : 16667;
+    us = us < 4167 ? 4167 : us > 33333 ? 33333 : us;
+    v->refreshUs = us;
     if (v->shareRefresh) {
         v->share->refreshUs = v->refreshUs; /* 1.20: for the library's composes of GL windows */
     }
@@ -186,10 +185,27 @@ static BOOL SetInterrupt(struct BoardInfo *bi, BOOL enable) {
     return old;
 }
 
+/* TRUE while the display is in its vertical blank: 1.22, the last twenty-fifth of the frame (at
+   least 100 us) before the next tick. The tick (vblank(): the vblank interrupt, WaitTOF's wake-up)
+   is the top of the frame, the end of the blank. graphics.library's WaitTOF returns at once while
+   this is TRUE, else it waits for the tick. So a program woken by a tick always waits a whole
+   frame before its next return, and one that comes in just before the tick does not lose a
+   frame. A window after the tick gave a second return a frame to programs that called WaitTOF
+   again within it (toftest at 144 Hz: 192-276 a second). When the tick is late, FALSE: callers
+   wait for it. Up to 1.21 it was a square wave that flipped every tick, TRUE for whole frames:
+   WaitTOF returned at once half the time and programs pacing themselves with it ran
+   unthrottled (toftest: 120 frames in 0 ms). */
 static BOOL GetVSyncState(struct BoardInfo *bi, BOOL toggle) {
     (void)bi;
     (void)toggle;
-    return g_vgc->vblankPhase; /* toggles every refresh tick: callers spin on its edges */
+    struct VGC *v = g_vgc;
+    if (v->lastVblankUs == 0) {
+        return FALSE;
+    }
+    uint64 due = v->lastVblankUs + v->refreshUs, now = vgc_UsNow();
+    uint32 blank = v->refreshUs / 25;
+    blank = blank < 100 ? 100 : blank;
+    return now < due && now + blank >= due;
 }
 
 static ULONG GetCurrentY(struct BoardInfo *bi) {

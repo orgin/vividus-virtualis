@@ -61,7 +61,9 @@ static char *putNum(char *p, uint32 v) {
 }
 
 /* One screen size with a ModeInfo per depth (8, 16, 32 bits). Timing: CVT reduced blanking at
-   60 Hz; the virtio-gpu has no timing, but graphics.library and the refresh tick use it. */
+   60 Hz; the virtio-gpu has no timing, but graphics.library and the refresh tick use it (1.21:
+   the tick follows the host screen's rate instead when the EDID gives it, v->hostMilliHz;
+   the modes stay nominal 60 Hz: the monitor file allows 50-75 Hz and lists its modes at 60) */
 static void addMode(struct BoardInfo *bi, UWORD w, UWORD h, uint32 slot) {
     struct ExecIFace *IExec = g_IExec;
     if (w == 0 || h == 0 || w > 4096 || h > 4096 || slot > 15 || resolutionExists(bi, w, h)) {
@@ -126,10 +128,52 @@ static void addMode(struct BoardInfo *bi, UWORD w, UWORD h, uint32 slot) {
     IExec->AddTail((struct List *)&bi->ResolutionsList, (struct Node *)res);
 }
 
-/* The detailed timing descriptors of the EDID base block (54, 72, 90, 108) */
+/* The detailed timing descriptors of the EDID base block (54, 72, 90, 108). 1.21: the first
+   (preferred) one's refresh too: QEMU puts the host screen's rate there when its display passes
+   one (GTK; Celeritas's SDL), else 75 Hz, which is taken as not known. */
 static void readEdid(struct VGC *v, const struct VGPUDisplay *d) {
     if (d->edidSize < 128) {
         return;
+    }
+    for (int o = 54; o <= 108; o += 18) {
+        const uint8 *t = d->edid + o;
+        uint32 clock = (uint32)(t[0] | (t[1] << 8)) * 10000; /* Hz */
+        if (clock == 0) {
+            continue; /* not a timing (a monitor descriptor) */
+        }
+        uint32 hTot = (t[2] | ((t[4] & 0xF0) << 4)) + (t[3] | ((t[4] & 0x0F) << 8));
+        uint32 vTot = (t[5] | ((t[7] & 0xF0) << 4)) + (t[6] | ((t[7] & 0x0F) << 8));
+        if (hTot && vTot) {
+            v->edidMilliHz = (uint32)((uint64)clock * 1000 / ((uint64)hTot * vTot));
+        }
+        break;
+    }
+    /* A pixel clock of 655.36 MHz or more (e.g. 2560x1440 at 165 Hz) does not fit a detailed
+       timing: QEMU then leaves it out and puts the timing in a DisplayID extension block (Type I
+       detailed timing, data block 0x03: a 24-bit clock in 10 kHz units, sizes stored minus one) */
+    uint32 blocks = d->edid[126];
+    for (uint32 k = 1; v->edidMilliHz == 0 && k <= blocks && 128 * (k + 1) <= d->edidSize; k++) {
+        const uint8 *x = d->edid + 128 * k;
+        if (x[0] != 0x70) {
+            continue; /* not DisplayID */
+        }
+        uint32 end = 5 + x[2];
+        end = end < 127 ? end : 127;
+        for (uint32 o = 5; o + 3 <= end;) {
+            const uint8 *b = x + o;
+            uint32 len = b[2];
+            if (b[0] == 0x03 && len >= 20 && o + 3 + 20 <= end) {
+                const uint8 *t = b + 3;
+                uint32 clock = (uint32)(t[0] | (t[1] << 8) | (t[2] << 16)) * 10000; /* Hz */
+                uint32 hTot = (uint32)(t[4] | (t[5] << 8)) + 1 + (uint32)(t[6] | (t[7] << 8)) + 1;
+                uint32 vTot = (uint32)(t[12] | (t[13] << 8)) + 1 + (uint32)(t[14] | (t[15] << 8)) + 1;
+                if (clock && hTot && vTot) {
+                    v->edidMilliHz = (uint32)((uint64)clock * 1000 / ((uint64)hTot * vTot));
+                }
+                break;
+            }
+            o += 3 + len;
+        }
     }
     for (int o = 54; o <= 108 && v->edidModes < 16; o += 18) {
         const uint8 *t = d->edid + o;
@@ -340,7 +384,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
     v->IExec = IExec;
     v->bi = bi;
     v->pci = BI_AT(bi, BI_PCIDEVICEPTR, struct PCIDevice *);
-    v->refreshUs = 16667;
+    v->refreshUs = 16667; /* until the first mode is set (1.21: then the EDID's rate, below) */
     v->allocLock = IExec->AllocSysObjectTags(ASOT_MUTEX, ASOMUTEX_Recursive, FALSE, TAG_DONE);
     v->stateLock = IExec->AllocSysObjectTags(ASOT_MUTEX, ASOMUTEX_Recursive, FALSE, TAG_DONE);
     if (!v->allocLock || !v->stateLock || !openLibrary(v)) {
@@ -356,6 +400,18 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
         IExec->FreeVec(d);
     }
     IExec->DebugPrintF("[vividus.chip] host display %ldx%ld, %ld EDID modes\n", v->hostW, v->hostH, v->edidModes);
+    /* 1.21: the board's refresh follows the host screen's (75 Hz is QEMU's own when its display
+       passes no rate: SDL, VNC, egl-headless; then 60 as before) */
+    uint32 mhz = v->edidMilliHz;
+    if (mhz >= 74500 && mhz <= 75500) {
+        IExec->DebugPrintF("[vividus.chip] display refresh 60 Hz (the EDID's 75 Hz is QEMU's default, not the host screen's)\n");
+    } else if (mhz >= 30000 && mhz <= 240000) {
+        v->hostMilliHz = mhz;
+        IExec->DebugPrintF("[vividus.chip] display refresh %ld.%03ld Hz from the EDID\n", mhz / 1000, mhz % 1000);
+    } else {
+        IExec->DebugPrintF("[vividus.chip] display refresh 60 Hz (the EDID gives %ld mHz)\n", mhz);
+    }
+    v->refreshUs = v->hostMilliHz ? (uint32)(1000000000ULL / v->hostMilliHz) : 16667;
 
     /* board memory: with library 1.10 and QEMU's blob=true,hostmem=N, one mapped host buffer
        (the host GPU reaches it without transfers); else one locked,
