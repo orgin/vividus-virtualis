@@ -28,7 +28,7 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 22
+#define VGC_REVISION 23
 #define VGC_DATE "2.12.2026"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -46,7 +46,10 @@
 
 #define BOARD_MEM_SIZE (64 * 1024 * 1024)
 #define BOARD_SHARED_MAX (256 * 1024 * 1024) /* board memory in the host-visible region: at most */
-#define MAX_ALLOCS 512 /* OS4 holds about 120 AllocCardMem blocks during Workbench start */
+/* OS4 holds about 120 AllocCardMem blocks during Workbench start. 1.23: 4096 (was 512): a Windows
+   tester's 16-bit 1920x1200 Workbench used all 512 after a switch from 32 bits (then new bitmaps
+   go to RAM: slower, and without the board's blends) */
+#define MAX_ALLOCS 4096
 #define MAX_WAITERS 32 /* 1.17: was 8 (a ninth WaitVerticalSync returned at once); more wait on a timer */
 #define MAX_COMPOSERS 4
 #define VGC_OFFGRACE (500 * 1000) /* us: the display off this long loses its picture (flush.c) */

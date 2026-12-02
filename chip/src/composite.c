@@ -11,7 +11,9 @@
  *   - SrcAlphaOverride + IgnoreDestAlpha (a constant alpha, no mask),
  *   - IgnoreDestAlpha with the source's alpha or an 8-bit mask, times SrcAlpha,
  *   - no flags with a mask (times SrcAlpha), or with the source's alpha and no SrcAlpha.
- * Their results equal graphics.library's own bit for bit (tools/comptest). Everything else
+ * Their results equal graphics.library's own bit for bit (tools/comptest). 1.23: the same kinds
+ * with R5G6B5PC onto R5G6B5PC (16-bit screens) on the CPU (cpuComposite16; tools/comptest16).
+ * Everything else
  * (scaling, colours, destination alpha or masks, other operators, bitmaps in RAM, overlapping
  * source and destination) stays graphics.library's.
  *
@@ -164,6 +166,64 @@ static BOOL cpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src,
     return TRUE;
 }
 
+/* 1.23: the same kinds on 16-bit screens (R5G6B5PC onto R5G6B5PC, little-endian 16-bit words).
+   graphics.library widens each pixel to 8 bits a channel by bit replication, blends with the
+   32-bit arithmetic above and narrows back by truncation: equal to its software for every pixel
+   of tools/comptest/comptest16 (opaque copies, masks, constant alphas). A 16-bit source has no
+   alpha: mode 4 without a mask is the constant alpha a8, as with SrcAlphaOverride. Before 1.23
+   these went to graphics.library's own software blend (an inactive translucent GL window on a
+   16-bit screen: ~15 fps where 32 bits give ~40 without blob). */
+static inline uint32 x888(uint32 le) {
+    uint32 v = ((le & 0xFF) << 8) | (le >> 8); /* PC byte order */
+    uint32 r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
+    return (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+}
+static inline uint16 to565le(uint32 c) {
+    uint32 v = ((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0) | ((c >> 3) & 0x001F);
+    return (uint16)(((v & 0xFF) << 8) | (v >> 8));
+}
+
+static BOOL cpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk,
+                           uint32 mp, uint32 w, uint32 h, uint32 mode, uint32 a8) {
+    if (!(mode & 4) || w == 0 || h == 0) {
+        return FALSE;
+    }
+    const uint8 *lo = v->mem, *hi = v->mem + v->memSize;
+    const uint8 *sEnd = src + (h - 1) * sp + w * 2, *dEnd = dst + (h - 1) * dp + w * 2;
+    if (src < lo || sEnd > hi || dst < lo || dEnd > hi || ((uint32)src & 1) || ((uint32)dst & 1) || (sp & 1) ||
+        (dp & 1) || (src < dEnd && dst < sEnd)) {
+        return FALSE;
+    }
+    if ((mode & 2) && (msk < lo || msk + (h - 1) * mp + w > hi)) {
+        return FALSE;
+    }
+    uint8 tab[256];
+    for (uint32 b = 0; b < 256; b++) {
+        tab[b] = b == 255 ? a8 : a8 == 255 ? b : (b * a8) >> 8;
+    }
+    vgc_GpuWait(v);
+    for (uint32 y = 0; y < h; y++) {
+        const uint16 *sr = (const uint16 *)(src + y * sp);
+        uint16 *dr = (uint16 *)(dst + y * dp);
+        if (!(mode & 2) && a8 == 255) { /* opaque: the source as it is */
+            memcpy(dr, sr, w * 2);
+        } else if (!(mode & 2)) {
+            for (uint32 x = 0; x < w; x++) {
+                dr[x] = to565le(blendPx(x888(sr[x]), x888(dr[x]), a8));
+            }
+        } else {
+            const uint8 *mr = msk + y * mp;
+            for (uint32 x = 0; x < w; x++) {
+                uint32 ea = tab[mr[x]];
+                /* ea 0 too: graphics.library's arithmetic changes the destination then as well */
+                dr[x] = ea == 255 ? sr[x] : to565le(blendPx(x888(sr[x]), x888(dr[x]), ea));
+            }
+        }
+    }
+    v->cpuComps++;
+    return TRUE;
+}
+
 static int32 imax(int32 a, int32 b) { return a > b ? a : b; }
 static int32 imin(int32 a, int32 b) { return a < b ? a : b; }
 
@@ -175,9 +235,11 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
         return COMPERR_SoftwareFallback;
     }
     const uint8 *sr = (const uint8 *)srec, *dr = (const uint8 *)drec, *mr = (const uint8 *)smrec;
-    if (*(const uint32 *)(sr + REC_FORMAT) != RGBFB_A8R8G8B8 || *(const uint32 *)(dr + REC_FORMAT) != RGBFB_A8R8G8B8) {
-        return COMPERR_SoftwareFallback;
+    uint32 sf = *(const uint32 *)(sr + REC_FORMAT), df = *(const uint32 *)(dr + REC_FORMAT);
+    if (sf != df || (sf != RGBFB_A8R8G8B8 && sf != RGBFB_R5G6B5PC)) {
+        return COMPERR_SoftwareFallback; /* 1.23: 16-bit too, never mixed (graphics.library's own there) */
     }
+    const uint32 bpp = sf == RGBFB_R5G6B5PC ? 2 : 4;
     struct CompArgs a;
     memset(&a, 0, sizeof(a));
     a.alpha = COMP_FIX_ONE;
@@ -232,8 +294,8 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
     }
     uint32 w = (uint32)(x1 - x0), h = (uint32)(y1 - y0);
     uint32 sp = *(const uint32 *)(sr + REC_BPR) >> 16, dp = *(const uint32 *)(dr + REC_BPR) >> 16;
-    const uint8 *src = *(uint8 *const *)(sr + REC_MEMORY) + (uint32)(a.sy + y0 - a.oy) * sp + (uint32)(a.sx + x0 - a.ox) * 4;
-    uint8 *dst = *(uint8 *const *)(dr + REC_MEMORY) + (uint32)y0 * dp + (uint32)x0 * 4;
+    const uint8 *src = *(uint8 *const *)(sr + REC_MEMORY) + (uint32)(a.sy + y0 - a.oy) * sp + (uint32)(a.sx + x0 - a.ox) * bpp;
+    uint8 *dst = *(uint8 *const *)(dr + REC_MEMORY) + (uint32)y0 * dp + (uint32)x0 * bpp;
     const uint8 *msk = NULL;
     uint32 mp = 0;
     if (mask) {
@@ -259,17 +321,18 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
 #ifdef VGC_OPSTATS
     uint32 opsT0 = vgc_Tb();
 #endif
-    if (vgc_GpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
-        vgc_H2DComposite(dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
-        cpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)) {
+    if (bpp == 2 ? cpuComposite16(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)
+                 : vgc_GpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
+                       vgc_H2DComposite(dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
+                       cpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)) {
         /* 1.17: what it wrote goes to the next update, as for the 2D functions (a composite onto
            the shown screen waited for the once-a-second full update); the compositor's own are
            announced by its hooks (compose.c) */
         if (!vgc_IsCompositor(v, g_IExec->FindTask(NULL))) {
-            vgc_Damage(dst, dp, 0, 0, w, h, 4);
+            vgc_Damage(dst, dp, 0, 0, w, h, bpp);
         }
 #ifdef VGC_OPSTATS
-        vgc_OpStat(OPS_COMP, w * h * 4, opsT0);
+        vgc_OpStat(OPS_COMP, w * h * bpp, opsT0);
 #endif
         return COMPERR_Success;
     }
