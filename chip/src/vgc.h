@@ -28,7 +28,7 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 24
+#define VGC_REVISION 25
 #define VGC_DATE "3.12.2026"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -99,10 +99,8 @@ struct VGC {
 
     /* the host's display */
     uint32 hostW, hostH;
-    uint32 edidModes;
     uint32 edidMilliHz;          /* 1.21: the refresh in the EDID's preferred timing (mHz; 0: none) */
     uint32 hostMilliHz;          /* 1.21: the host screen's refresh (mHz; 0: not known): the board's tick */
-    UWORD edidW[16], edidH[16];
 
     /* what graphics.library asked for (SetGC/SetPanning/SetDisplay/SetColorArray) */
     APTR stateLock;

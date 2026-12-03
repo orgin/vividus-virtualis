@@ -11,7 +11,12 @@
 struct VGC *g_vgc;
 extern struct ExecIFace *g_IExec;
 
-/* screen modes offered besides the host's (EDID) ones */
+/* The board's own screen sizes. AmigaOS offers the modes of the monitor's MODE tool types and
+   numbers them after these (13 sizes here: the first MODE line's modes are 0x500d1x00), so this
+   list must not change: a size added here moves every saved mode ID by one.
+   1.25: the host's size and the EDID's sizes are no longer added. They follow the QEMU window
+   (a maximized one, 1700x1000 or any other size missing here added a 14th size), so a saved
+   mode ID named the next smaller mode after such a boot. */
 static const struct {
     UWORD w, h;
 } modes[] = {{640, 480},   {800, 600},   {1024, 768},  {1280, 720},  {1280, 800},  {1280, 1024},
@@ -128,9 +133,9 @@ static void addMode(struct BoardInfo *bi, UWORD w, UWORD h, uint32 slot) {
     IExec->AddTail((struct List *)&bi->ResolutionsList, (struct Node *)res);
 }
 
-/* The detailed timing descriptors of the EDID base block (54, 72, 90, 108). 1.21: the first
-   (preferred) one's refresh too: QEMU puts the host screen's rate there when its display passes
-   one (GTK; Celeritas's SDL), else 75 Hz, which is taken as not known. */
+/* 1.21: the refresh of the EDID's first (preferred) detailed timing: QEMU puts the host screen's
+   rate there when its display passes one (GTK; Celeritas's SDL), else 75 Hz, which is taken as
+   not known. 1.25: the EDID's sizes are no longer screen modes (see modes[]). */
 static void readEdid(struct VGC *v, const struct VGPUDisplay *d) {
     if (d->edidSize < 128) {
         return;
@@ -173,19 +178,6 @@ static void readEdid(struct VGC *v, const struct VGPUDisplay *d) {
                 break;
             }
             o += 3 + len;
-        }
-    }
-    for (int o = 54; o <= 108 && v->edidModes < 16; o += 18) {
-        const uint8 *t = d->edid + o;
-        if (t[0] == 0 && t[1] == 0) {
-            continue; /* not a timing */
-        }
-        UWORD w = t[2] | ((t[4] & 0xF0) << 4);
-        UWORD h = t[5] | ((t[7] & 0xF0) << 4);
-        if (w && h) {
-            v->edidW[v->edidModes] = w;
-            v->edidH[v->edidModes] = h;
-            v->edidModes++;
         }
     }
 }
@@ -399,7 +391,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
     if (d) {
         IExec->FreeVec(d);
     }
-    IExec->DebugPrintF("[vividus.chip] host display %ldx%ld, %ld EDID modes\n", v->hostW, v->hostH, v->edidModes);
+    IExec->DebugPrintF("[vividus.chip] host display %ldx%ld\n", v->hostW, v->hostH);
     /* 1.21: the board's refresh follows the host screen's (75 Hz is QEMU's own when its display
        passes no rate: SDL, VNC, egl-headless; then 60 as before) */
     uint32 mhz = v->edidMilliHz;
@@ -497,12 +489,8 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
         v->share->pointerRect = bi->MouseRect; /* the soft pointer: direct presents keep off it */
     }
 
-    /* modes: the host's size and EDID ones first, then the table */
-    /* at most 16 resolutions (DisplayID bits 16-19); the index is the count so far */
-    addMode(bi, v->hostW, v->hostH, countRes(bi));
-    for (uint32 e = 0; e < v->edidModes; e++) {
-        addMode(bi, v->edidW[e], v->edidH[e], countRes(bi));
-    }
+    /* modes: the fixed table only (see modes[]); at most 16 resolutions (DisplayID bits 16-19),
+       the index is the count so far */
     for (unsigned m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
         addMode(bi, modes[m].w, modes[m].h, countRes(bi));
     }
