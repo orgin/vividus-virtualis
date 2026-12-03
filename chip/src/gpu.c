@@ -16,7 +16,8 @@
  * Pitfalls: a buffer LOAD into .y reads the word at address + 4 (the component counts), so
  * every load goes into an .x; rows less than a word apart share their edge words, so then even
  * and odd rows go in two dispatches; overlapping source and destination go through a scratch
- * area at the top of board memory.
+ * area at the top of board memory (only with -DVGC_GPUSCROLL since 1.24: scrolls are faster on
+ * the CPU).
  */
 #include "vgc.h"
 #include <proto/exec.h>
@@ -543,6 +544,17 @@ BOOL vgc_GpuCopy(struct VGC *v, const uint8 *src, uint32 sp, uint8 *dst, uint32 
     }
     uint32 s0 = (uint32)(src - v->mem), d0 = (uint32)(dst - v->mem);
     int overlap = src < dEnd && dst < sEnd;
+#ifndef VGC_GPUSCROLL
+    /* 1.24: overlapping copies (ScrollRaster, a window moved a little) stay on the CPU. Through
+       the scratch area they are two GPU copies, and the emulated CPU on shared memory was as
+       fast or faster at every size measured (gfx2d ScrollRaster, 32-bit, ops a second, GPU ->
+       CPU: QEMU 11.0.1 640x400 1364-1394 -> 1833-2174, 1000x800 470-473 -> 484-503, 1600x1000
+       268-277 -> 281-284; QEMU 10.2.1 640x400 1412-1443 -> 2188-2199). Plain copies and fills
+       stay on the GPU (Blit 640x400 5-10% faster there). -DVGC_GPUSCROLL: the old way. */
+    if (overlap) {
+        return FALSE;
+    }
+#endif
     uint32 tp = (wb + 3) & ~3U; /* scratch pitch */
     if (overlap && tp * h > v->scratchSize) {
         return FALSE;

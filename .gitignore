@@ -19,3 +19,4 @@ tools/tbcheck/tbcheck
 tools/toftest/toftest
 tools/gapcheck/gapcheck
 tools/timertest/timertest
+tools/private/iconlike/iconlike
