@@ -42,6 +42,7 @@ extern struct ExecIFace *g_IExec;
 struct CompArgs {
     int32 sx, sy, sw, sh, dx, dy, dw, dh, ox, oy, mx, my;
     uint32 flags, alpha;
+    uint32 scaleX, scaleY; /* 1.27: 16.16 */
     int haveAlpha, haveMask, haveMaskXY[2], haveSW, haveSH, haveDW, haveDH;
     int unsupported;
 };
@@ -80,12 +81,8 @@ static void parseTags(const struct TagItem *t, struct CompArgs *a) {
         case COMPTAG_SrcAlphaMask: a->haveMask = d != 0; break;
         case COMPTAG_SrcAlphaX: a->mx = (int32)d, a->haveMaskXY[0] = 1; break;
         case COMPTAG_SrcAlphaY: a->my = (int32)d, a->haveMaskXY[1] = 1; break;
-        case COMPTAG_ScaleX:
-        case COMPTAG_ScaleY:
-            if (d != COMP_FIX_ONE) {
-                a->unsupported = 1;
-            }
-            break;
+        case COMPTAG_ScaleX: a->scaleX = d; break; /* 1.27: scaled composites (cpuCompositeScaled) */
+        case COMPTAG_ScaleY: a->scaleY = d; break;
         case COMPTAG_DestAlphaMask:
             if (d) {
                 a->unsupported = 1;
@@ -119,6 +116,10 @@ static inline uint32 blendPx(uint32 s, uint32 d, uint32 ea) {
     return (d & 0xFF000000) | rb | g;
 }
 
+/* 1.27: the factor for base 255 (a source alpha or mask byte of 255): a8, but (255 * a8) >> 8
+   when a8 is a power of two (graphics.library then multiplies without its base-255 case) */
+static inline uint32 compQuirk(uint32 a8) { return a8 && !(a8 & (a8 - 1)) && a8 != 255 ? (255 * a8) >> 8 : a8; }
+
 static BOOL cpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp,
                          uint32 w, uint32 h, uint32 mode, uint32 a8) {
     if (!(mode & 4) || w == 0 || h == 0) {
@@ -136,7 +137,7 @@ static BOOL cpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src,
     }
     uint8 tab[256]; /* ea for each base */
     for (uint32 b = 0; b < 256; b++) {
-        tab[b] = b == 255 ? a8 : a8 == 255 ? b : (b * a8) >> 8;
+        tab[b] = b == 255 ? compQuirk(a8) : a8 == 255 ? b : (b * a8) >> 8;
     }
     vgc_GpuWait(v); /* queued GPU copies and GL presents into these bitmaps first */
     for (uint32 y = 0; y < h; y++) {
@@ -205,7 +206,7 @@ static BOOL cpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *sr
     }
     uint8 tab[256];
     for (uint32 b = 0; b < 256; b++) {
-        tab[b] = b == 255 ? a8 : a8 == 255 ? b : (b * a8) >> 8;
+        tab[b] = b == 255 ? compQuirk(a8) : a8 == 255 ? b : (b * a8) >> 8;
     }
     vgc_GpuWait(v);
     for (uint32 y = 0; y < h; y++) {
@@ -214,8 +215,11 @@ static BOOL cpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *sr
         if (!(mode & 2) && a8 == 255) { /* opaque: the source as it is */
             memcpy(dr, sr, w * 2);
         } else if (!(mode & 2)) {
+            /* 1.27: a 16-bit source has no alpha: graphics.library takes it as 255, so without
+               SrcAlphaOverride a power-of-two a8 gets its base-255 quirk (compQuirk) */
+            uint32 ea = (mode & 1) ? a8 : compQuirk(a8);
             for (uint32 x = 0; x < w; x++) {
-                dr[x] = to565le(blendPx(x888(sr[x]), x888(dr[x]), a8));
+                dr[x] = to565le(blendPx(x888(sr[x]), x888(dr[x]), ea));
             }
         } else {
             const uint8 *mr = msk + y * mp;
@@ -227,6 +231,76 @@ static BOOL cpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *sr
         }
     }
     v->cpuComps++;
+    return TRUE;
+}
+
+/* 1.27: scaled composites (COMPTAG_ScaleX/Y), the IgnoreDestAlpha kinds without a mask on ARGB32:
+   the Workbench's window frames and title bars, a 128-pixel theme strip stretched to the window's
+   width or height, translucent (SrcAlpha), during fades and for inactive windows (~13 million
+   pixels in graphics.library's software in a minute of drawer and menu use). Its sampling, found
+   with tools/scaleprobe (nearest pixel, no filtering) and checked against its software with
+   tools/comptest: on an axis with scale 1.0 the source pixel is SrcX + i as unscaled; else, with
+   invC = ceil(2^32 / scale) and invF = floor(2^32 / scale) and the destination's first covered
+   pixel c (OffsetX, or where DestX / the bitmap clip it), the source origin is
+   ((SrcX + c - OffsetX) * invC) >> 16 (SrcX counts in destination pixels), then pixel i after c
+   takes origin + max(0, (i * invF - 1) >> 16) across and origin + ((i * invC) >> 16) down. The
+   destination is (SrcWidth * ScaleX) >> 16 wide (and high). xs/ys: per axis origin, step and
+   kind (0: plain, 1: across, 2: down). */
+struct ScaleAxis {
+    uint32 origin, step, kind;
+};
+static inline uint32 scaleAt(const struct ScaleAxis *s, uint32 i) {
+    if (s->kind == 0) {
+        return s->origin + i;
+    }
+    uint32 p = i * s->step; /* the caller checked that it fits */
+    return s->origin + (s->kind == 1 ? (i ? (p - 1) >> 16 : 0) : p >> 16);
+}
+
+static BOOL cpuCompositeScaled(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *srcBase, uint32 sp,
+                               const struct ScaleAxis *ax, const struct ScaleAxis *ay, uint32 w, uint32 h, uint32 mode,
+                               uint32 a8) {
+    uint8 tab[256];
+    for (uint32 b = 0; b < 256; b++) {
+        tab[b] = b == 255 ? compQuirk(a8) : a8 == 255 ? b : (b * a8) >> 8;
+    }
+    vgc_GpuWait(v); /* queued GPU copies and GL presents into these bitmaps first */
+    for (uint32 y = 0; y < h; y++) {
+        const uint32 *sr = (const uint32 *)(srcBase + scaleAt(ay, y) * sp);
+        uint32 *dr = (uint32 *)(dst + y * dp);
+        uint32 o = ax->origin, step = ax->step, p = 0;
+        for (uint32 x = 0; x < w; x++, p += step) {
+            uint32 sx = ax->kind == 0 ? o + x : o + (x ? (p - 1) >> 16 : 0);
+            uint32 s = sr[sx];
+            if (mode & 1) {
+                dr[x] = a8 == 255 ? (dr[x] & 0xFF000000) | (s & 0x00FFFFFF) : blendPx(s, dr[x], a8);
+            } else {
+                dr[x] = blendPx(s, dr[x], tab[s >> 24]);
+            }
+        }
+    }
+    v->cpuComps++;
+    return TRUE;
+}
+
+/* the axis for scale s (16.16) from source origin src, the destination's first covered pixel
+   clip pixels after OffsetX, n pixels long; FALSE when the arithmetic would not fit 32 bits */
+static BOOL scaleAxis(struct ScaleAxis *a, uint32 s, int32 src, int32 clip, uint32 n, int across) {
+    if (s == COMP_FIX_ONE) {
+        a->kind = 0;
+        a->origin = (uint32)(src + clip);
+        a->step = 0;
+        return src + clip >= 0;
+    }
+    uint64 q = (1ULL << 32) / s, invF = q, invC = q + ((1ULL << 32) % s != 0);
+    uint64 o = ((uint64)(uint32)(src + clip) * invC) >> 16;
+    uint64 step = across ? invF : invC;
+    if (src + clip < 0 || o > 0xFFFF || (uint64)n * step > 0xFFFFFFFFULL) {
+        return FALSE;
+    }
+    a->kind = across ? 1 : 2;
+    a->origin = (uint32)o;
+    a->step = (uint32)step;
     return TRUE;
 }
 
@@ -249,6 +323,7 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
     struct CompArgs a;
     memset(&a, 0, sizeof(a));
     a.alpha = COMP_FIX_ONE;
+    a.scaleX = a.scaleY = COMP_FIX_ONE;
     parseTags(tags, &a);
     if (a.unsupported || (a.flags & ~(COMPFLAG_SrcAlphaOverride | COMPFLAG_IgnoreDestAlpha | COMPFLAG_SrcFilter |
                                       COMPFLAG_HardwareOnly))) {
@@ -260,7 +335,15 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
         a.alpha > COMP_FIX_ONE) {
         return COMPERR_SoftwareFallback; /* kinds whose arithmetic was not matched */
     }
-    uint32 a8 = (a.alpha * 255 + 0x7FFF) >> 16;
+    /* 1.27: SrcAlpha as graphics.library's software turns it into its 8-bit factor, measured with
+       tools/scaleprobe ea (the factor for every source alpha 0-255, 46 alphas): a8 = (alpha - 1) >> 8
+       (0x4000 gives 63, 0xE666 230, 0x4040 64; 1.0 gives 255). Up to 1.26 the board rounded
+       alpha * 255 / 65536 and was a step off in a channel for many alphas (not for the Workbench's
+       0x7F7F, 0xBFBF, 0x7373, 0x9090). And when a8 is a power of two (1, 2, 4 ... 128), a factor
+       taken from a source alpha or a mask is (base * a8) >> 8 for every base, without the case
+       base 255 -> a8 of mul() (0x8080 gives 127 there, not 128): compQuirk(). The GPU kernels
+       and Celeritas host 2D do not know that case, so such calls go to the CPU paths. */
+    uint32 a8 = a.alpha >= COMP_FIX_ONE ? 255 : a.alpha ? (a.alpha - 1) >> 8 : 0;
     uint32 sSize = *(const uint32 *)(sr + REC_SIZE), dSize = *(const uint32 *)(dr + REC_SIZE);
     int32 sW = sSize >> 16, sH = sSize & 0xFFFF, dW = dSize >> 16, dH = dSize & 0xFFFF;
     if (!a.haveSW) {
@@ -280,6 +363,46 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
     }
     if (!a.haveMaskXY[1]) {
         a.my = a.sy;
+    }
+    if (a.scaleX != COMP_FIX_ONE || a.scaleY != COMP_FIX_ONE) {
+        /* 1.27: scaled (cpuCompositeScaled): ARGB32, IgnoreDestAlpha, no mask, no SrcFilter
+           (filtered scaling is not nearest-pixel); everything the sampling reads inside the
+           source bitmap, else graphics.library */
+        if (bpp != 4 || mask || !ignore || (a.flags & COMPFLAG_SrcFilter) || a.scaleX == 0 || a.scaleY == 0 ||
+            a.sx < 0 || a.sy < 0 || a.sw <= 0 || a.sh <= 0) {
+            return COMPERR_SoftwareFallback;
+        }
+        uint64 cw = a.scaleX == COMP_FIX_ONE ? (uint64)a.sw : ((uint64)a.sw * a.scaleX) >> 16;
+        uint64 ch = a.scaleY == COMP_FIX_ONE ? (uint64)a.sh : ((uint64)a.sh * a.scaleY) >> 16;
+        if (cw > 8192 || ch > 8192) {
+            return COMPERR_SoftwareFallback;
+        }
+        int32 x0 = imax(imax(a.ox, a.dx), 0), x1 = imin(imin(a.ox + (int32)cw, a.dx + a.dw), dW);
+        int32 y0 = imax(imax(a.oy, a.dy), 0), y1 = imin(imin(a.oy + (int32)ch, a.dy + a.dh), dH);
+        if (x1 <= x0 || y1 <= y0) {
+            return COMPERR_Success; /* nothing to do */
+        }
+        uint32 w = (uint32)(x1 - x0), h = (uint32)(y1 - y0);
+        struct ScaleAxis ax, ay;
+        if (!scaleAxis(&ax, a.scaleX, a.sx, x0 - a.ox, w, 1) || !scaleAxis(&ay, a.scaleY, a.sy, y0 - a.oy, h, 0) ||
+            scaleAt(&ax, w - 1) >= (uint32)sW || scaleAt(&ay, h - 1) >= (uint32)sH) {
+            return COMPERR_SoftwareFallback;
+        }
+        uint32 sp = *(const uint32 *)(sr + REC_BPR) >> 16, dp = *(const uint32 *)(dr + REC_BPR) >> 16;
+        const uint8 *srcBase = *(uint8 *const *)(sr + REC_MEMORY);
+        uint8 *dst = *(uint8 *const *)(dr + REC_MEMORY) + (uint32)y0 * dp + (uint32)x0 * 4;
+        const uint8 *lo = v->mem, *hi = v->mem + v->memSize;
+        if (srcBase < lo || srcBase + (uint32)(sH - 1) * sp + (uint32)sW * 4 > hi || dst < lo ||
+            dst + (h - 1) * dp + w * 4 > hi || ((uint32)srcBase & 3) || ((uint32)dst & 3) || (sp & 3) || (dp & 3) ||
+            (srcBase < dst + (h - 1) * dp + w * 4 && dst < srcBase + (uint32)(sH - 1) * sp + (uint32)sW * 4)) {
+            return COMPERR_SoftwareFallback;
+        }
+        uint32 mode = (override ? 1 : 0) | 4;
+        cpuCompositeScaled(v, dst, dp, srcBase, sp, &ax, &ay, w, h, mode, a8);
+        if (!vgc_IsCompositor(v, g_IExec->FindTask(NULL))) {
+            vgc_Damage(dst, dp, 0, 0, w, h, 4);
+        }
+        return COMPERR_Success;
     }
     /* destination pixels: the source rectangle placed at Offset, inside the Dest rectangle and
        both bitmaps (and the mask) */
@@ -327,10 +450,12 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
 #ifdef VGC_OPSTATS
     uint32 opsT0 = vgc_Tb();
 #endif
-    if (bpp == 2 ? vgc_GpuComposite16(v, dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
+    /* 1.27: a factor from a source alpha or mask with a power-of-two a8: only the CPU paths */
+    int quirk = compQuirk(a8) != a8 && (mask || !override);
+    if (bpp == 2 ? (!quirk && vgc_GpuComposite16(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)) ||
                        cpuComposite16(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)
-                 : vgc_GpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
-                       vgc_H2DComposite(dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
+                 : (!quirk && vgc_GpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)) ||
+                       (!quirk && vgc_H2DComposite(dst, dp, src, sp, msk, mp, w, h, mode, a8)) ||
                        cpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)) {
         /* 1.17: what it wrote goes to the next update, as for the 2D functions (a composite onto
            the shown screen waited for the once-a-second full update); the compositor's own are

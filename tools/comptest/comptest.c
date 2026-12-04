@@ -53,6 +53,36 @@ static const struct Case cases[] = {
     {"dest alpha 0x2", 0x02, 0, 0, 0, 0, 0, W, H, 0, 0, 0, 0, 1, 0x8000},
     {"scaled 0x10 a.9", 0x10, 1, 0xE666, 0, 0, 0, 150, 48, 0, 0, 0x18000, 0x14000, 0, 0},
     {"scaled down 0x10", 0x10, 1, 0x10000, 0, 0, 0, W, H, 0, 0, 0x8000, 0xC000, 0, 0},
+    /* chip 1.27 takes scaled composites: the Workbench's kinds (a theme strip stretched across or
+       down, translucent), both axes, downscales, clipping at the bitmap's edges, scales next to
+       1.0; SrcFilter stays graphics.library's */
+    {"scaled x 2.34 a.5", 0x10, 1, 0x7F7F, 0, 0, 10, 128, 16, 0, 20, 0x25666, 0x10000, 0, 0},
+    {"scaled y 4.5 a.75", 0x10, 1, 0xBFBF, 0, 34, 0, 18, 20, 100, 2, 0x10000, 0x48000, 0, 0},
+    {"scaled both 0x11 a.7", 0x11, 1, 0xB333, 0, 5, 3, 100, 40, 10, 5, 0x2A000, 0x1A000, 0, 0},
+    {"scaled both 0x11 a1", 0x11, 1, 0x10000, 0, 5, 3, 100, 40, 10, 5, 0x2A000, 0x1A000, 0, 0},
+    {"scaled down 0x10 a.45", 0x10, 1, 0x7333, 0, 0, 0, W, H, 3, 1, 0x6000, 0x9000, 0, 0},
+    {"scaled clip 0x10 a.6", 0x10, 1, 0x9999, 0, 7, 2, 120, 40, -17, -9, 0x30000, 0x24000, 0, 0},
+    {"scaled near 1 0x10", 0x10, 1, 0xF000, 0, 0, 0, 299, 95, 0, 0, 0x10001, 0xFFFF, 0, 0},
+    {"scaled x 14.5 a.5", 0x10, 1, 0x7F7F, 0, 0, 30, 20, 16, 2, 40, 0xE8800, 0x10000, 0, 0},
+    {"scaled filter 0x14", 0x14, 1, 0xC000, 0, 0, 0, 150, 48, 0, 0, 0x18000, 0x14000, 0, 0},
+    {"scaled both 0x10 B3B3", 0x10, 1, 0xB3B3, 0, 5, 3, 100, 40, 10, 5, 0x2A000, 0x1A000, 0, 0},
+    {"scaled both 0x11 E6E6", 0x11, 1, 0xE6E6, 0, 5, 3, 100, 40, 10, 5, 0x2A000, 0x1A000, 0, 0},
+    {"scaled down 0x10 7373", 0x10, 1, 0x7373, 0, 0, 0, W, H, 3, 1, 0x6000, 0x9000, 0, 0},
+    /* SrcAlpha: graphics.library's factor is (alpha - 1) >> 8, and a power of two has no
+       base-255 case for source alphas and masks (chip 1.27; 1.26 rounded and was off for these) */
+    {"src alpha 0x10 E666", 0x10, 1, 0xE666, 0, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"src alpha 0x10 4000", 0x10, 1, 0x4000, 0, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"override 0x11 80FF", 0x11, 1, 0x80FF, 0, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"mask 0x10 B333", 0x10, 1, 0xB333, 1, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"src alpha 0x10 E6E6", 0x10, 1, 0xE6E6, 0, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"mask 0x10 4040", 0x10, 1, 0x4040, 1, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"override 0x11 0101", 0x11, 1, 0x0101, 0, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"src alpha 0x10 8080", 0x10, 1, 0x8080, 0, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"override 0x11 8080", 0x11, 1, 0x8080, 0, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"mask 0x10 8000", 0x10, 1, 0x8000, 1, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"plain 0x0 a 2020", 0x00, 1, 0x2020, 0, 0, 0, W, H, 0, 0, 0, 0, 0, 0},
+    {"sub rect 0x10 4080", 0x10, 1, 0x4080, 0, 13, 5, 101, 37, 37, 11, 0, 0, 0, 0},
+    {"scaled 0x10 8080", 0x10, 1, 0x8080, 0, 0, 0, 150, 48, 0, 0, 0x18000, 0x14000, 0, 0},
 };
 #define NCASES (int)(sizeof(cases) / sizeof(cases[0]))
 
