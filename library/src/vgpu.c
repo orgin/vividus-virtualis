@@ -380,6 +380,12 @@ struct VGPUBase {
     uint32 irqNum;
     int irqAdded, pollMode, nudge;
     uint32 nudgeUs;
+    /* 1.23: waits that ended without sleeping but took long (the vCPU stalled meanwhile, see
+       waitUntil): their time since the waiting task last slept, and the yields it made */
+    uint32 yieldAfterUs, yieldUs;
+    struct Task *unsleptTask[4];
+    uint64 unsleptUs[4];
+    uint32 yields;
     int holdNotify; /* commandBatch: one notify for the whole batch */
     volatile uint32 irqCount;
     /* fences and waiters */
@@ -857,12 +863,98 @@ static uint64 doneNow(void) {
    once and just ignores the empty notify. ENV:Vividus/Nudge = 0 turns it off.
    1.20: the first nudge only after one timer step without an answer: under TCG each notify
    takes QEMU's big lock, and with QEMU 11 nearly every wait ends within that step. */
+/* 1.23: sleeps once for base->yieldUs (timer.device), so that lower priorities run */
+static void yieldOnce(void) {
+    struct TimerSlot *ts = timerGet();
+    if (ts == NULL) {
+        return;
+    }
+    BYTE bit = IExec->AllocSignal(-1);
+    if (bit < 0) {
+        timerPut(ts);
+        return;
+    }
+    struct TimeRequest *tr = ts->tr;
+    struct MsgPort *port = ts->port;
+    port->mp_SigTask = IExec->FindTask(NULL);
+    port->mp_SigBit = bit;
+    port->mp_Flags = PA_SIGNAL;
+    tr->Request.io_Command = TR_ADDREQUEST;
+    tr->Time.Seconds = base->yieldUs / 1000000;
+    tr->Time.Microseconds = base->yieldUs % 1000000;
+    IExec->DoIO((struct IORequest *)tr);
+    port->mp_Flags = PA_IGNORE;
+    port->mp_SigTask = NULL;
+    IExec->SetSignal(0, 1UL << bit);
+    IExec->FreeSignal(bit);
+    timerPut(ts);
+}
+
+/* 1.23: a wait that got its answer without sleeping. A wait that nevertheless took longer than
+   the spin means the vCPU was stalled in it: under TCG, stock QEMU takes its big lock for every
+   exception entry and return of the guest CPU (AmigaOS's system calls are exceptions) and for
+   the queue notify, and while QEMU's main thread holds that lock (rendering, a fullscreen GL
+   program's scanout: ~90% of its time) each such step waits for it. The host has answered by
+   the time the CPU runs again, so a GL program that presents back to back never sleeps, and
+   no task below its priority got any CPU (fullscreen Seascape: Echo at priority -1 or -2 no
+   answer in 60 s, a screen-mode change by IPrefs hung). Such stalled time, counted since the
+   task last slept here, makes it sleep once briefly when it reaches base->yieldAfterUs and
+   another task is ready to run. Waits that sleep (normal: the host takes longer than the
+   spin) start the count again. */
+/* the task's slot in the table (a few waiting tasks at once: a GL program, the display
+   driver's tasks); an unknown task takes the slot with the least time. No lock: a race only
+   puts two tasks' times together or starts one again. */
+static uint32 unsleptSlot(struct Task *me) {
+    uint32 k = 0;
+    for (uint32 i = 0; i < 4; i++) {
+        if (base->unsleptTask[i] == me) {
+            return i;
+        }
+        if (base->unsleptUs[i] < base->unsleptUs[k]) {
+            k = i;
+        }
+    }
+    base->unsleptTask[k] = me;
+    base->unsleptUs[k] = 0;
+    return k;
+}
+
+static void noteUnslept(uint64 t0) {
+    if (base->yieldAfterUs == 0) {
+        return;
+    }
+    uint64 d = usNow() - t0;
+    if (d <= SPIN_US) {
+        return;
+    }
+    uint32 k = unsleptSlot(IExec->FindTask(NULL));
+    base->unsleptUs[k] += d;
+    if (base->unsleptUs[k] >= base->yieldAfterUs) {
+        base->unsleptUs[k] = 0;
+        /* only when another task than idle.task (-128, always ready) is ready to run: the
+           list is sorted by priority (read without Forbid: a stale answer only skips or makes
+           one short sleep). A fullscreen program alone loses nothing. */
+        struct Node *top = ((struct ExecBase *)IExec->Data.LibBase)->TaskReady.lh_Head;
+        if (top->ln_Succ == NULL || top->ln_Pri <= -128) {
+            return;
+        }
+        if (base->yields++ == 0) {
+            LOG(1, "waits answered only after stalls: a short sleep after each %lu us of them\n", base->yieldAfterUs);
+        }
+        yieldOnce();
+    }
+}
+
 static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeoutMs) {
+    const uint64 t0 = usNow();
     /* spin briefly (the host often answers within microseconds); under emulation each round is
        slow, so the limit is time, not rounds (1.2 spun 50 rounds: up to 14 ms of busy CPU) */
     const uint64 spinEnd = usNow() + SPIN_US;
     for (int spin = 0; spin < 20000; spin++) {
         if (cond(arg)) {
+            if (timeoutMs != 0) {
+                noteUnslept(t0);
+            }
             return 1;
         }
         /* 1.13: poll() only when the device has answered something new: Disable and Enable
@@ -874,6 +966,9 @@ static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeo
             poll();
         }
         if (cond(arg)) {
+            if (timeoutMs != 0) {
+                noteUnslept(t0);
+            }
             return 1;
         }
         if (timeoutMs == 0) {
@@ -964,6 +1059,11 @@ static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeo
             IExec->AbortIO((struct IORequest *)tr);
         }
         IExec->WaitIO((struct IORequest *)tr);
+    }
+    for (uint32 i = 0; i < 4; i++) {
+        if (base->unsleptTask[i] == port->mp_SigTask) {
+            base->unsleptUs[i] = 0; /* 1.23: it slept */
+        }
     }
     port->mp_Flags = PA_IGNORE;
     port->mp_SigTask = NULL;
@@ -1576,6 +1676,15 @@ static int readEnvFlag(CONST_STRPTR name) {
     return -1;
 }
 
+/* 1.23: ENV:Vividus/YieldMs (stalled wait time before a short sleep, 0: never; default 20) and
+   ENV:Vividus/YieldUs (that sleep; default 1000) */
+static void readYieldSettings(void) {
+    int32 ms = readEnvNum("Vividus/YieldMs", 20);
+    base->yieldAfterUs = ms <= 0 ? 0 : (uint32)(ms > 1000 ? 1000 : ms) * 1000;
+    int32 us = readEnvNum("Vividus/YieldUs", 1000);
+    base->yieldUs = us < 1 ? 1 : us > 20000 ? 20000 : (uint32)us;
+}
+
 /* The ENV:Vividus/ settings (needs DOS). */
 static void readSettings(void) {
     int d = readEnvFlag("Vividus/Debug");
@@ -1587,6 +1696,7 @@ static void readSettings(void) {
     base->nudgeUs = nu < 100 ? 100 : nu > 100000 ? 100000 : (uint32)nu;
     base->syncPresent = readEnvFlag("Vividus/SyncPresent") == 1;
     base->noDirect = readEnvFlag("Vividus/Direct") == 0;
+    readYieldSettings();
 }
 
 /* The settings that may change while running, read again for each new session (DOS needed). */
@@ -1596,6 +1706,7 @@ static void readSessionSettings(void) {
         base->debug = d < 0 ? 0 : (uint32)d;
         base->syncPresent = readEnvFlag("Vividus/SyncPresent") == 1;
         base->noDirect = readEnvFlag("Vividus/Direct") == 0;
+        readYieldSettings(); /* 1.23 */
         base->nudge = readEnvFlag("Vividus/Nudge") != 0; /* 1.18: also when set after the boot */
         base->noDefer = readEnvFlag("Vividus/DeferNotify") == 0;
         base->noDeferDamage = readEnvFlag("Vividus/AsyncDamage") == 0;
