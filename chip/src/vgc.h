@@ -28,7 +28,7 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 28
+#define VGC_REVISION 29
 #define VGC_DATE "4.12.2026"
 
 /* virgl formats and binds (virgl_hw.h) */

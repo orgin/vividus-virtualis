@@ -179,6 +179,20 @@ static void fillRow(uint8 *p, uint32 w, uint32 bpp, uint32 c) {
         while (w--) {
             *q++ = (uint16)c;
         }
+    } else if (bpp == 1 && w >= 96) {
+        /* 1.29: four pixels per word, in doubles (tools/copybench2: a 640x400 fill 265 -> 93 us
+           under QEMU, 1100x16 18 -> 5.7 us); byte stores are as fast up to ~70 bytes, so
+           narrower rows stay bytes */
+        c = (c & 0xFF) * 0x01010101u;
+        while ((uint32)p & 3) {
+            *p++ = (uint8)c;
+            w--;
+        }
+        fillWords((uint32 *)p, w >> 2, c);
+        p += w & ~3U;
+        for (w &= 3; w; w--) {
+            *p++ = (uint8)c;
+        }
     } else if (bpp == 1) {
         memset(p, (int)(c & 0xFF), w);
     } else {
@@ -407,6 +421,47 @@ static void BlitRectNoMaskComplete(struct BoardInfo *bi, struct RenderInfoChip *
     damage(dst->Memory, db, dx, dy, w, h, bpp);
 }
 
+/* 1.29: BlitTemplate's rows eight pixels per template byte (bpp a constant in each caller):
+   JAM2 without branches, JAM1 and COMPLEMENT skip empty bytes. Under QEMU the per-pixel loop
+   took 13-17 ns a pixel, this 7-10 (tools/copybench2, same bytes at 8/16/32 bits in every mode
+   and bit offset); text on 8-bit screens is drawn here (a Shell listing: 5% of the time). A
+   source byte is read only when it holds a pixel of the row, as the per-pixel loop did. */
+static inline void templateRows(uint8 *row, uint32 bpr, const uint8 *src, int32 sbpr, uint32 xoff, uint32 dm,
+                                uint32 fg, uint32 bg, uint32 w, uint32 h, const uint32 bpp) {
+    uint32 inv = (dm & INVERSVID) ? 0xFF : 0, sh = xoff & 7, diff = fg ^ bg;
+    for (uint32 r = 0; r < h; r++, row += bpr, src += sbpr) {
+        const uint8 *s = src + (xoff >> 3);
+        uint8 *p = row;
+        for (uint32 c = 0; c < w; c += 8, s++, p += 8 * bpp) {
+            uint32 k = w - c < 8 ? w - c : 8; /* pixels in this group */
+            uint32 bits = (uint32)s[0] << sh;
+            if (sh && sh + k > 8) {
+                bits |= s[1] >> (8 - sh);
+            }
+            bits = (bits ^ inv) & 0xFF; /* the group's pixels from bit 7 down: set = FgPen */
+            if (dm & COMPLEMENT) {
+                bits &= 0xFF00U >> k;
+                for (uint32 i = 0; bits; i++, bits = (bits << 1) & 0xFF) {
+                    if (bits & 0x80) {
+                        xorPixel(p + i * bpp, bpp);
+                    }
+                }
+            } else if (dm & JAM2) {
+                for (uint32 i = 0; i < k; i++) {
+                    putPixel(p + i * bpp, bpp, bg ^ (diff & -((bits >> (7 - i)) & 1)));
+                }
+            } else {
+                bits &= 0xFF00U >> k;
+                for (uint32 i = 0; bits; i++, bits = (bits << 1) & 0xFF) {
+                    if (bits & 0x80) {
+                        putPixel(p + i * bpp, bpp, fg);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* 1-bit template: JAM1 draws FgPen where set, JAM2 also BgPen where clear, COMPLEMENT
    inverts where set; INVERSVID swaps set and clear */
 static void BlitTemplate(struct BoardInfo *bi, struct RenderInfoChip *ri, struct ChipTemplate *t, WORD x, WORD y,
@@ -426,7 +481,14 @@ static void BlitTemplate(struct BoardInfo *bi, struct RenderInfoChip *ri, struct
         return;
     }
     const uint8 *src = t->Memory;
-    for (UWORD r = 0; r < h; r++, row += bpr, src += t->BytesPerRow) {
+    if (bpp == 1) {
+        templateRows(row, bpr, src, t->BytesPerRow, t->XOffset, dm, t->FgPen, t->BgPen, w, h, 1);
+    } else if (bpp == 2) {
+        templateRows(row, bpr, src, t->BytesPerRow, t->XOffset, dm, t->FgPen, t->BgPen, w, h, 2);
+    } else if (bpp == 4) {
+        templateRows(row, bpr, src, t->BytesPerRow, t->XOffset, dm, t->FgPen, t->BgPen, w, h, 4);
+    }
+    for (UWORD r = 0; bpp == 3 && r < h; r++, row += bpr, src += t->BytesPerRow) {
         uint8 *p = row;
         for (uint32 c = 0; c < w; c++, p += bpp) {
             uint32 b = t->XOffset + c;
