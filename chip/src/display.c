@@ -485,5 +485,6 @@ void vgc_SetFunctions(struct BoardInfo *bi) {
     f[BIF_SetSpritePosition] = (APTR)SpritePos;
     f[BIF_SetSpriteImage] = (APTR)SpriteImg;
     f[BIF_SetSpriteColor] = (APTR)SpriteCol;
+    vgc_PipFunctions(bi); /* 1.30: 57, 65..67 (pip.c) */
     vgc_SetBlitFunctions(bi);
 }

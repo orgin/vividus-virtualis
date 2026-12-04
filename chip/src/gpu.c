@@ -32,6 +32,7 @@ uint32 g_gpuWaitN[4];
 #define CCMD_SET_CONSTANT_BUFFER 12
 #define CCMD_BIND_SHADER 31
 #define CCMD_SET_SHADER_BUFFERS 34
+#define CCMD_SET_SHADER_IMAGES 35
 #define CCMD_MEMORY_BARRIER 36
 #define CCMD_LAUNCH_GRID 37
 #define OBJ_SHADER 4
@@ -379,6 +380,142 @@ static const char csComp16[] =
     "ENDIF\n"
     "END\n";
 
+/* 1.30: the video overlay (pip.c). One thread per pixel of a rectangle of the scanout (display
+   coordinates): the screen's pixel there (board memory, A | R << 8 | G << 16 | B << 24 as a word)
+   is written into the scanout texture as it is, or, where the screen has the key colour (or
+   always when no window overlaps the PIP: keyed 0), the video: the source buffer sampled
+   bilinearly (YUV422CGX: bytes Y0 U Y1 V per pixel pair) and converted (BT.601, video range).
+   constants: [0] boxX boxY boxW -, [1] pipX pipY srcW-1 srcH-1, [2] srcOff srcBpr scrOff scrBpr,
+   [3] keyed(~0/0) key memLimit -, [4] scaleX scaleY 0.5 -0.5 (floats) */
+#define PIP_SAMPLE(T, D, ADDR, ODD)                                                                \
+    "UMIN TEMP[" T "].x, " ADDR ", CONST[0][3].zzzz\n"                                             \
+    "LOAD TEMP[" T "].x, BUFFER[0], TEMP[" T "].xxxx\n"                                             \
+    "UMUL TEMP[" T "].y, " ODD ", IMM[1].yyyy\n"                                                   \
+    "USHR TEMP[" T "].y, TEMP[" T "].xxxx, TEMP[" T "].yyyy\n"                                      \
+    "AND TEMP[" T "].y, TEMP[" T "].yyyy, IMM[0].zzzz\n"                                            \
+    "USHR TEMP[" T "].z, TEMP[" T "].xxxx, IMM[1].xxxx\n"                                           \
+    "AND TEMP[" T "].z, TEMP[" T "].zzzz, IMM[0].zzzz\n"                                            \
+    "USHR TEMP[" T "].w, TEMP[" T "].xxxx, IMM[1].zzzz\n"                                           \
+    "U2F TEMP[" D "].xyz, TEMP[" T "].yzww\n"
+static const char csPip[] =
+    "COMP\n"
+    "PROPERTY CS_FIXED_BLOCK_WIDTH 64\n"
+    "PROPERTY CS_FIXED_BLOCK_HEIGHT 1\n"
+    "PROPERTY CS_FIXED_BLOCK_DEPTH 1\n"
+    "DCL SV[0], THREAD_ID\n"
+    "DCL SV[1], BLOCK_ID\n"
+    "DCL BUFFER[0]\n"
+    "DCL IMAGE[0], 2D, PIPE_FORMAT_R8G8B8A8_UNORM, WR\n"
+    "DCL CONST[0][0..4]\n"
+    "DCL TEMP[0..15]\n"
+    "IMM[0] UINT32 {64, 4, 255, 4294967040}\n"
+    "IMM[1] UINT32 {8, 16, 24, 1}\n"
+    "IMM[2] FLT32 {0.0039215689, 1.1643835, 16.0, 128.0}\n"
+    "IMM[3] FLT32 {1.5960268, -0.39176229, -0.81296766, 2.0172322}\n"
+    "IMM[4] FLT32 {0.0, 1.0, 0.5, 0.058823530}\n"
+    "IMM[5] UINT32 {2, 0, 17, 0}\n"
+    "IMM[6] FLT32 {2.5, -0.5, 17.5, 32.5}\n"
+    /* i = pixel in the row; dx dy = display position */
+    "UMAD TEMP[0].x, SV[1].xxxx, IMM[0].xxxx, SV[0].xxxx\n"
+    "USLT TEMP[0].w, TEMP[0].xxxx, CONST[0][0].zzzz\n"
+    "UIF TEMP[0].wwww\n"
+    "UADD TEMP[0].y, CONST[0][0].xxxx, TEMP[0].xxxx\n"
+    "UADD TEMP[0].z, CONST[0][0].yyyy, SV[1].yyyy\n"
+    /* the screen's pixel R G B, and is it the key? Also the key under a grey shadow (the pointer's,
+       windows' drop shadows: key * (1 - a) + g * a, so R = B (+-2: the compositor's rounding),
+       G = g * a and R - G = 0x11 * (1 - a)): the video under the same shadow, video * (R - G) /
+       0x11 + G. A grey pixel stays itself (R - G = 0). Only dark ones (G <= 32; measured shadows: up
+       to 21): the overlay also runs while another screen is in front (graphics.library does not
+       say), where only the key keeps it out, as on a card's overlay. */
+    "UMAD TEMP[1].x, TEMP[0].zzzz, CONST[0][2].wwww, CONST[0][2].zzzz\n"
+    "UMAD TEMP[1].x, TEMP[0].yyyy, IMM[0].yyyy, TEMP[1].xxxx\n"
+    "UMIN TEMP[1].x, TEMP[1].xxxx, CONST[0][3].zzzz\n"
+    "LOAD TEMP[2].x, BUFFER[0], TEMP[1].xxxx\n"
+    "USHR TEMP[14].x, TEMP[2].xxxx, IMM[1].xxxx\n"
+    "AND TEMP[14].x, TEMP[14].xxxx, IMM[0].zzzz\n"
+    "USHR TEMP[14].y, TEMP[2].xxxx, IMM[1].yyyy\n"
+    "AND TEMP[14].y, TEMP[14].yyyy, IMM[0].zzzz\n"
+    "USHR TEMP[14].z, TEMP[2].xxxx, IMM[1].zzzz\n"
+    "U2F TEMP[3].xyz, TEMP[14].xyzz\n"
+    "ADD TEMP[1].w, TEMP[3].xxxx, -TEMP[3].zzzz\n"
+    "FSGE TEMP[1].y, IMM[6].xxxx, |TEMP[1].wwww|\n"
+    "ADD TEMP[1].w, TEMP[3].xxxx, TEMP[3].zzzz\n"
+    "MUL TEMP[1].w, TEMP[1].wwww, IMM[4].zzzz\n"
+    "ADD TEMP[1].x, TEMP[1].wwww, -TEMP[3].yyyy\n"
+    "FSGE TEMP[1].z, TEMP[1].xxxx, IMM[6].yyyy\n"
+    "AND TEMP[1].y, TEMP[1].yyyy, TEMP[1].zzzz\n"
+    "FSGE TEMP[1].z, IMM[6].zzzz, TEMP[1].xxxx\n"
+    "AND TEMP[1].y, TEMP[1].yyyy, TEMP[1].zzzz\n"
+    "FSGE TEMP[1].z, IMM[6].wwww, TEMP[3].yyyy\n"
+    "AND TEMP[1].z, TEMP[1].yyyy, TEMP[1].zzzz\n"
+    "MUL_SAT TEMP[1].x, TEMP[1].xxxx, IMM[4].wwww\n"
+    "MUL TEMP[1].y, TEMP[3].yyyy, IMM[2].xxxx\n"
+    "NOT TEMP[1].w, CONST[0][3].xxxx\n"
+    "OR TEMP[1].z, TEMP[1].zzzz, TEMP[1].wwww\n"
+    "UIF TEMP[1].wwww\n"
+    "MOV TEMP[1].x, IMM[4].yyyy\n"
+    "MOV TEMP[1].y, IMM[4].xxxx\n"
+    "ENDIF\n"
+    "UIF TEMP[1].zzzz\n"
+    /* the source position: (d - pip + 0.5) * scale - 0.5, inside the source */
+    "INEG TEMP[3].x, CONST[0][1].xxxx\n"
+    "INEG TEMP[3].y, CONST[0][1].yyyy\n"
+    "UADD TEMP[3].x, TEMP[0].yyyy, TEMP[3].xxxx\n"
+    "UADD TEMP[3].y, TEMP[0].zzzz, TEMP[3].yyyy\n"
+    "U2F TEMP[3].xy, TEMP[3].xyyy\n"
+    "ADD TEMP[3].xy, TEMP[3].xyyy, CONST[0][4].zzzz\n"
+    "MUL TEMP[3].xy, TEMP[3].xyyy, CONST[0][4].xyyy\n"
+    "ADD TEMP[3].xy, TEMP[3].xyyy, CONST[0][4].wwww\n"
+    "MAX TEMP[3].xy, TEMP[3].xyyy, IMM[4].xxxx\n"
+    "U2F TEMP[4].xy, CONST[0][1].zwww\n"
+    "MIN TEMP[3].xy, TEMP[3].xyyy, TEMP[4].xyyy\n"
+    "FLR TEMP[4].xy, TEMP[3].xyyy\n"
+    "ADD TEMP[4].zw, TEMP[3].xxxy, -TEMP[4].xxxy\n"
+    /* x0 y0, x1 y1 (clamped), rows r0 r1, columns c0 c1 (word offsets), odd o0 o1 */
+    "F2U TEMP[5].xy, TEMP[4].xyyy\n"
+    "UADD TEMP[5].zw, TEMP[5].xxxy, IMM[1].wwww\n"
+    "UMIN TEMP[5].zw, TEMP[5].zzzw, CONST[0][1].zzzw\n"
+    "UMAD TEMP[6].x, TEMP[5].yyyy, CONST[0][2].yyyy, CONST[0][2].xxxx\n"
+    "UMAD TEMP[6].y, TEMP[5].wwww, CONST[0][2].yyyy, CONST[0][2].xxxx\n"
+    "USHR TEMP[6].z, TEMP[5].xxxx, IMM[1].wwww\n"
+    "SHL TEMP[6].z, TEMP[6].zzzz, IMM[5].xxxx\n"
+    "USHR TEMP[6].w, TEMP[5].zzzz, IMM[1].wwww\n"
+    "SHL TEMP[6].w, TEMP[6].wwww, IMM[5].xxxx\n"
+    "AND TEMP[7].x, TEMP[5].xxxx, IMM[1].wwww\n"
+    "AND TEMP[7].y, TEMP[5].zzzz, IMM[1].wwww\n"
+    "UADD TEMP[7].z, TEMP[6].xxxx, TEMP[6].zzzz\n"
+    "UADD TEMP[7].w, TEMP[6].xxxx, TEMP[6].wwww\n"
+    PIP_SAMPLE("8", "9", "TEMP[7].zzzz", "TEMP[7].xxxx")
+    PIP_SAMPLE("8", "10", "TEMP[7].wwww", "TEMP[7].yyyy")
+    "UADD TEMP[7].z, TEMP[6].yyyy, TEMP[6].zzzz\n"
+    "UADD TEMP[7].w, TEMP[6].yyyy, TEMP[6].wwww\n"
+    PIP_SAMPLE("8", "11", "TEMP[7].zzzz", "TEMP[7].xxxx")
+    PIP_SAMPLE("8", "12", "TEMP[7].wwww", "TEMP[7].yyyy")
+    "LRP TEMP[9].xyz, TEMP[4].zzzz, TEMP[10].xyzz, TEMP[9].xyzz\n"
+    "LRP TEMP[11].xyz, TEMP[4].zzzz, TEMP[12].xyzz, TEMP[11].xyzz\n"
+    "LRP TEMP[12].xyz, TEMP[4].wwww, TEMP[11].xyzz, TEMP[9].xyzz\n"
+    /* Y U V -> R G B */
+    "ADD TEMP[12].x, TEMP[12].xxxx, -IMM[2].zzzz\n"
+    "MUL TEMP[12].x, TEMP[12].xxxx, IMM[2].yyyy\n"
+    "ADD TEMP[12].yz, TEMP[12].yyzz, -IMM[2].wwww\n"
+    "MAD TEMP[13].x, TEMP[12].zzzz, IMM[3].xxxx, TEMP[12].xxxx\n"
+    "MAD TEMP[13].y, TEMP[12].yyyy, IMM[3].yyyy, TEMP[12].xxxx\n"
+    "MAD TEMP[13].y, TEMP[12].zzzz, IMM[3].zzzz, TEMP[13].yyyy\n"
+    "MAD TEMP[13].z, TEMP[12].yyyy, IMM[3].wwww, TEMP[12].xxxx\n"
+    "MUL_SAT TEMP[13].xyz, TEMP[13].xyzz, IMM[2].xxxx\n"
+    "MAD_SAT TEMP[13].xyz, TEMP[13].xyzz, TEMP[1].xxxx, TEMP[1].yyyy\n"
+    "MOV TEMP[13].w, IMM[4].yyyy\n"
+    "ELSE\n"
+    /* the screen's own pixel */
+    "U2F TEMP[13].xyz, TEMP[14].xyzz\n"
+    "MUL TEMP[13].xyz, TEMP[13].xyzz, IMM[2].xxxx\n"
+    "MOV TEMP[13].w, IMM[4].yyyy\n"
+    "ENDIF\n"
+    "MOV TEMP[15].xy, TEMP[0].yzzz\n"
+    "STORE IMAGE[0], TEMP[15].xyyy, TEMP[13], 2D, PIPE_FORMAT_R8G8B8A8_UNORM\n"
+    "ENDIF\n"
+    "END\n";
+
 /* the same in C, for the self-test: s and d as the CPU reads them (A << 24 | R << 16 | G << 8 | B) */
 static uint32 compMul(uint32 x, uint32 y) { return x == 255 ? y : y == 255 ? x : (x * y) >> 8; }
 static uint32 compRef(uint32 s, uint32 d, uint32 m, uint32 a8, uint32 mode) {
@@ -411,6 +548,7 @@ static void put(struct Stream *s, uint32 v) {
 
 #define COMP_SHADER 0x7002
 #define COMP16_SHADER 0x7003
+#define PIP_SHADER 0x7004 /* 1.30 */
 static void putShaderText(struct Stream *s, uint32 handle, const char *text, uint32 len, uint32 tokens) {
     put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SHADER, 5 + (len + 3) / 4));
     put(s, handle);
@@ -985,6 +1123,119 @@ static int compSelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
     return 1;
 }
 
+/* 1.30: the video overlay's kernel over one rectangle of the scanout (display coordinates,
+   inclusive, inside the PIP rectangle and the scanout). Not waited for: the update's flush follows
+   it in the device's queue. Its own fence (vgc_PipWait), so the board's readers of board memory
+   do not wait for it. */
+BOOL vgc_GpuPip(struct VGC *v, const struct VgcPipDraw *d, int32 x0, int32 y0, int32 x1, int32 y1) {
+    if (!v->pipShader || v->scanRes == 0) {
+        return FALSE;
+    }
+    union {
+        float f;
+        uint32 u;
+    } sx, sy, half, mhalf;
+    sx.f = (float)d->srcW / (float)(d->x1 - d->x0 + 1);
+    sy.f = (float)d->srcH / (float)(d->y1 - d->y0 + 1);
+    half.f = 0.5f;
+    mhalf.f = -0.5f;
+    struct ExecIFace *IExec = v->IExec;
+    IExec->MutexObtain(v->gpuLock);
+    struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
+    bindShader(&s, PIP_SHADER);
+    put(&s, VCMD(CCMD_SET_SHADER_IMAGES, 0, 2 + 5));
+    put(&s, SHADER_COMPUTE);
+    put(&s, 0);
+    put(&s, VIRGL_FORMAT_R8G8B8A8_UNORM);
+    put(&s, 2); /* PIPE_IMAGE_ACCESS_WRITE */
+    put(&s, 0); /* layers 0..0 */
+    put(&s, 0); /* level 0 */
+    put(&s, v->scanRes);
+    put(&s, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 20));
+    put(&s, SHADER_COMPUTE);
+    put(&s, 0);
+    put(&s, (uint32)x0);
+    put(&s, (uint32)y0);
+    put(&s, (uint32)(x1 - x0 + 1));
+    put(&s, 0);
+    put(&s, (uint32)d->x0);
+    put(&s, (uint32)d->y0);
+    put(&s, d->srcW - 1);
+    put(&s, d->srcH - 1);
+    put(&s, d->srcOff);
+    put(&s, d->srcBpr);
+    put(&s, (uint32)(v->scanSrc - v->mem));
+    put(&s, v->scanBpr);
+    put(&s, d->keyed ? ~0u : 0);
+    put(&s, 0x11001100); /* the key colour R 0x11 G 0 B 0x11 as the GPU reads the screen's word */
+    put(&s, v->memSize - 4);
+    put(&s, 0);
+    put(&s, sx.u);
+    put(&s, sy.u);
+    put(&s, half.u);
+    put(&s, mhalf.u);
+    put(&s, VCMD(CCMD_LAUNCH_GRID, 0, 8));
+    put(&s, 64);
+    put(&s, 1);
+    put(&s, 1);
+    put(&s, (uint32)(x1 - x0 + 64) / 64);
+    put(&s, (uint32)(y1 - y0 + 1));
+    put(&s, 1);
+    put(&s, 0);
+    put(&s, 0);
+    put(&s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
+    put(&s, 0x3FFE); /* images, textures, framebuffers, updates: the transfer and the display follow */
+    uint64 fence = 0;
+    uint32 handles[2] = {v->memBlob, v->scanRes};
+    BOOL ok = s.n <= s.max && v->IVGPU->Submit(v->session, v->ctx, s.w, s.n, handles, 2, &fence) == VGPU_OK;
+    if (ok) {
+        IExec->Forbid();
+        v->pipFence = fence;
+        v->pipKernels++;
+        IExec->Permit();
+    }
+    IExec->MutexRelease(v->gpuLock);
+    return ok;
+}
+
+/* until the last overlay kernel has run (its buffers are about to go) */
+void vgc_PipWait(struct VGC *v) {
+    if (v == NULL || v->pipKernels == 0) {
+        return;
+    }
+    v->IExec->Forbid();
+    uint64 fence = v->pipFence;
+    v->IExec->Permit();
+    v->IVGPU->WaitFence(v->session, fence, 2000);
+}
+
+/* the overlay's kernel, on its own: a host that cannot build it loses only the overlay */
+static void pipShaderInit(struct VGC *v) {
+    struct ExecIFace *IExec = v->IExec;
+    struct VGPUStatus st0, st1;
+    memset(&st0, 0, sizeof(st0));
+    memset(&st1, 0, sizeof(st1));
+    st0.structSize = st1.structSize = sizeof(st0);
+    IExec->MutexObtain(v->gpuLock);
+    v->IVGPU->GetStatus(&st0);
+    uint32 max = 16 + sizeof(csPip) / 4;
+    uint32 *w = IExec->AllocVecTags(max * 4, AVT_Type, MEMF_SHARED, TAG_DONE);
+    int ok = 0;
+    if (w) {
+        struct Stream s = {w, 0, max};
+        putShaderText(&s, PIP_SHADER, csPip, sizeof(csPip), 8192);
+        uint64 fence = 0;
+        ok = s.n <= s.max && v->IVGPU->Submit(v->session, v->ctx, s.w, s.n, &v->memBlob, 1, &fence) == VGPU_OK &&
+             v->IVGPU->WaitFence(v->session, fence, 2000) == VGPU_OK;
+        IExec->FreeVec(w);
+    }
+    v->IVGPU->GetStatus(&st1);
+    IExec->MutexRelease(v->gpuLock);
+    v->pipShader = ok && st1.hostErrors == st0.hostErrors;
+    IExec->DebugPrintF("[vividus.chip] overlay kernel %s (host errors %ld)\n", v->pipShader ? "ready" : "failed",
+                       st1.hostErrors - st0.hostErrors);
+}
+
 /* At board start, after board memory went into the host-visible region: the kernel, board
    memory as its shader buffer, the scratch area at the top, and a self-test. */
 void vgc_GpuInit(struct VGC *v) {
@@ -1085,4 +1336,5 @@ void vgc_GpuInit(struct VGC *v) {
         IExec->DebugPrintF("[vividus.chip] GPU composite 16-bit %s (self-test %s, %ld half words wrong)\n",
                            v->comp16On ? "on" : "off", ok16 ? "ran" : "failed", bad16);
     }
+    pipShaderInit(v); /* 1.30 */
 }

@@ -465,6 +465,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
                 BIF_VBLANKINTERRUPT;
 #endif
     bi->RGBFormats = RGBFF_CLUT | RGBFF_R5G6B5PC | RGBFF_A8R8G8B8;
+    vgc_PipInit(v, bi); /* 1.30: BIF_VIDEOWINDOW when the overlay can be drawn */
     bi->SoftSpriteFlags = RGBFF_CLUT | RGBFF_R5G6B5PC | RGBFF_A8R8G8B8;
     bi->ChipFlags = 0;
     bi->CardFlags = 0;

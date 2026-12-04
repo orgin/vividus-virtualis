@@ -28,7 +28,7 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 29
+#define VGC_REVISION 30
 #define VGC_DATE "4.12.2026"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -36,6 +36,7 @@
 #define VIRGL_FORMAT_X8R8G8B8_UNORM 4
 #define VIRGL_FORMAT_B5G6R5_UNORM 7
 #define VIRGL_FORMAT_R8_UNORM 64
+#define VIRGL_FORMAT_R8G8B8A8_UNORM 67
 #define VIRGL_BIND_RENDER_TARGET (1 << 1)
 #define VIRGL_BIND_SAMPLER_VIEW (1 << 3)
 #define VIRGL_BIND_SCANOUT (1 << 18)
@@ -53,6 +54,42 @@
 #define MAX_WAITERS 32 /* 1.17: was 8 (a ninth WaitVerticalSync returned at once); more wait on a timer */
 #define MAX_COMPOSERS 4
 #define VGC_OFFGRACE (500 * 1000) /* us: the display off this long loses its picture (flush.c) */
+
+/* 1.30: the video overlay (pip.c): CreateFeature's record */
+struct VgcPip {
+    uint32 magic;
+    uint32 format;            /* the source's RGBFTYPE */
+    uint16 srcW, srcH;
+    uint16 nbuf;              /* buffers (1..3) */
+    uint8 visible, work;      /* P96PIP_VisibleBuffer, P96PIP_WorkBuffer */
+    int32 left, top;          /* the PIP rectangle on the screen bitmap */
+    uint32 width, height;
+    uint32 active, onboard, occlusion, color, pen, brightness;
+    struct BitMap *bm[3];
+    uint8 *mem[3];            /* each buffer's memory (graphics.library's), bytes per row, in board memory? */
+    uint32 bpr[3];
+    uint8 onBoard[3];
+    uint32 rowBytes;          /* srcW * bytes per pixel */
+    uint8 *stage[2];          /* board memory copies of the buffers shown (vgc_AllocCardMem) */
+    uint32 stageBpr, stageNext;
+    uint64 stageFence[2];     /* the last kernel that read each */
+    uint8 showStage;          /* the staging area shown */
+    uint32 showOff, showBpr;  /* what the kernel reads: offset in board memory, bytes per row */
+    uint8 shown, showOk;      /* the buffer it is (or is a copy of) */
+    uint32 frames, copies;
+    uint64 firstUs, lastUs;   /* the first and last frame (vgc_UsNow) */
+};
+
+/* what the flush task draws (vgc_PipLockState): display coordinates, inclusive */
+struct VgcPipDraw {
+    int32 x0, y0, x1, y1;
+    uint32 srcOff, srcBpr, srcW, srcH, format;
+    uint32 keyed;             /* only over the key colour (other windows overlap) */
+    uint32 buffer;
+    uint32 serial;
+    uint32 single;            /* one buffer: drawn at every tick */
+    uint32 stage;             /* the staging area the kernel reads */
+};
 
 struct Alloc {
     uint32 off, size; /* sorted by off; size 0 = unused slot at the end */
@@ -175,6 +212,19 @@ struct VGC {
     struct Task *volatile composeTask; /* compose.task (its WaitBlitter calls do not count while hooks are wrapped) */
     volatile uint32 composeWrapped;    /* the shown screen's compose hook is wrapped */
     APTR composePan;            /* flush task: panMem when it last asked for a compose scan */
+
+    /* 1.30: the video overlay (pip.c) */
+    int pipOn;                  /* it can be drawn (GPU 2D on blob board memory) */
+    int pipShader;              /* gpu.c: its kernel was built */
+    APTR pipLock;
+    struct VgcPip *pip;         /* the open overlay (one at a time), NULL none */
+    volatile uint32 pipSerial;  /* bumped by every change to it */
+    uint32 pipSeen;             /* flush task: pipSerial when it last drew */
+    WORD pipShown[4];           /* flush task: where it drew the overlay last (empty: [2] < [0]) */
+    uint32 pipDrawn;            /* flush task: the buffer it drew last */
+    int pipSingle;              /* flush task: a one-buffer overlay (drawn at every tick) */
+    uint64 pipFence;            /* the last overlay kernel's fence */
+    uint32 pipKernels;          /* overlay kernels sent */
 };
 
 extern struct VGC *g_vgc;
@@ -265,6 +315,14 @@ BOOL vgc_GpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, 
 uint16 vgc_Comp16Ref(uint16 s, uint16 d, uint32 ea);
 BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp,
                       uint32 w, uint32 h, uint32 mode, uint32 a8);
+/* pip.c, gpu.c: the video overlay */
+void vgc_PipInit(struct VGC *v, struct BoardInfo *bi);
+void vgc_PipFunctions(struct BoardInfo *bi);
+BOOL vgc_PipLockState(struct VGC *v, struct VgcPipDraw *d); /* pipLock held until vgc_PipUnlock */
+void vgc_PipUnlock(struct VGC *v);
+void vgc_PipKernelSent(struct VGC *v, const struct VgcPipDraw *d); /* with the lock held */
+void vgc_PipWait(struct VGC *v);
+BOOL vgc_GpuPip(struct VGC *v, const struct VgcPipDraw *d, int32 x0, int32 y0, int32 x1, int32 y1);
 /* composite.c */
 struct TagItem;
 ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, ULONG smrec, ULONG dmrec,

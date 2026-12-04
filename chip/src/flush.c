@@ -254,6 +254,7 @@ static BOOL buildScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 f
     v->scanH = h;
     v->scanFormat = format;
     v->scanBpr = bpr;
+    v->pipSeen = v->pipSerial - 1; /* 1.30: the overlay again, on the new scanout */
     IExec->DebugPrintF("[vividus.chip] scanout %ldx%ld format %ld at %p (bpr %ld)\n", w, h, format, src, bpr);
     return TRUE;
 }
@@ -322,6 +323,25 @@ static int32 flushAsync(struct VGC *v, const struct VGPUBox *box) {
     return rc;
 }
 
+/* 1.30: transfers box x0..x1, y0..y1 except the rectangle p (inside it): up to four bands. A 32-bit
+   screen (the overlay's). FALSE: a transfer failed. */
+static BOOL presentAround(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1, int32 px0, int32 py0, int32 px1,
+                          int32 py1) {
+    int32 r[4][4] = {{x0, y0, x1, py0 - 1}, {x0, py1 + 1, x1, y1}, {x0, py0, px0 - 1, py1}, {px1 + 1, py0, x1, py1}};
+    for (int i = 0; i < 4; i++) {
+        if (r[i][0] > r[i][2] || r[i][1] > r[i][3]) {
+            continue;
+        }
+        struct VGPUBox b = {(uint32)r[i][0], (uint32)r[i][1], 0, (uint32)(r[i][2] - r[i][0] + 1),
+                            (uint32)(r[i][3] - r[i][1] + 1), 1};
+        uint32 offset = (uint32)r[i][1] * v->scanBpr + (uint32)r[i][0] * 4;
+        if (v->IVGPU->TransferToHost(v->session, v->ctx, v->scanRes, &b, 0, v->scanBpr, 0, offset) != VGPU_OK) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 /* Shows a rectangle of the visible screen (scanout coordinates, clipped): one transfer from
    the screen bitmap (or the CLUT shadow) and a flush. With library 1.13 the flush is not
    waited for and one update is in flight at most: FALSE when the previous one has not been
@@ -360,6 +380,38 @@ static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1) {
         offset = y * stride + x * vgc_Bpp(v->scanFormat);
     }
     struct VGPUBox box = {x, y, 0, w, h, 1};
+    /* 1.30: the video overlay over part of the box: the rest is transferred, the overlay's kernel
+       writes every pixel of its part (the screen's, or the video over the key colour) */
+    struct VgcPipDraw pd;
+    if (v->pipOn && v->scanFormat == RGBFB_A8R8G8B8) {
+        BOOL drawn = FALSE;
+        if (vgc_PipLockState(v, &pd)) {
+            int32 px0 = pd.x0 > x0 ? pd.x0 : x0, py0 = pd.y0 > y0 ? pd.y0 : y0;
+            int32 px1 = pd.x1 < x1 ? pd.x1 : x1, py1 = pd.y1 < y1 ? pd.y1 : y1;
+            if (px0 <= px1 && py0 <= py1) {
+                drawn = presentAround(v, x0, y0, x1, y1, px0, py0, px1, py1) && vgc_GpuPip(v, &pd, px0, py0, px1, py1);
+                if (drawn) {
+                    vgc_PipKernelSent(v, &pd);
+                    v->pipDrawn = pd.buffer;
+                    v->pipShown[0] = (WORD)(pd.x0 > 0 ? pd.x0 : 0);
+                    v->pipShown[1] = (WORD)(pd.y0 > 0 ? pd.y0 : 0);
+                    v->pipShown[2] = (WORD)(pd.x1 < (int32)v->scanW - 1 ? pd.x1 : (int32)v->scanW - 1);
+                    v->pipShown[3] = (WORD)(pd.y1 < (int32)v->scanH - 1 ? pd.y1 : (int32)v->scanH - 1);
+                }
+            }
+        }
+        vgc_PipUnlock(v);
+        if (drawn) {
+            int32 frc = v->asyncFlush ? flushAsync(v, &box) : v->IVGPU->FlushResource(v->session, v->scanRes, &box);
+            if (frc == VGPU_OK) {
+                v->flushes++;
+            } else {
+                v->flushErrors++;
+            }
+            return TRUE;
+        }
+        /* the kernel could not be sent: the box as before, without the overlay */
+    }
 #ifdef VGC_TIMING
     uint64 ta = vgc_UsNow();
     int32 trc = v->IVGPU->TransferToHost(v->session, v->ctx, v->scanRes, &box, 0, stride, 0, offset);
@@ -516,6 +568,26 @@ static void afterUpdate(struct VGC *v, BOOL full) {
     }
 }
 
+/* 1.30: the video overlay changed (a new frame, moved, opened or closed): where it was and where
+   it is go into the next update */
+static void pipTick(struct VGC *v) {
+    if (!v->pipOn || (v->pipSerial == v->pipSeen && !v->pipSingle)) {
+        return;
+    }
+    struct VgcPipDraw d;
+    BOOL on = vgc_PipLockState(v, &d);
+    vgc_PipUnlock(v);
+    unite(v->pending, v->pipShown);
+    if (on) {
+        WORD r[4] = {(WORD)(d.x0 > 0 ? d.x0 : 0), (WORD)(d.y0 > 0 ? d.y0 : 0), (WORD)d.x1, (WORD)d.y1};
+        unite(v->pending, r);
+    } else {
+        empty(v->pipShown);
+    }
+    v->pipSingle = on && d.single; /* one buffer: shown again at every tick */
+    v->pipSeen = d.serial;
+}
+
 /* what the 2D functions drew on the visible screen (blitter regime) */
 static void takeDrawn(struct VGC *v) {
     WORD r[4];
@@ -580,6 +652,7 @@ static void flushTask(void) {
     v->composeAgain[2] = v->composeAgain[3] = -1;
     v->drawDirty[2] = v->drawDirty[3] = -1;
     v->drawSeen = v->drawSerial - 1; /* a full present first */
+    empty(v->pipShown);
     if (v->shareDirty && v->flushSig) {
         v->share->driverSignal = v->flushSig;
         v->share->driverTask = IExec->FindTask(NULL);
@@ -802,6 +875,7 @@ static void flushTask(void) {
         vgc_TakeComposed(v, v->pending);
         takeDrawn(v);
         pointerTick(v);
+        pipTick(v);
         uint64 t0 = vgc_UsNow();
         if (t0 < v->holdUntil) {
             VGC_COUNT(16);
