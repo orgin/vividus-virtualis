@@ -256,6 +256,120 @@ static const char csComp[] =
     "ENDIF\n"
     "END\n";
 
+/* 1.26: slot 50 on R5G6B5PC (16-bit screens), the kinds cpuComposite16 takes (IgnoreDestAlpha;
+   ea = a8, or mul(mask byte, a8) through a mask), with its arithmetic: each 5/6-bit channel
+   widened to 8 bits by bit replication, ea 255 takes the source pixel, else per channel
+   (s * ea >> 8) + (d * (255 - ea) >> 8), narrowed back by truncation (vgc_Comp16Ref). One thread
+   per destination word (two pixels, little-endian halves): a half outside the row keeps the
+   destination's pixel, so rows less than a word apart go in two dispatches (even rows, then odd
+   rows), as for copies. Buffer stores are whole words: no thread writes another's.
+   constants: [0] d0 dp s0 sp, [1] m0 mp w mode (2 mask), [2] A8 rowStep rowStart - */
+#define C16_SLOT(BADDR, VD, INSERT)                                                                    \
+    BADDR "USGE TEMP[3].y, TEMP[3].xxxx, TEMP[0].zzzz\n"                                               \
+          "USLT TEMP[3].z, TEMP[3].xxxx, TEMP[1].zzzz\n"                                               \
+          "AND TEMP[3].y, TEMP[3].yyyy, TEMP[3].zzzz\n"                                                \
+          "UIF TEMP[3].yyyy\n" /* off = B - drow, q = srow + off: the source pixel's half word */      \
+          "INEG TEMP[3].z, TEMP[0].zzzz\n"                                                             \
+          "UADD TEMP[3].z, TEMP[3].xxxx, TEMP[3].zzzz\n"                                               \
+          "UADD TEMP[3].w, TEMP[0].wwww, TEMP[3].zzzz\n"                                               \
+          "AND TEMP[4].y, TEMP[3].wwww, IMM[1].xxxx\n"                                                 \
+          "LOAD TEMP[5].x, BUFFER[0], TEMP[4].yyyy\n"                                                  \
+          "AND TEMP[4].z, TEMP[3].wwww, IMM[0].zzzz\n"                                                 \
+          "SHL TEMP[4].z, TEMP[4].zzzz, IMM[0].wwww\n"                                                 \
+          "USHR TEMP[5].x, TEMP[5].xxxx, TEMP[4].zzzz\n"                                               \
+          "AND TEMP[5].x, TEMP[5].xxxx, IMM[1].yyyy\n" VD /* ea: a8, or mul(mask, a8) */               \
+          "MOV TEMP[6].x, CONST[0][2].xxxx\n"                                                          \
+          "AND TEMP[6].y, CONST[0][1].wwww, IMM[0].zzzz\n"                                             \
+          "UIF TEMP[6].yyyy\n"                                                                         \
+          "USHR TEMP[4].z, TEMP[3].zzzz, IMM[2].zzzz\n"                                                \
+          "UADD TEMP[4].z, TEMP[1].xxxx, TEMP[4].zzzz\n"                                               \
+          "AND TEMP[4].w, TEMP[4].zzzz, IMM[1].xxxx\n"                                                 \
+          "LOAD TEMP[7].x, BUFFER[0], TEMP[4].wwww\n"                                                  \
+          "AND TEMP[4].w, TEMP[4].zzzz, IMM[0].wwww\n"                                                 \
+          "SHL TEMP[4].w, TEMP[4].wwww, IMM[0].wwww\n"                                                 \
+          "USHR TEMP[7].x, TEMP[7].xxxx, TEMP[4].wwww\n"                                               \
+          "AND TEMP[7].x, TEMP[7].xxxx, IMM[2].xxxx\n"                                                 \
+          "USNE TEMP[7].y, TEMP[7].xxxx, IMM[2].xxxx\n"                                                \
+          "UIF TEMP[7].yyyy\n"                                                                         \
+          "USEQ TEMP[7].z, CONST[0][2].xxxx, IMM[2].xxxx\n"                                            \
+          "UIF TEMP[7].zzzz\n"                                                                         \
+          "MOV TEMP[6].x, TEMP[7].xxxx\n"                                                              \
+          "ELSE\n"                                                                                     \
+          "UMUL TEMP[6].x, TEMP[7].xxxx, CONST[0][2].xxxx\n"                                           \
+          "USHR TEMP[6].x, TEMP[6].xxxx, IMM[2].yyyy\n"                                                \
+          "ENDIF\n"                                                                                    \
+          "ENDIF\n"                                                                                    \
+          "ENDIF\n" /* ea 255: the source pixel; else the blend of the widened channels */             \
+          "USEQ TEMP[7].y, TEMP[6].xxxx, IMM[2].xxxx\n"                                                \
+          "UIF TEMP[7].yyyy\n"                                                                         \
+          "MOV TEMP[8].x, TEMP[5].xxxx\n"                                                              \
+          "ELSE\n"                                                                                     \
+          "USHR TEMP[8].xyz, TEMP[5].xxxx, IMM[3]\n"                                                   \
+          "AND TEMP[8].xyz, TEMP[8], IMM[4]\n"                                                         \
+          "SHL TEMP[9].xyz, TEMP[8], IMM[5]\n"                                                         \
+          "USHR TEMP[8].xyz, TEMP[8], IMM[6]\n"                                                        \
+          "OR TEMP[8].xyz, TEMP[9], TEMP[8]\n"                                                         \
+          "USHR TEMP[9].xyz, TEMP[5].yyyy, IMM[3]\n"                                                   \
+          "AND TEMP[9].xyz, TEMP[9], IMM[4]\n"                                                         \
+          "SHL TEMP[4].xyz, TEMP[9], IMM[5]\n"                                                         \
+          "USHR TEMP[9].xyz, TEMP[9], IMM[6]\n"                                                        \
+          "OR TEMP[9].xyz, TEMP[4], TEMP[9]\n"                                                         \
+          "INEG TEMP[6].y, TEMP[6].xxxx\n"                                                             \
+          "UADD TEMP[6].y, TEMP[6].yyyy, IMM[2].xxxx\n"                                                \
+          "UMUL TEMP[8].xyz, TEMP[8], TEMP[6].xxxx\n"                                                  \
+          "USHR TEMP[8].xyz, TEMP[8], IMM[2].yyyy\n"                                                   \
+          "UMUL TEMP[9].xyz, TEMP[9], TEMP[6].yyyy\n"                                                  \
+          "USHR TEMP[9].xyz, TEMP[9], IMM[2].yyyy\n"                                                   \
+          "UADD TEMP[8].xyz, TEMP[8], TEMP[9]\n"                                                       \
+          "USHR TEMP[8].xyz, TEMP[8], IMM[5]\n"                                                        \
+          "SHL TEMP[8].xyz, TEMP[8], IMM[3]\n"                                                         \
+          "OR TEMP[8].x, TEMP[8].xxxx, TEMP[8].yyyy\n"                                                 \
+          "OR TEMP[8].x, TEMP[8].xxxx, TEMP[8].zzzz\n"                                                 \
+          "ENDIF\n" INSERT "ENDIF\n"
+
+static const char csComp16[] =
+    "COMP\n"
+    "PROPERTY CS_FIXED_BLOCK_WIDTH 64\n"
+    "PROPERTY CS_FIXED_BLOCK_HEIGHT 1\n"
+    "PROPERTY CS_FIXED_BLOCK_DEPTH 1\n"
+    "DCL SV[0], THREAD_ID\n"
+    "DCL SV[1], BLOCK_ID\n"
+    "DCL BUFFER[0]\n"
+    "DCL CONST[0][0..2]\n"
+    "DCL TEMP[0..9]\n"
+    "IMM[0] UINT32 {64, 4, 2, 3}\n"
+    "IMM[1] UINT32 {4294967292, 65535, 4294901760, 16}\n"
+    "IMM[2] UINT32 {255, 8, 1, 0}\n"
+    "IMM[3] UINT32 {11, 5, 0, 0}\n"
+    "IMM[4] UINT32 {31, 63, 31, 0}\n"
+    "IMM[5] UINT32 {3, 2, 3, 0}\n"
+    "IMM[6] UINT32 {2, 4, 2, 0}\n"
+    /* i = word in the row, y = row, drow / srow / mrow = the row's first byte */
+    "UMAD TEMP[0].x, SV[1].xxxx, IMM[0].xxxx, SV[0].xxxx\n"
+    "UMAD TEMP[0].y, SV[1].yyyy, CONST[0][2].yyyy, CONST[0][2].zzzz\n"
+    "UMAD TEMP[0].z, TEMP[0].yyyy, CONST[0][0].yyyy, CONST[0][0].xxxx\n"
+    "UMAD TEMP[0].w, TEMP[0].yyyy, CONST[0][0].wwww, CONST[0][0].zzzz\n"
+    "UMAD TEMP[1].x, TEMP[0].yyyy, CONST[0][1].yyyy, CONST[0][1].xxxx\n"
+    /* A = (drow & ~3) + 4i, the row ends at dEnd = drow + 2w */
+    "AND TEMP[1].y, TEMP[0].zzzz, IMM[1].xxxx\n"
+    "UMAD TEMP[1].y, TEMP[0].xxxx, IMM[0].yyyy, TEMP[1].yyyy\n"
+    "UMAD TEMP[1].z, CONST[0][1].zzzz, IMM[0].zzzz, TEMP[0].zzzz\n"
+    "USLT TEMP[3].x, TEMP[1].yyyy, TEMP[1].zzzz\n"
+    "UIF TEMP[3].xxxx\n"
+    "LOAD TEMP[4].x, BUFFER[0], TEMP[1].yyyy\n"
+    "MOV TEMP[2].x, TEMP[4].xxxx\n"
+    "MOV TEMP[2].y, TEMP[4].xxxx\n"
+    C16_SLOT("MOV TEMP[3].x, TEMP[1].yyyy\n", "AND TEMP[5].y, TEMP[2].yyyy, IMM[1].yyyy\n",
+             "AND TEMP[2].x, TEMP[2].xxxx, IMM[1].zzzz\n"
+             "OR TEMP[2].x, TEMP[2].xxxx, TEMP[8].xxxx\n")
+    C16_SLOT("UADD TEMP[3].x, TEMP[1].yyyy, IMM[0].zzzz\n", "USHR TEMP[5].y, TEMP[2].yyyy, IMM[1].wwww\n",
+             "AND TEMP[2].x, TEMP[2].xxxx, IMM[1].yyyy\n"
+             "SHL TEMP[8].x, TEMP[8].xxxx, IMM[1].wwww\n"
+             "OR TEMP[2].x, TEMP[2].xxxx, TEMP[8].xxxx\n")
+    "STORE BUFFER[0].x, TEMP[1].yyyy, TEMP[2].xxxx\n"
+    "ENDIF\n"
+    "END\n";
+
 /* the same in C, for the self-test: s and d as the CPU reads them (A << 24 | R << 16 | G << 8 | B) */
 static uint32 compMul(uint32 x, uint32 y) { return x == 255 ? y : y == 255 ? x : (x * y) >> 8; }
 static uint32 compRef(uint32 s, uint32 d, uint32 m, uint32 a8, uint32 mode) {
@@ -287,12 +401,13 @@ static void put(struct Stream *s, uint32 v) {
 }
 
 #define COMP_SHADER 0x7002
-static void putShaderText(struct Stream *s, uint32 handle, const char *text, uint32 len) {
+#define COMP16_SHADER 0x7003
+static void putShaderText(struct Stream *s, uint32 handle, const char *text, uint32 len, uint32 tokens) {
     put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SHADER, 5 + (len + 3) / 4));
     put(s, handle);
     put(s, SHADER_COMPUTE);
     put(s, len);
-    put(s, 1024); /* token budget */
+    put(s, tokens); /* token budget */
     put(s, 0);    /* compute: shared memory */
     for (uint32 i = 0; i < len; i += 4) {
         uint32 v = 0;
@@ -310,8 +425,9 @@ static void bindShader(struct Stream *s, uint32 handle) {
 }
 
 static void putShader(struct Stream *s) {
-    putShaderText(s, COPY_SHADER, csCopy, sizeof(csCopy)); /* with the NUL */
-    putShaderText(s, COMP_SHADER, csComp, sizeof(csComp));
+    putShaderText(s, COPY_SHADER, csCopy, sizeof(csCopy), 1024); /* with the NUL */
+    putShaderText(s, COMP_SHADER, csComp, sizeof(csComp), 1024);
+    putShaderText(s, COMP16_SHADER, csComp16, sizeof(csComp16), 8192); /* 1.26: twice the pixel code */
 }
 
 /* one rectangle, offsets in board memory; a barrier after each dispatch */
@@ -389,6 +505,46 @@ static void putComp(struct Stream *s, uint32 d0, uint32 dp, uint32 s0, uint32 sp
     put(s, 0);
     put(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
     put(s, BARRIER_SHADER_BUFFER);
+}
+
+/* 1.26: one 16-bit composite rectangle: w x h pixels, offsets in board memory (even) */
+static void putComp16(struct Stream *s, uint32 d0, uint32 dp, uint32 s0, uint32 sp, uint32 m0, uint32 mp, uint32 w,
+                      uint32 h, uint32 mode, uint32 a8) {
+    uint32 split = h > 1 && dp - 2 * w < 4; /* rows share edge words: even rows, then odd rows */
+    uint32 words = (2 + 2 * w + 3) / 4;
+    bindShader(s, COMP16_SHADER);
+    for (uint32 pass = 0; pass <= split; pass++) {
+        uint32 rows = split ? (h + 1 - pass) / 2 : h;
+        if (rows == 0) {
+            continue;
+        }
+        put(s, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 12));
+        put(s, SHADER_COMPUTE);
+        put(s, 0);
+        put(s, d0);
+        put(s, dp);
+        put(s, s0);
+        put(s, sp);
+        put(s, m0);
+        put(s, mp);
+        put(s, w);
+        put(s, mode);
+        put(s, a8);
+        put(s, split ? 2 : 1);
+        put(s, pass);
+        put(s, 0);
+        put(s, VCMD(CCMD_LAUNCH_GRID, 0, 8));
+        put(s, 64);
+        put(s, 1);
+        put(s, 1);
+        put(s, (words + 63) / 64);
+        put(s, rows);
+        put(s, 1);
+        put(s, 0);
+        put(s, 0);
+        put(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
+        put(s, BARRIER_SHADER_BUFFER);
+    }
 }
 
 static int submit(struct VGC *v, struct Stream *s) {
@@ -679,6 +835,110 @@ BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, ui
     return ok;
 }
 
+/* 1.26: slot 50 on R5G6B5PC (composite.c, the kinds cpuComposite16 takes: mode has 4), with
+   the 32-bit thresholds in pixels. On the CPU this blend cost ~17 ns a pixel under emulation (a
+   320x240 inactive window 1.3 ms per frame; Seascape inactive at 16 bits ~52 fps against ~173 at
+   32, where the GPU did it). FALSE: the CPU does it. */
+BOOL vgc_GpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp,
+                        uint32 w, uint32 h, uint32 mode, uint32 a8) {
+    if (v == NULL || !v->gpuOn || !v->comp16On || !(mode & 4) || w == 0 || h == 0) {
+        return FALSE;
+    }
+    uint32 px4 = w * h * 4; /* as many bytes as at 32 bits: the thresholds count pixels */
+    int presenting = v->presentSeen != 0 && vgc_UsNow() - v->presentSeen <= 250000;
+    if (px4 < (presenting ? VGC_COMPGLMIN : v->compMin) && !gpuBusy(v)) {
+        return FALSE;
+    }
+    const uint8 *lo = v->mem, *hi = v->mem + v->allocSize;
+    const uint8 *sEnd = src + (h - 1) * sp + w * 2, *dEnd = dst + (h - 1) * dp + w * 2;
+    if (src < lo || sEnd > hi || dst < lo || dEnd > hi || ((uint32)(src - lo) & 1) || ((uint32)(dst - lo) & 1) ||
+        (sp & 1) || (dp & 1) || dp < 2 * w || (src < dEnd && dst < sEnd)) {
+        return FALSE;
+    }
+    uint32 m0 = 0;
+    if (mode & 2) {
+        const uint8 *mEnd = msk + (h - 1) * mp + w;
+        if (msk < lo || mEnd > hi) {
+            return FALSE;
+        }
+        m0 = (uint32)(msk - lo);
+    }
+    struct ExecIFace *IExec = v->IExec;
+    presentWait(v); /* a GL frame presented into the source (another context) first */
+    IExec->MutexObtain(v->gpuLock);
+    struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
+    putComp16(&s, (uint32)(dst - lo), dp, (uint32)(src - lo), sp, m0, mp, w, h, mode, a8);
+    BOOL ok = submit(v, &s);
+    IExec->MutexRelease(v->gpuLock);
+    if (ok) {
+        v->gpuComps++;
+    }
+    return ok;
+}
+
+/* 1.26: the 16-bit kernel against vgc_Comp16Ref in the scratch area: five rectangles with
+   every source/destination half-word alignment, odd widths, a mask, constant alphas, a copy,
+   and rows sharing edge words; every byte of each destination area is checked (the halves
+   outside a row must stay). Pixels are stored as the CPU reads them (little-endian 565). */
+static uint16 c16Src(uint32 i) { return (uint16)(i * 2654435761u >> 7); }
+static uint16 c16Dst(uint32 k, uint32 i) { return (uint16)((i + k * 977u) * 40503u >> 3); }
+static uint8 c16Msk(uint32 i) { return (uint8)(i * 13 + 5 + (i % 7 == 0 ? 250 : 0)); }
+
+static int comp16SelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
+    static const struct {
+        uint32 soff, doff, w, h, dp, mode, a8;
+    } c[5] = {
+        {0, 2, 64, 1, 256, 4, 127}, /* constant alpha, destination at a half word */
+        {2, 0, 63, 1, 256, 6, 255}, /* the mask alone, source at a half word, odd width */
+        {2, 2, 63, 2, 256, 6, 102}, /* mask times alpha, both at half words, two rows */
+        {0, 2, 61, 1, 256, 5, 255}, /* opaque copy */
+        {0, 0, 31, 3, 62, 6, 204},  /* rows sharing their edge words: two dispatches */
+    };
+    uint8 *t = v->mem + v->scratchOff + 16384;
+    const uint32 srcOff = 0, mskOff = 1024, dstOff = 2048, dstSize = 1024; /* per case */
+    uint16 *src = (uint16 *)(t + srcOff);
+    for (uint32 i = 0; i < 300; i++) {
+        src[i] = c16Src(i);
+        t[mskOff + i] = c16Msk(i);
+    }
+    for (uint32 k = 0; k < 5; k++) {
+        uint16 *d = (uint16 *)(t + dstOff + k * dstSize);
+        for (uint32 i = 0; i < dstSize / 2; i++) {
+            d[i] = c16Dst(k, i);
+        }
+        uint32 base = v->scratchOff + 16384;
+        putComp16(s, base + dstOff + k * dstSize + c[k].doff, c[k].dp, base + srcOff + c[k].soff, 128,
+                  base + mskOff, 64, c[k].w, c[k].h, c[k].mode, c[k].a8);
+    }
+    if (!submit(v, s) || v->IVGPU->WaitFence(v->session, v->gpuFence, 2000) != VGPU_OK) {
+        return 0;
+    }
+    v->gpuWaited = v->gpuSubmitted;
+    *bad = 0;
+    for (uint32 k = 0; k < 5; k++) {
+        const uint16 *d = (const uint16 *)(t + dstOff + k * dstSize);
+        for (uint32 i = 0; i < dstSize / 2; i++) {
+            uint16 want = c16Dst(k, i);
+            uint32 b = 2 * i; /* byte in the area */
+            if (b >= c[k].doff) {
+                uint32 rel = b - c[k].doff, y = rel / c[k].dp, x = (rel % c[k].dp) / 2;
+                if (y < c[k].h && x < c[k].w) {
+                    uint32 si = (c[k].soff + y * 128) / 2 + x, mi = y * 64 + x;
+                    uint32 ea = (c[k].mode & 2) ? (t[mskOff + mi] == 255 ? c[k].a8
+                                                   : c[k].a8 == 255 ? t[mskOff + mi]
+                                                                    : (t[mskOff + mi] * c[k].a8) >> 8)
+                                                : c[k].a8;
+                    want = vgc_Comp16Ref(src[si], want, ea);
+                }
+            }
+            if (d[i] != want) {
+                (*bad)++;
+            }
+        }
+    }
+    return 1;
+}
+
 /* the composite kernel against compRef in the scratch area: 64 pixels, four modes */
 static int compSelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
     uint8 *t = v->mem + v->scratchOff + 8192;
@@ -736,7 +996,7 @@ void vgc_GpuInit(struct VGC *v) {
     }
     v->gpuLock = IExec->AllocSysObjectTags(ASOT_MUTEX, ASOMUTEX_Recursive, FALSE, TAG_DONE);
     v->gpuCmd = IExec->AllocVecTags(GPU_CMD_WORDS * 4, AVT_Type, MEMF_SHARED, TAG_DONE);
-    uint32 initMax = 256 + sizeof(csCopy) / 4 + sizeof(csComp) / 4;
+    uint32 initMax = 256 + sizeof(csCopy) / 4 + sizeof(csComp) / 4 + sizeof(csComp16) / 4;
     uint32 *init = IExec->AllocVecTags(initMax * 4, AVT_Type, MEMF_SHARED, TAG_DONE);
     if (!v->gpuLock || !v->gpuCmd || !init) {
         if (init) {
@@ -804,5 +1064,16 @@ void vgc_GpuInit(struct VGC *v) {
         v->compWhy = cok ? VGPU_WHY_TESTWRONG : VGPU_WHY_TESTFAILED;
         IExec->DebugPrintF("[vividus.chip] GPU composite off: self-test %s (%ld pixels wrong)\n", cok ? "wrong" : "failed",
                            cbad);
+    }
+    /* 1.26: the 16-bit kernel, tested on its own (16-bit composites stay on the CPU without it) */
+    if (v->compOn) {
+        uint32 bad16 = 0;
+        struct Stream c16 = {v->gpuCmd, 0, GPU_CMD_WORDS};
+        IExec->MutexObtain(v->gpuLock);
+        int ok16 = comp16SelfTest(v, &c16, &bad16);
+        IExec->MutexRelease(v->gpuLock);
+        v->comp16On = ok16 && bad16 == 0;
+        IExec->DebugPrintF("[vividus.chip] GPU composite 16-bit %s (self-test %s, %ld half words wrong)\n",
+                           v->comp16On ? "on" : "off", ok16 ? "ran" : "failed", bad16);
     }
 }

@@ -12,7 +12,8 @@
  *   - IgnoreDestAlpha with the source's alpha or an 8-bit mask, times SrcAlpha,
  *   - no flags with a mask (times SrcAlpha), or with the source's alpha and no SrcAlpha.
  * Their results equal graphics.library's own bit for bit (tools/comptest). 1.23: the same kinds
- * with R5G6B5PC onto R5G6B5PC (16-bit screens) on the CPU (cpuComposite16; tools/comptest16).
+ * with R5G6B5PC onto R5G6B5PC (16-bit screens) on the CPU (cpuComposite16; tools/comptest16);
+ * 1.26: on the GPU too (vgc_GpuComposite16), with the CPU as the fallback.
  * Everything else
  * (scaling, colours, destination alpha or masks, other operators, bitmaps in RAM, overlapping
  * source and destination) stays graphics.library's.
@@ -183,6 +184,11 @@ static inline uint16 to565le(uint32 c) {
     return (uint16)(((v & 0xFF) << 8) | (v >> 8));
 }
 
+/* 1.26: one pixel of the above (gpu.c's 16-bit self-test checks the GPU kernel against it) */
+uint16 vgc_Comp16Ref(uint16 s, uint16 d, uint32 ea) {
+    return ea == 255 ? s : to565le(blendPx(x888(s), x888(d), ea));
+}
+
 static BOOL cpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk,
                            uint32 mp, uint32 w, uint32 h, uint32 mode, uint32 a8) {
     if (!(mode & 4) || w == 0 || h == 0) {
@@ -321,7 +327,8 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
 #ifdef VGC_OPSTATS
     uint32 opsT0 = vgc_Tb();
 #endif
-    if (bpp == 2 ? cpuComposite16(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)
+    if (bpp == 2 ? vgc_GpuComposite16(v, dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
+                       cpuComposite16(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)
                  : vgc_GpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
                        vgc_H2DComposite(dst, dp, src, sp, msk, mp, w, h, mode, a8) ||
                        cpuComposite(v, dst, dp, src, sp, msk, mp, w, h, mode, a8)) {

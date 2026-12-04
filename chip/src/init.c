@@ -313,7 +313,7 @@ void vgc_ShareInfo(struct VGC *v) {
     c.boardMemorySize = v->memSize;
     c.gpu2D = v->gpuOn != 0;
     c.gpu2DWhy = v->gpuOn ? VGPU_WHY_NONE : v->gpuWhy;
-    c.gpuComposite = v->compOn != 0;
+    c.gpuComposite = v->compOn ? 1 | (v->comp16On ? 2 : 0) : 0; /* 1.26: bit 1, 16-bit screens too */
     c.gpuCompositeWhy = v->compOn ? VGPU_WHY_NONE : v->compWhy;
     c.asyncUpdates = v->asyncFlush != 0;
     c.composeHooks = v->composeHooks && !vgc_ComposeScanFailed();

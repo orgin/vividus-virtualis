@@ -32,8 +32,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#define PROBE_VERSION "1.1"
-static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe " PROBE_VERSION " (1.12.2026)\0";
+#define PROBE_VERSION "1.2"
+static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe " PROBE_VERSION " (4.12.2026)\0";
 
 struct GraphicsIFace *IGraphics;
 struct IntuitionIFace *IIntuition;
@@ -172,6 +172,12 @@ static void onOff(const char *label, uint32 on, uint32 w, const char *whyText) {
 
 /* ---- the Workbench screen ------------------------------------------------------------------ */
 
+/* 1.2: the Workbench's depth and compositing, for the window-effects line */
+static uint32 wbDepth, wbComposited;
+/* 1.2: vividus.chip 1.26 sets this bit of VGPUChipInfo.gpuComposite when its 16-bit kernel
+   passed its self-test (bit 0: on the host GPU at all) */
+#define CHIP_COMPOSITE16 2
+
 static void workbenchLine(void) {
     if (IIntuition == NULL || IGraphics == NULL) {
         line("Workbench card:", "unknown");
@@ -220,6 +226,8 @@ static void workbenchLine(void) {
     }
     line("Workbench card:", "%s, %dx%d, %lu-bit%s", card, scr->Width, scr->Height, (unsigned long)depth,
          comp ? ", composited" : "");
+    wbDepth = depth;
+    wbComposited = comp != 0;
     IIntuition->UnlockPubScreen(NULL, scr);
 }
 
@@ -430,7 +438,21 @@ int main(void) {
         } else {
             line("2D copies, fills:", "Via CPU (%s)", why(f.chip.gpu2DWhy));
         }
-        if (f.host2D) {
+        /* 1.2: by the Workbench's depth. Before vividus.chip 1.26 the host GPU (and Celeritas host
+           2D) blended only 32-bit screens' effects; 16-bit ones were the CPU's (1.1 said "Via host
+           GPU" there too). 1.26 does 16-bit ones on the host GPU when its self-test passed. */
+        int gpu16 = (f.chip.version > 1 || f.chip.revision >= 26) && (f.chip.gpuComposite & CHIP_COMPOSITE16);
+        const char *why16 = f.chip.version > 1 || f.chip.revision >= 26 ? "the host GPU's 16-bit self-test failed"
+                                                                       : "vividus.chip 1.26 does them on the host GPU";
+        if (wbDepth == 8 || (wbDepth != 0 && !wbComposited)) {
+            line("Window effects:", "None (this screen is not composited)");
+        } else if (wbDepth == 16 && f.chip.gpuComposite) {
+            if (gpu16) {
+                line("Window effects:", "Via host GPU%s", f.host2D ? " (Celeritas host 2D does 32-bit screens')" : "");
+            } else {
+                line("Window effects:", "Via CPU on 16-bit screens (%s)", why16);
+            }
+        } else if (f.host2D) {
             line("Window effects:", "Via host CPU (Celeritas host 2D)%s",
                  f.chip.gpuComposite ? ", large ones during GL frames via host GPU" : "");
         } else if (f.chip.gpuComposite) {

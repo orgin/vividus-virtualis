@@ -28,8 +28,8 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 25
-#define VGC_DATE "3.12.2026"
+#define VGC_REVISION 26
+#define VGC_DATE "4.12.2026"
 
 /* virgl formats and binds (virgl_hw.h) */
 #define VIRGL_FORMAT_B8G8R8X8_UNORM 2
@@ -83,6 +83,7 @@ struct VGC {
     uint32 gpuMin;                  /* bytes per copy from which the GPU does it */
     uint32 gpuCopies, gpuFills, gpuComps, cpuComps; /* cpuComps: 1.13, composite.c's CPU blends */
     int compOn;                  /* slot 50 on the GPU (composite.c) */
+    int comp16On;                /* 1.26: and on 16-bit screens (its own self-test) */
     int h2dOn;                   /* host 2D through Celeritas (host2d.c) */
     uint32 h2dOps, h2dRefused;
     int shareHost2D;             /* 1.19, library 1.21: share->host2D and its counters exist */
@@ -259,6 +260,9 @@ void vgc_GpuWait(struct VGC *v);
 void vgc_GpuWaitBoard(struct VGC *v);
 BOOL vgc_GpuCopy(struct VGC *v, const uint8 *src, uint32 sp, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 op);
 BOOL vgc_GpuFill(struct VGC *v, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 bpp, uint32 color, uint32 op);
+BOOL vgc_GpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp,
+                        uint32 w, uint32 h, uint32 mode, uint32 a8);
+uint16 vgc_Comp16Ref(uint16 s, uint16 d, uint32 ea);
 BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp,
                       uint32 w, uint32 h, uint32 mode, uint32 a8);
 /* composite.c */
