@@ -32,7 +32,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define PROBE_VERSION "1.2"
+#define PROBE_VERSION "1.3"
 static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe " PROBE_VERSION " (4.12.2026)\0";
 
 struct GraphicsIFace *IGraphics;
@@ -477,7 +477,10 @@ int main(void) {
             const char *what;
             uint32 n;
         } paths[] = {
-            {"into the screen", f.presentsDirect},     {"via host GPU", f.presentsGpu},
+            /* 1.3: of the frames into the screen, those the host GPU wrote (vividus.library 1.24, blob) */
+            {"into the screen", f.presentsDirect - f.presentsDirectGpu},
+            {"into the screen via host GPU", f.presentsDirectGpu},
+            {"via host GPU", f.presentsGpu},
             {"copied by the host", f.presentsTransfer}, {"via a board bitmap", f.presentsBoard},
             {"via RAM", f.presentsRam},                 {"converted by the CPU", f.presentsRefused},
             {"dropped", f.presentsDropped},

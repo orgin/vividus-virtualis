@@ -26,6 +26,8 @@
 #include <dos/dos.h>
 #include <intuition/intuition.h>
 #include <graphics/gfx.h>
+#include <graphics/layers.h>
+#include <graphics/modeid.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/intuition.h>
@@ -744,6 +746,212 @@ static int tPresent(int frames) {
     }
     IIntuition->UnlockPubScreen(NULL, scr);
     printf("%s\n", ok ? "PASS: frames presented into the window" : "FAIL");
+    return ok;
+}
+
+/* ---- directcheck [16|32] (1.24): a known picture presented straight into the screen, read back
+   with ReadPixelArray. 0 or nothing: on the Workbench; 16 / 32: on an own screen of that depth
+   (the Workbench's size and monitor, no compositing), as a fullscreen program has it. The window
+   (simple refresh, odd place and size) has a borderless window over its middle, so the frame
+   goes in several pieces. Twice: a resource without and with VIRGL_RESOURCE_Y_0_TOP. Checks:
+   every visible pixel is the picture, the covering window and the pixels beside the frame are
+   untouched (16-bit edge words). Prints which way the frames went and a checksum of what was
+   read: run once with ENV:Vividus/GpuDirect=0 and once without, the checksums must match. On a
+   composited screen the frame goes into the window's own bitmap and the compositor blends it:
+   the way is reported, the pixels are not compared. */
+static uint32 pat32(uint32 x, uint32 y) {
+    return 0xFF000000u | ((x * 7 + y * 3) & 255) << 16 | (((x * 13) ^ (y * 5)) & 255) << 8 | ((x + y * 11) & 255);
+}
+static uint16 pat16(uint32 x, uint32 y) { return (uint16)(x * 37 + y * 101 + (x ^ y) * 7); }
+
+static int tDirectCheck(int depth) {
+    if ((IntuitionBase = IExec->OpenLibrary("intuition.library", 50)) == NULL ||
+        (IIntuition = (struct IntuitionIFace *)IExec->GetInterface(IntuitionBase, "main", 1, NULL)) == NULL ||
+        (GfxBase = IExec->OpenLibrary("graphics.library", 54)) == NULL ||
+        (IGraphics = (struct GraphicsIFace *)IExec->GetInterface(GfxBase, "main", 1, NULL)) == NULL) {
+        return 0;
+    }
+    struct Screen *wb = IIntuition->LockPubScreen(NULL), *own = NULL, *scr = wb;
+    if (depth == 16 || depth == 32) {
+        /* a mode of the Workbench's monitor and size with that depth (32: 24 or 32 planes) */
+        uint32 wbId = IGraphics->GetVPModeID(&wb->ViewPort), id = INVALID_ID, m = INVALID_ID;
+        while ((m = IGraphics->NextDisplayInfo(m)) != INVALID_ID && id == INVALID_ID) {
+            struct DimensionInfo dims;
+            if ((m & MONITOR_ID_MASK) == (wbId & MONITOR_ID_MASK) &&
+                IGraphics->GetDisplayInfoData(NULL, (UBYTE *)&dims, sizeof(dims), DTAG_DIMS, m) &&
+                dims.Nominal.MaxX - dims.Nominal.MinX + 1 == wb->Width &&
+                dims.Nominal.MaxY - dims.Nominal.MinY + 1 == wb->Height &&
+                (dims.MaxDepth == (uint32)depth || (depth == 32 && dims.MaxDepth == 24))) {
+                id = m;
+            }
+        }
+        own = id == INVALID_ID ? NULL
+                               : IIntuition->OpenScreenTags(NULL, SA_DisplayID, id, SA_Depth, depth, SA_Compositing, FALSE,
+                                                            SA_Title, "vividustest directcheck", SA_ShowTitle, TRUE,
+                                                            SA_Type, CUSTOMSCREEN, TAG_DONE);
+        if (own == NULL) {
+            printf("FAIL: no %d-bit screen (mode 0x%08lx)\n", depth, (unsigned long)id);
+            IIntuition->UnlockPubScreen(NULL, wb);
+            return 0;
+        }
+        scr = own;
+        IDOS->Delay(25);
+    }
+    uint32 pixf = IGraphics->GetBitMapAttr(scr->RastPort.BitMap, BMA_PIXELFORMAT);
+    uint32 fmt = pixf == PIXF_R5G6B5PC ? 7 : pixf == PIXF_A8R8G8B8 ? 3 : 0;
+    uint32 bpp = fmt == 7 ? 2 : 4;
+    const uint32 w = 301, h = 157, cw = 61, ch = 47;
+    struct Window *win =
+        fmt ? IIntuition->OpenWindowTags(NULL, own ? WA_CustomScreen : WA_PubScreen, scr, WA_Left, 201, WA_Top, 101,
+                                         WA_InnerWidth, w, WA_InnerHeight, h, WA_SimpleRefresh, TRUE, WA_DragBar, TRUE,
+                                         WA_Title, "vividustest directcheck", TAG_DONE)
+            : NULL;
+    int ok = win != NULL;
+    if (!ok) {
+        printf("FAIL: no window, or screen format %lu (needs R5G6B5PC or A8R8G8B8)\n", (unsigned long)pixf);
+    }
+    int32 sx = win ? win->LeftEdge + win->BorderLeft : 0, sy = win ? win->TopEdge + win->BorderTop : 0;
+    int32 cx = sx + 120, cy = sy + 40; /* the covering window, in screen coordinates */
+    struct Window *cover =
+        ok ? IIntuition->OpenWindowTags(NULL, own ? WA_CustomScreen : WA_PubScreen, scr, WA_Left, cx, WA_Top, cy,
+                                        WA_Width, cw, WA_Height, ch, WA_Borderless, TRUE, WA_SimpleRefresh, TRUE, TAG_DONE)
+           : NULL;
+    if (cover) {
+        IGraphics->SetAPen(cover->RPort, 1);
+        IGraphics->RectFill(cover->RPort, 0, 0, cw - 1, ch - 1);
+    }
+    int composited = win && win->WLayer && (win->WLayer->Flags & LAYEROFFSCREEN);
+    printf("screen %s: %lu-bit, %s; window inner at %ld,%ld, %lux%lu, a %lux%lu window over it at %ld,%ld\n",
+           own ? "own" : "Workbench", (unsigned long)(bpp * 8), composited ? "composited" : "not composited", (long)sx,
+           (long)sy, (unsigned long)w, (unsigned long)h, (unsigned long)cw, (unsigned long)ch, (long)cx, (long)cy);
+    ok = ok && cover;
+    const uint32 rw = w + 4, rbpr = rw * bpp; /* read: two pixels either side */
+    uint8 *before = ok ? IExec->AllocVecTags(rbpr * h, AVT_Type, MEMF_SHARED, TAG_DONE) : NULL;
+    uint8 *after = ok ? IExec->AllocVecTags(rbpr * h, AVT_Type, MEMF_SHARED, TAG_DONE) : NULL;
+    ok = ok && before && after;
+    int have124 = VividusBase->lib_Version > 1 || VividusBase->lib_Revision >= 24;
+    int have116 = VividusBase->lib_Version > 1 || VividusBase->lib_Revision >= 16;
+    for (uint32 flags = 0; ok && flags <= 1; flags++) {
+        struct VGPUResourceParams p = {PIPE_TEXTURE_2D, fmt, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, w, h, 1, 1, 0, 0,
+                                       flags, w * h * bpp};
+        uint32 rt = 0;
+        ok = check("CreateResource", IVividus->CreateResource(S, CTX, &p, &rt));
+        uint8 *t = ok ? IVividus->MapResource(S, rt) : NULL;
+        ok = ok && t;
+        for (uint32 y = 0; ok && y < h; y++) {
+            for (uint32 x = 0; x < w; x++) {
+                if (bpp == 4) {
+                    ((uint32 *)t)[y * w + x] = pat32(x, y);
+                } else {
+                    uint16 v = pat16(x, y);
+                    t[2 * (y * w + x)] = (uint8)v;
+                    t[2 * (y * w + x) + 1] = (uint8)(v >> 8);
+                }
+            }
+        }
+        struct VGPUBox box = {0, 0, 0, w, h, 1};
+        ok = ok && check("TransferToHost", IVividus->TransferToHost(S, CTX, rt, &box, 0, w * bpp, 0, 0)) &&
+             check("Wait", IVividus->Wait(S, rt, 5000));
+        IGraphics->ReadPixelArray(&scr->RastPort, sx - 2, sy, before, 0, 0, rbpr, pixf, rw, h);
+        struct VGPUFeatures f0, f1;
+        memset(&f0, 0, sizeof(f0));
+        memset(&f1, 0, sizeof(f1));
+        f0.structSize = f1.structSize = sizeof(f0);
+        if (have116) {
+            IVividus->GetFeatures(&f0);
+        }
+        ok = ok && check("PresentToRastPort",
+                         IVividus->PresentToRastPort(S, CTX, rt, &box, win->RPort, win->BorderLeft, win->BorderTop));
+        if (have116) {
+            IVividus->GetFeatures(&f1);
+        }
+        if (composited) {
+            IDOS->Delay(10); /* the compositor copies the window into the screen */
+        }
+        IGraphics->ReadPixelArray(&scr->RastPort, sx - 2, sy, after, 0, 0, rbpr, pixf, rw, h);
+        uint32 badPic = 0, badFlip = 0, badCover = 0, badSide = 0, sum = 2166136261u;
+        for (uint32 y = 0; ok && y < h; y++) {
+            for (uint32 x = 0; x < rw; x++) {
+                int32 X = sx - 2 + (int32)x, Y = sy + (int32)y;
+                const uint8 *a = after + y * rbpr + x * bpp, *b = before + y * rbpr + x * bpp;
+                int same = memcmp(a, b, bpp) == 0;
+                if (X >= cx && X < cx + (int32)cw && Y >= cy && Y < cy + (int32)ch) {
+                    badCover += !same;
+                } else if (x < 2 || x >= w + 2) {
+                    badSide += !same;
+                } else {
+                    uint32 px = x - 2;
+                    uint8 want[4], flip[4];
+                    if (bpp == 4) {
+                        uint32 v = pat32(px, y), u = pat32(px, h - 1 - y);
+                        memcpy(want, &v, 4);
+                        memcpy(flip, &u, 4);
+                        want[0] = flip[0] = a[0]; /* alpha as the screen keeps it */
+                    } else {
+                        uint16 v = pat16(px, y), u = pat16(px, h - 1 - y);
+                        want[0] = (uint8)v;
+                        want[1] = (uint8)(v >> 8);
+                        flip[0] = (uint8)u;
+                        flip[1] = (uint8)(u >> 8);
+                    }
+                    if (memcmp(a, want, bpp) && badPic++ < 3 && !composited) {
+                        printf("  pixel %lu,%lu: got %02x%02x%02x%02x, want %02x%02x%02x%02x\n", (unsigned long)px,
+                               (unsigned long)y, a[0], a[1], bpp == 4 ? a[2] : 0, bpp == 4 ? a[3] : 0, want[0],
+                               want[1], bpp == 4 ? want[2] : 0, bpp == 4 ? want[3] : 0);
+                    }
+                    badFlip += memcmp(a, flip, bpp) != 0;
+                    for (uint32 k = bpp == 4 ? 1 : 0; k < bpp; k++) {
+                        sum = (sum ^ a[k]) * 16777619u;
+                    }
+                }
+            }
+        }
+        uint32 dDirect = f1.presentsDirect - f0.presentsDirect, dGpu = f1.presentsDirectGpu - f0.presentsDirectGpu;
+        uint32 dWin = (f1.presentsGpu - f0.presentsGpu) + (f1.presentsTransfer - f0.presentsTransfer);
+        char pic[48];
+        if (composited) {
+            snprintf(pic, sizeof(pic), "not compared");
+        } else {
+            snprintf(pic, sizeof(pic), "%s (%lu wrong)",
+                     badPic == 0 ? "right" : badFlip == 0 ? "upside down" : "WRONG", (unsigned long)badPic);
+        }
+        printf("flags %lu: %s; picture %s, covering window %lu changed, beside the frame %lu changed; "
+               "checksum %08lx\n",
+               (unsigned long)flags,
+               !have116  ? "way unknown (library before 1.16)"
+               : dDirect ? (dGpu ? "into the screen by the host GPU" : have124 ? "into the screen, copied by the host"
+                                                                              : "into the screen")
+               : dWin    ? "into the window's bitmap (composited)"
+                         : "another way",
+               pic, (unsigned long)badCover, (unsigned long)badSide, (unsigned long)sum);
+        if (composited) {
+            /* the compositor blends inactive windows (and fades new ones) into the screen: the
+               pixels are not the picture's; only the way is reported */
+            printf("  (composited screen: the compositor blends inactive windows into it)\n");
+        } else {
+            ok = ok && (badPic == 0 || badFlip == 0) && badCover == 0 && badSide == 0;
+        }
+        if (rt) {
+            IVividus->DestroyResource(S, rt);
+        }
+    }
+    if (before) {
+        IExec->FreeVec(before);
+    }
+    if (after) {
+        IExec->FreeVec(after);
+    }
+    if (cover) {
+        IIntuition->CloseWindow(cover);
+    }
+    if (win) {
+        IIntuition->CloseWindow(win);
+    }
+    if (own) {
+        IIntuition->CloseScreen(own);
+    }
+    IIntuition->UnlockPubScreen(NULL, wb);
+    printf("%s\n", ok ? "PASS: the picture is in the window, nothing beside it changed" : "FAIL");
     return ok;
 }
 
@@ -2049,6 +2257,8 @@ int main(int argc, char **argv) {
             ok = tAsyncClose(arg > 0 ? arg : 30);
         } else if (strcmp(cmd, "blob") == 0) {
             ok = tBlob(argc > 2 ? atoi(argv[2]) : 4);
+        } else if (strcmp(cmd, "directcheck") == 0) {
+            ok = tDirectCheck(arg);
         } else if (strcmp(cmd, "gpupresent") == 0) {
             ok = tGpuPresent();
         } else if (strcmp(cmd, "gpuswitch") == 0) {
@@ -2060,7 +2270,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(cmd, "presentprof") == 0) {
             ok = tPresentProf(arg > 0 ? arg : 100);
         } else {
-            printf("usage: vividustest status|caps|clear|tri|stress [n]|tex [size]|leak|hold|present [frames]|presentprof [n [w h]]|presentasync [frames]|asyncclose [n]|blob [MB]|gpucopy [n]|expunge\n");
+            printf("usage: vividustest status|caps|clear|tri|stress [n]|tex [size]|leak|hold|present [frames]|directcheck [16|32]|presentprof [n [w h]]|presentasync [frames]|asyncclose [n]|blob [MB]|gpucopy [n]|expunge\n");
             ok = 0;
         }
     }

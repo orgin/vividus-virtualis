@@ -421,6 +421,8 @@ struct VGPUBase {
     struct Res *scanRes;
     struct VGPUDisplayShare share;
     int noDirect; /* ENV:Vividus/Direct=0: always the 1.5 present */
+    int noGpuDirect; /* 1.24: direct presents written by the host GPU only with ENV:Vividus/GpuDirect=1 */
+    uint32 gpuDirect; /* 1.24: direct presents written by the host GPU */
     int directMode; /* ENV:Vividus/DirectMode (tests): 1 no scanout update */
     /* ENV:Vividus/CacheOps=1 (tests; 1.7): cache operations on resource data again. The device is
        always emulated by the hypervisor on the same CPU and reads and writes guest memory
@@ -1722,6 +1724,7 @@ static void readSessionSettings(void) {
         base->noReadback = readEnvFlag("Vividus/Readback") == 0;
         int gp = readEnvFlag("Vividus/GpuPresent");
         base->noGpuPresent = gp == 0; /* on by default (asynchronous where the driver waits) */
+        base->noGpuDirect = readEnvFlag("Vividus/GpuDirect") != 1; /* 1.24: off unless 1 (presentDirect) */
         base->syncGpuPresent = gp == 2;
     }
 }
@@ -3867,6 +3870,10 @@ static void putTransfer(uint8 *req, uint32 type, uint32 ctx, uint32 id, uint32 x
     put32(req + HDR + 44, 0);
 }
 
+static struct Res *blobHolding(const uint8 *p, uint32 len);
+static uint64 gpuPresent(struct Res *blob, struct Res *fr, const uint8 *rows, uint32 bpr,
+                         const struct VGPUBox *box, uint32 w, uint32 h, uint32 lpf, int barrier);
+
 static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
                          struct RastPort *rp, int32 dx, int32 dy) {
     struct Layer *l = rp ? rp->Layer : NULL;
@@ -3904,6 +3911,7 @@ static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const
                                          TAG_DONE);
     uint64 tLock = usNow();
     int rc = DIRECT_NO, nr = 0, havePtr = 0;
+    uint64 gpuFence = 0; /* 1.24: the host GPU writes the pieces; waited for before the unlock */
     struct DRect rect[DIRECT_MAX], pb = {0, 0, -1, -1};
     int32 ox = 0, oy = 0, sx0 = 0, sy0 = 0;
     uint32 bpp = lpf == PIXF_R5G6B5PC ? 2 : 4;
@@ -3961,20 +3969,61 @@ static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const
         havePtr = 0;
         goto out; /* nothing of the window visible */
     }
-    struct Req *q[DIRECT_MAX + 10];
-    int n = 0;
-    uint8 req[HDR + 48];
-    if (r->backing) {
-        header(req, CMD_RESOURCE_DETACH_BACKING, 0);
-        put32(req + HDR, r->id);
-        put32(req + HDR + 4, 0);
-        q[n++] = plainReq(req, HDR + 8);
+    int32 minY = rect[0].y0, maxY = rect[0].y1;
+    for (int i = 1; i < nr; i++) {
+        minY = rect[i].y0 < minY ? rect[i].y0 : minY;
+        maxY = rect[i].y1 > maxY ? rect[i].y1 : maxY;
     }
-    {
-        int32 minY = rect[0].y0, maxY = rect[0].y1;
-        for (int i = 1; i < nr; i++) {
-            minY = rect[i].y0 < minY ? rect[i].y0 : minY;
-            maxY = rect[i].y1 > maxY ? rect[i].y1 : maxY;
+    /* 1.24, only with ENV:Vividus/GpuDirect=1: the screen bitmap in blob board memory
+       (vividus.chip on QEMU's blob=true,hostmem=): the host GPU writes the pieces (gpuPresent, as
+       for composited windows since 1.11), instead of TRANSFER_FROM_HOST, where QEMU's main thread
+       waited for the frame and copied it into the screen with its CPU (8 MB a frame at
+       1920x1080x32). Synchronous like the transfer: the fence is waited for with the locks held.
+       The client renders its next frame only after this call, so the frame itself is read, no
+       snapshot. Off by default: measured on our host (fullscreen Seascape 1920x1080, alternating
+       off/on, same QEMU process), 32 bits: stock QEMU 11.0.1 85 -> 73 fps, Celeritas 110 -> 96;
+       16 bits, stock: 96-107 -> 112. The transfer's answer comes as soon as QEMU has copied the
+       frame; the GPU's work is known only through a fence, ~1.1 ms more per frame here, which
+       only a slow 16-bit readback outweighs. Hosts with other GPUs may differ (testers). */
+    struct Res *blob = !base->noGpuDirect && !base->noGpuPresent && !base->noReadback && r->p.nrSamples <= 1
+                           ? blobHolding(a + (uint32)minY * bpr, (uint32)(maxY - minY + 1) * bpr)
+                           : NULL;
+    if (blob) {
+        uint64 f = 0;
+        int i = 0;
+        for (; i < nr; i++) {
+            struct VGPUBox pbox = {box->x + (uint32)(rect[i].x0 - ox), box->y + (uint32)(rect[i].y0 - oy), 0,
+                                   (uint32)(rect[i].x1 - rect[i].x0 + 1), (uint32)(rect[i].y1 - rect[i].y0 + 1), 1};
+            uint64 g = gpuPresent(blob, r, a + (uint32)rect[i].y0 * bpr + (uint32)rect[i].x0 * bpp, bpr, &pbox,
+                                  pbox.w, pbox.h, lpf, i > 0);
+            if (g == 0) {
+                break;
+            }
+            f = g;
+        }
+        if (i == nr) {
+            gpuFence = f;
+        } else {
+            /* not all pieces (the first set-up released the mutex, or it failed): the transfer
+               writes them all, after the pieces already sent */
+            if (f) {
+                waitFenceReleased(f, 2000);
+            }
+            if (base->scanRes != sc || findRes(s, handle) != r) {
+                rc = DIRECT_NO;
+                goto out;
+            }
+        }
+    }
+    if (gpuFence == 0) {
+        struct Req *q[DIRECT_MAX + 10];
+        int n = 0;
+        uint8 req[HDR + 48];
+        if (r->backing) {
+            header(req, CMD_RESOURCE_DETACH_BACKING, 0);
+            put32(req + HDR, r->id);
+            put32(req + HDR + 4, 0);
+            q[n++] = plainReq(req, HDR + 8);
         }
         /* board memory is one physically contiguous block (vividus.chip): the scanout's DMA
            address gives every address of the screen bitmap (StartDMA over megabytes of rows
@@ -3994,11 +4043,16 @@ static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const
         put32(req + HDR, r->id);
         put32(req + HDR + 4, 0);
         q[n++] = plainReq(req, HDR + 8);
+        if (r->backing) {
+            q[n++] = attachReq(r->id, r->dma, r->ndma);
+        }
+        rc = commandBatch(q, n);
     }
-    if (r->backing) {
-        q[n++] = attachReq(r->id, r->dma, r->ndma);
+out:;
+    IExec->MutexRelease(base->mutex);
+    if (gpuFence && waitFence(gpuFence, 2000) != VGPU_OK) {
+        rc = VGPU_ERR_TIMEOUT;
     }
-    rc = commandBatch(q, n);
     if (rc == VGPU_OK && havePtr) {
         /* the new pixels under the pointer, while the bitmap is still locked */
         uint32 pw = pb.x1 - pb.x0 + 1, ph = pb.y1 - pb.y0 + 1;
@@ -4006,9 +4060,7 @@ static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const
             memcpy(s->ptrBuf + y * pw * bpp, a + (uint32)(pb.y0 + y) * bpr + (uint32)pb.x0 * bpp, pw * bpp);
         }
     }
-out:;
     uint64 tHost = usNow();
-    IExec->MutexRelease(base->mutex);
     if (bml) {
         IGraphics->UnlockBitMap(bml);
     }
@@ -4040,12 +4092,15 @@ out:;
         if (base->directPresents == 1) {
             LOG(1, "present: straight into the screen (%lu pieces%s)\n", (uint32)nr, havePtr ? ", pointer" : "");
         }
+        if (gpuFence && base->gpuDirect++ == 0) {
+            LOG(1, "present: frames written into the screen by the host GPU (%lu pieces)\n", (uint32)nr);
+        }
     } else if (rc == DIRECT_NO) {
         base->directFallbacks++;
     }
-    LOG(3, "direct: lock %lu, host %lu, blit+unlock %lu, queue %lu us; %lu pieces%s\n", (uint32)(tLock - t0),
-        (uint32)(tHost - tLock), (uint32)(tBlit - tHost), (uint32)(usNow() - tBlit), (uint32)nr,
-        havePtr ? " + pointer" : "");
+    LOG(3, "direct: lock %lu, host %lu%s, blit+unlock %lu, queue %lu us; %lu pieces%s\n", (uint32)(tLock - t0),
+        (uint32)(tHost - tLock), gpuFence ? " (GPU)" : "", (uint32)(tBlit - tHost), (uint32)(usNow() - tBlit),
+        (uint32)nr, havePtr ? " + pointer" : "");
     IExec->MutexRelease(base->mutex);
     return rc;
 }
@@ -4359,14 +4414,19 @@ static int gpuPresentSetUp(struct Res *blob) {
 
 /* Writes box (w x h of it) of frame resource fr into the bitmap rows at 'rows' (pitch bpr) in
    blob. The fence to wait for before the bitmap is read (0: not done, use the transfer).
-   Mutex held. */
+   barrier (1.24): after an earlier piece of the same frame, whose edge words (16 bits) this one
+   may read and merge. Mutex held. */
 static uint64 gpuPresent(struct Res *blob, struct Res *fr, const uint8 *rows, uint32 bpr,
-                         const struct VGPUBox *box, uint32 w, uint32 h, uint32 lpf) {
+                         const struct VGPUBox *box, uint32 w, uint32 h, uint32 lpf, int barrier) {
     if (!gpuPresentReady(blob)) {
         return 0;
     }
     uint32 bw[64];
     struct Words s = {bw, 0, 64};
+    if (barrier) {
+        pw(&s, PV_CMD(36 /* MEMORY_BARRIER */, 0, 1));
+        pw(&s, 2 /* PIPE_BARRIER_SHADER_BUFFER */);
+    }
     if (!fr->pview) {
         LOG(1, "GPU present: frame %lu: target %lu format %lu bind 0x%lx %lux%lu depth %lu array %lu levels %lu "
                "samples %lu flags 0x%lx\n", fr->id, fr->p.target, fr->p.format, fr->p.bind, fr->p.width, fr->p.height,
@@ -4533,7 +4593,7 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
                                : NULL;
         int async = blob && !base->syncGpuPresent && base->share.driverWaitsPresents;
         struct Res *src = blob && virglFormatOf(lpf) == fr->p.format ? (async ? snapshotOf(s, ctx, fr) : fr) : NULL;
-        if (src && (gpuFence = gpuPresent(blob, src, rows, bpr, box, (uint32)w, (uint32)h, lpf)) != 0) {
+        if (src && (gpuFence = gpuPresent(blob, src, rows, bpr, box, (uint32)w, (uint32)h, lpf, 0)) != 0) {
             rc = VGPU_OK;
             if (async) {
                 s->lastPresentFence = gpuFence;
@@ -4881,10 +4941,13 @@ static int32 APICALL m_GetFeatures(struct VividusIFace *Self, struct VGPUFeature
     f->hostErrors = base->hostErrors;
     IExec->Forbid(); /* the driver writes its block under Forbid */
     f->chip = base->share.chip;
-    if (fill >= sizeof(struct VGPUFeatures)) {
+    if (fill >= VGPU_FEATURES_SIZE_121) {
         f->host2D = base->share.host2D;
         f->host2DOps = base->share.host2DOps;
         f->host2DRefused = base->share.host2DRefused;
+    }
+    if (fill >= sizeof(struct VGPUFeatures)) {
+        f->presentsDirectGpu = base->gpuDirect; /* 1.24 */
     }
     IExec->Permit();
     IExec->MutexRelease(base->mutex);

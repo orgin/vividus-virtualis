@@ -17,7 +17,7 @@
  * every load goes into an .x; rows less than a word apart share their edge words, so then even
  * and odd rows go in two dispatches; overlapping source and destination go through a scratch
  * area at the top of board memory (only with -DVGC_GPUSCROLL since 1.24: scrolls are faster on
- * the CPU).
+ * the CPU; since 1.28 the area is 64 KB without it).
  */
 #include "vgc.h"
 #include <proto/exec.h>
@@ -40,7 +40,16 @@ uint32 g_gpuWaitN[4];
 #define BARRIER_MAPPED_BUFFER 1
 #define COPY_SHADER 0x7001 /* object handle in the board's context */
 #define VCMD(cmd, obj, len) (((uint32)(len) << 16) | ((uint32)(obj) << 8) | (uint32)(cmd))
+/* 1.28: the scratch area at the top of board memory holds only the start-up self-tests (the copy
+   test at 0, compSelfTest at +8192, comp16SelfTest at +16384: under 24 KB) since GPU scrolls went
+   back to the CPU in 1.24; 64 KB leaves bitmaps 16 MB more before they spill into RAM. The old
+   ways (-DVGC_GPUSCROLL: overlapping copies through it; -DVGC_GPUDELAY: 8 MB busy copies) keep
+   16 MB. */
+#if defined(VGC_GPUSCROLL) || defined(VGC_GPUDELAY)
 #define SCRATCH_SIZE (16 * 1024 * 1024)
+#else
+#define SCRATCH_SIZE (64 * 1024)
+#endif
 #ifndef VGC_GPU2DMIN
 #define VGC_GPU2DMIN (128 * 1024) /* bytes per copy from which the GPU does it */
 #endif
@@ -1047,8 +1056,8 @@ void vgc_GpuInit(struct VGC *v) {
         return;
     }
     v->gpuOn = 1;
-    IExec->DebugPrintF("[vividus.chip] GPU 2D on: copies of %ld KB and more, %ld MB scratch\n", v->gpuMin >> 10,
-                       v->scratchSize >> 20);
+    IExec->DebugPrintF("[vividus.chip] GPU 2D on: copies of %ld KB and more, %ld KB scratch\n", v->gpuMin >> 10,
+                       v->scratchSize >> 10);
     /* slot 50 (composite.c) */
     v->compMin = VGC_COMPMIN;
     v->gpuOn = 1;

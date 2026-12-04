@@ -182,8 +182,12 @@ struct VGPUFeatures {
        GPU (chip.gpuComposite). Its requests there since start-up: done, and refused (drawn by the
        AmigaOS CPU instead). */
     uint32 host2D, host2DOps, host2DRefused;
+    /* 1.24 (filled only when structSize covers it): of presentsDirect, those written into the
+       screen by the host GPU (blob board memory) instead of copied by the host */
+    uint32 presentsDirectGpu;
 };
 #define VGPU_FEATURES_SIZE_116 __builtin_offsetof(struct VGPUFeatures, host2D) /* 1.16-1.20 callers */
+#define VGPU_FEATURES_SIZE_121 __builtin_offsetof(struct VGPUFeatures, presentsDirectGpu) /* 1.21-1.23 callers */
 
 /* GetStatus(): for tests and tools */
 struct VGPUStatus {
