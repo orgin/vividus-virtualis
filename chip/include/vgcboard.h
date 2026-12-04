@@ -128,7 +128,7 @@ enum {
     BIF_GetVSyncState = 53, BIF_GetCurrentY, BIF_SetDPMSLevel, BIF_ResetChip, BIF_GetFeatureAttrs,
     BIF_AllocBitMap, BIF_FreeBitMap, BIF_GetBitMapAttr, /* 58..60: left to graphics.library */
     BIF_SetSprite, BIF_SetSpritePosition, BIF_SetSpriteImage, BIF_SetSpriteColor,
-    BIF_CreateFeature = 65, BIF_SetFeatureAttrs, BIF_DeleteFeature, /* 65..67: features (pip.c) */
+    /* 65..67: features */
     BIF_NumFunctions = 68
 };
 
@@ -212,7 +212,6 @@ struct BoardInfo {
 #define BIF_NOMASKBLITS (1UL << 22)
 #define BIF_NOC2PBLITS (1UL << 23)
 #define BIF_GRANTDIRECTACCESS (1UL << 26)
-#define BIF_VIDEOWINDOW (1UL << 14) /* 1.30: the board has an overlay (pip.c) */
 #define BIF_BLITTER (1UL << 15)
 #define BIF_SYSTEM2SCREENBLITS (1UL << 25)
 
