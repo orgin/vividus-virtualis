@@ -32,7 +32,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define PROBE_VERSION "1.3"
+#define PROBE_VERSION "1.4"
 static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe " PROBE_VERSION " (4.12.2026)\0";
 
 struct GraphicsIFace *IGraphics;
@@ -422,6 +422,7 @@ int main(void) {
         line("2D copies, fills:", "%s", t);
         line("Window effects:", "%s", t);
         line("Screen updates:", "%s", t);
+        line("8-bit screens:", "%s", t);
     } else if (haveF && f.chip.version != 0) {
         if (f.chip.boardMemory == VGPU_BOARDMEM_HOST) {
             line("Board memory:", "In host memory, %lu MB", (unsigned long)(f.chip.boardMemorySize >> 20));
@@ -461,6 +462,17 @@ int main(void) {
             line("Window effects:", "Via CPU (%s)", why(f.chip.gpuCompositeWhy));
         }
         line("Screen updates:", "%s", f.chip.asyncUpdates ? "Without waiting" : "Waiting for the host");
+        /* 1.4: vividus.chip 1.31 draws 8-bit screens on the host GPU from their bytes and palette
+           (vividus.library 1.25 reports whether its self-test passed) */
+        if (f.chip.version == 1 && f.chip.revision < 31) {
+            line("8-bit screens:", "Via CPU (vividus.chip 1.31 draws them on the host GPU)");
+        } else if (lib.version == 1 && lib.revision < 25) {
+            line("8-bit screens:", "unknown (needs vividus.library 1.25)");
+        } else if (f.clutGpu) {
+            line("8-bit screens:", "Via host GPU");
+        } else {
+            line("8-bit screens:", "Via CPU (%s)", why(f.clutGpuWhy));
+        }
         onOff("Compositor hooks:", f.chip.composeHooks, f.chip.composeHooksWhy, NULL);
     } else {
         const char *t = have16 ? "unknown (needs vividus.chip 1.12)" : need16;
@@ -468,6 +480,7 @@ int main(void) {
         line("2D copies, fills:", "%s", t);
         line("Window effects:", "%s", t);
         line("Screen updates:", "%s", t);
+        line("8-bit screens:", "%s", t);
     }
 
     if (haveF) {

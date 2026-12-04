@@ -220,6 +220,8 @@ static BOOL openLibrary(struct VGC *v) {
     v->shareHost2D = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 21);
     /* 1.20: the time per picture sent to the host (the library paces GL windows' composes by it) */
     v->shareRefresh = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 22);
+    /* 1.31: whether 8-bit screens are drawn by the host GPU (status tools) */
+    v->shareClut = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 25);
     /* 1.13: updates without waiting for the host's answer (ENV is not readable this early) */
     v->asyncFlush = lib->lib_Version > 1 || lib->lib_Revision >= 13;
 #ifdef VGC_SYNCFLUSH
@@ -328,6 +330,10 @@ void vgc_ShareInfo(struct VGC *v) {
     if (v->shareRefresh) {
         v->share->refreshUs = v->refreshUs;
     }
+    if (v->shareClut) {
+        v->share->clutGpu = v->clutOn != 0;
+        v->share->clutGpuWhy = v->clutOn ? VGPU_WHY_NONE : v->clutWhy;
+    }
     IExec->Permit();
 }
 
@@ -422,6 +428,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
     }
     vgc_GpuInit(v); /* sets allocSize; the GPU's 2D on shared board memory */
     vgc_H2DInit(v); /* Celeritas: 2D by the host CPU instead (host2d.c) */
+    vgc_ClutInit(v); /* 1.31: 8-bit screens drawn by the host GPU (clut.c) */
     vgc_ShareInfo(v);
     g_vgc = v;
 

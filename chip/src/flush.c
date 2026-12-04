@@ -2,8 +2,9 @@
  * flush.c -- the flush task: shows the screen bitmap graphics.library drew on the host.
  *
  * The scanout is a virgl resource whose backing is the visible origin of the screen bitmap
- * itself (X8R8G8B8 for A8R8G8B8 screens, B5G6R5 for R5G6B5PC: the same bytes); for CLUT
- * screens a 32-bit shadow, filled through the palette.
+ * itself (X8R8G8B8 for A8R8G8B8 screens, B5G6R5 for R5G6B5PC: the same bytes). CLUT screens
+ * (1.31): the host draws the scanout from the screen's bytes and the palette (clut.c); where
+ * that path's self-test failed, a 32-bit shadow filled through the palette by the CPU.
  *
  * What changed: with GRANTDIRECTACCESS graphics.library draws everything with the CPU (the 2D
  * functions in blit.c are not called without BIF_BLITTER) and only calls WaitBlitter before
@@ -136,6 +137,10 @@ static void vblank(struct VGC *v) {
 }
 
 static void dropScanout(struct VGC *v) {
+    if (v->clutIdx) { /* 1.31: the host-drawn 8-bit screen's index texture and objects */
+        vgc_ClutForget(v, v->clutIdx, v->clutSet);
+        v->clutIdx = 0;
+    }
     if (v->scanRes) {
         v->IVGPU->DestroyResource(v->session, v->scanRes);
         v->scanRes = 0;
@@ -160,6 +165,36 @@ static void clutToShadow(struct VGC *v, const uint8 *origin, uint32 bpr, uint32 
    before the old one goes. */
 static BOOL buildScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 format, uint32 bpr) {
     struct ExecIFace *IExec = v->IExec;
+    if (format == RGBFB_CLUT && v->clutOn) {
+        /* 1.31: drawn on the host from the screen's bytes (clut.c); else the CPU's shadow below */
+        uint32 sc = 0, idx = 0, set = 0;
+        if (vgc_ClutScanout(v, src, w, h, bpr, &sc, &idx, &set)) {
+            struct VGPUBox box = {0, 0, 0, w, h, 1};
+            if (v->IVGPU->SetScanout(v->session, 0, sc, &box) == VGPU_OK) {
+                v->IVGPU->FlushResource(v->session, sc, &box);
+                dropScanout(v); /* the old one, with its objects when it was drawn like this */
+                v->clutIdx = idx;
+                v->clutSet = set;
+                v->scanRes = sc;
+                v->scanMem = NULL;
+                v->scanSrc = src;
+                v->scanW = w;
+                v->scanH = h;
+                v->scanFormat = format;
+                v->scanBpr = bpr;
+                v->palettePending = 0;
+                IExec->DebugPrintF("[vividus.chip] scanout %ldx%ld 8-bit at %p (bpr %ld), drawn by the host\n", w, h, src,
+                                   bpr);
+                return TRUE;
+            }
+            vgc_ClutForget(v, idx, set);
+            v->IVGPU->DestroyResource(v->session, sc);
+        }
+        static int told;
+        if (told++ < 3) {
+            IExec->DebugPrintF("[vividus.chip] 8-bit scanout on the host failed: the CPU converts it\n");
+        }
+    }
     struct VGPUResourceParams p;
     memset(&p, 0, sizeof(p));
     p.target = PIPE_TEXTURE_2D;
@@ -326,7 +361,7 @@ static int32 flushAsync(struct VGC *v, const struct VGPUBox *box) {
    the screen bitmap (or the CLUT shadow) and a flush. With library 1.13 the flush is not
    waited for and one update is in flight at most: FALSE when the previous one has not been
    shown yet (nothing sent; the caller keeps what changed for the next tick). */
-static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1) {
+static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1, int indices) {
     x0 = x0 > 0 ? x0 : 0;
     y0 = y0 > 0 ? y0 : 0;
     x1 = x1 < (int32)v->scanW - 1 ? x1 : (int32)v->scanW - 1;
@@ -352,6 +387,23 @@ static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1) {
     uint32 x = x0, y = y0, w = x1 - x0 + 1, h = y1 - y0 + 1;
     uint32 stride = v->scanBpr, offset;
     vgc_GpuWaitBoard(v); /* the host's transfer reads board memory (the screen: no GL present writes it) */
+    if (v->clutIdx) {
+        /* 1.31: an 8-bit screen drawn by the host: the box's bytes (none for a palette change),
+           the palette when it changed, the draw; then the flush as below */
+        struct VGPUBox ib = {x, y, 0, w, h, 1};
+        struct VGPUBox fb = {x, y, 0, w, h, 1};
+        if (vgc_ClutUpdate(v, indices ? &ib : NULL) != VGPU_OK ||
+            (v->asyncFlush ? flushAsync(v, &fb) : v->IVGPU->FlushResource(v->session, v->scanRes, &fb)) != VGPU_OK) {
+            v->flushErrors++;
+            if (v->flushErrors < 5) {
+                v->IExec->DebugPrintF("[vividus.chip] present failed\n");
+            }
+            return TRUE;
+        }
+        v->palettePending = 0;
+        v->flushes++;
+        return TRUE;
+    }
     if (v->scanFormat == RGBFB_CLUT) {
         clutToShadow(v, v->scanSrc, v->scanBpr, v->scanW, x, y, w, h);
         stride = v->scanW * 4;
@@ -399,7 +451,7 @@ static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1) {
 
 /* The whole visible screen. FALSE: deferred (see presentBox). */
 static BOOL presentFull(struct VGC *v) {
-    return scanoutReady(v) ? presentBox(v, 0, 0, v->scanW - 1, v->scanH - 1) : TRUE;
+    return scanoutReady(v) ? presentBox(v, 0, 0, v->scanW - 1, v->scanH - 1, 1) : TRUE;
 }
 
 #ifdef VGC_TIMING
@@ -747,6 +799,18 @@ static void flushTask(void) {
             v->drawSeen = ds;
             v->fullPending = 2;
         }
+        /* 1.31: SetColorArray no longer wakes us (graphics.library calls it once per colour: a
+           LoadRGB32 of 256 colours was 256 task switches, 4-5 ms); a changed palette is seen here.
+           Drawn by the host: the palette and a draw; converted by the CPU: the whole screen. */
+        uint32 ps = v->paletteSerial;
+        if (ps != v->paletteSeen) {
+            v->paletteSeen = ps;
+            if (v->clutIdx) {
+                v->palettePending = 1;
+            } else if (v->scanFormat == RGBFB_CLUT && v->fullPending == 0) {
+                v->fullPending = 1;
+            }
+        }
         uint32 second = v->refreshUs ? 1000000 / v->refreshUs : 60;
         if (v->composing) {
             /* 1.11: the compositor is writing into the screen (the soft pointer may be off):
@@ -819,9 +883,15 @@ static void flushTask(void) {
             v->lastFull = ticks;
         } else if (v->pending[2] >= v->pending[0]) {
             VGC_COUNT(15);
-            if (scanoutReady(v) && !presentBox(v, v->pending[0], v->pending[1], v->pending[2], v->pending[3])) {
+            if (scanoutReady(v) && !presentBox(v, v->pending[0], v->pending[1], v->pending[2], v->pending[3], 1)) {
                 continue;
             }
+        } else if (v->palettePending) {
+            /* 1.31: only the palette changed (8-bit screen drawn by the host): 1 KB and a draw */
+            if (scanoutReady(v) && v->clutIdx && !presentBox(v, 0, 0, v->scanW - 1, v->scanH - 1, 0)) {
+                continue;
+            }
+            v->palettePending = 0;
         } else {
             continue;
         }

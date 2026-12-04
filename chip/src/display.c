@@ -66,7 +66,8 @@ static void SetColorArray(struct BoardInfo *bi, UWORD start, UWORD count) {
     }
     v->paletteSerial++;
     unlockState();
-    vgc_Signal();
+    /* 1.31: no vgc_Signal: graphics.library calls this once per colour (LoadRGB32: 256 times),
+       and each Signal switched to the flush task; it sees the serial at its next tick */
 }
 
 static void SetDAC(struct BoardInfo *bi, RGBFTYPE format) {

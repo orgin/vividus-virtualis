@@ -146,6 +146,10 @@ struct VGPUDisplayShare {
        screen to the host, in microseconds a picture (0: not known). The library makes the
        compositor's copies of GL windows at most about that often. */
     volatile uint32 refreshUs;
+    /* 1.25: written by the driver (only with library 1.25 or newer): clutGpu 1 while its 8-bit
+       screens are drawn by the host GPU from their bytes and palette (vividus.chip 1.31), else
+       the CPU converts them (clutGpuWhy: VGPU_WHY_*) */
+    volatile uint32 clutGpu, clutGpuWhy;
 };
 
 /* 1.16: GetFeatures(): what the library uses on this system and why not where something is
@@ -185,9 +189,13 @@ struct VGPUFeatures {
     /* 1.24 (filled only when structSize covers it): of presentsDirect, those written into the
        screen by the host GPU (blob board memory) instead of copied by the host */
     uint32 presentsDirectGpu;
+    /* 1.25 (filled only when structSize covers them): vividus.chip's 8-bit screens drawn by the
+       host GPU (1, vividus.chip 1.31 or newer) or converted by the AmigaOS CPU (0, why) */
+    uint32 clutGpu, clutGpuWhy;
 };
 #define VGPU_FEATURES_SIZE_116 __builtin_offsetof(struct VGPUFeatures, host2D) /* 1.16-1.20 callers */
 #define VGPU_FEATURES_SIZE_121 __builtin_offsetof(struct VGPUFeatures, presentsDirectGpu) /* 1.21-1.23 callers */
+#define VGPU_FEATURES_SIZE_124 __builtin_offsetof(struct VGPUFeatures, clutGpu) /* 1.24 callers */
 
 /* GetStatus(): for tests and tools */
 struct VGPUStatus {

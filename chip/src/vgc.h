@@ -4,9 +4,10 @@
  * vividus.chip: AmigaOS 4 display driver (Picasso96 board driver) for QEMU's virtio-gpu.
  * The screen lives in board memory (system RAM); the host reads the visible screen bitmap
  * straight from there (a virgl resource whose backing is that memory), so no CPU pass
- * converts pixels: screens are A8R8G8B8 (32-bit), R5G6B5PC (16-bit) or CLUT (8-bit, the only
- * one converted, into a 32-bit shadow). The device belongs to vividus.library (a Kickstart
- * module too); this driver is one of its clients.
+ * converts pixels: screens are A8R8G8B8 (32-bit), R5G6B5PC (16-bit) or CLUT (8-bit: since 1.31
+ * drawn by the host GPU from the screen's bytes and palette, clut.c; where that cannot be used,
+ * converted by the CPU into a 32-bit shadow). The device belongs to vividus.library (a
+ * Kickstart module too); this driver is one of its clients.
  */
 #ifndef VGC_H
 #define VGC_H
@@ -28,7 +29,7 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 29
+#define VGC_REVISION 31
 #define VGC_DATE "4.12.2026"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -88,6 +89,7 @@ struct VGC {
     uint32 h2dOps, h2dRefused;
     int shareHost2D;             /* 1.19, library 1.21: share->host2D and its counters exist */
     int shareRefresh;            /* 1.20, library 1.22: share->refreshUs exists */
+    int shareClut;               /* 1.31, library 1.25: share->clutGpu exists */
     uint32 boardWhy, gpuWhy, compWhy; /* 1.12: why board memory is in RAM, GPU 2D / compositing off (VGPU_WHY_*) */
     int shareInfo;               /* library 1.16: share->chip exists (vgc_ShareInfo) */
     uint32 compMin;              /* bytes per composite from which the GPU does it */
@@ -173,6 +175,20 @@ struct VGC {
     WORD drawDirty[4];          /* what the 2D functions changed on the visible screen (blitter regime) */
     int noHostCopy;             /* -DVGC_HOSTCOPY: large copies on the CPU too (comparisons) */
     struct Task *volatile composeTask; /* compose.task (its WaitBlitter calls do not count while hooks are wrapped) */
+    /* 1.31: 8-bit screens converted on the host GPU (clut.c) */
+    int clutOn;                 /* its self-test passed */
+    uint32 clutWhy;             /* why not (VGPU_WHY_*) */
+    uint32 clutCtx;             /* its own virgl context */
+    uint32 clutPal, clutVb;     /* the palette texture (256x1), the vertex buffer */
+    uint32 *clutPalBuf;         /* the palette texture's backing */
+    uint32 *clutCmd;            /* its command stream (flush task, and the self-test before it) */
+    uint32 clutFlip;            /* the host's rows came out upside down in the self-test */
+    uint32 clutIdx;             /* the shown screen's index texture (0: none, the CPU converts) */
+    uint32 clutSet;             /* the object set the shown screen uses */
+    uint32 clutPalSeen;         /* paletteSerial as last uploaded */
+    int clutPalValid;           /* the palette texture holds the screen's palette */
+    uint32 paletteSeen;         /* flush task: paletteSerial at the last look */
+    int palettePending;         /* flush task: a palette change still to show (GPU conversion) */
     volatile uint32 composeWrapped;    /* the shown screen's compose hook is wrapped */
     APTR composePan;            /* flush task: panMem when it last asked for a compose scan */
 };
@@ -241,6 +257,11 @@ void vgc_ComposeScanLater(struct VGC *v);
 int vgc_ComposeScanFailed(void);
 #define GPU_CMD_WORDS 1024
 void vgc_GpuInit(struct VGC *v);
+/* clut.c (1.31): 8-bit screens converted on the host GPU */
+void vgc_ClutInit(struct VGC *v);
+BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 bpr, uint32 *scan, uint32 *idx, uint32 *set);
+void vgc_ClutForget(struct VGC *v, uint32 idx, uint32 set);
+int32 vgc_ClutUpdate(struct VGC *v, const struct VGPUBox *box);
 /* host2d.c: 2D by the host CPU through Celeritas's accelerator device; FALSE: not done */
 void vgc_H2DInit(struct VGC *v);
 BOOL vgc_H2DFill(uint8 *p, uint32 bpr, uint32 w, uint32 h, uint32 bpp, uint32 color);

@@ -9,7 +9,7 @@ The lines: the versions of vividus.library, vividus.chip and mesa.library (or th
 missing); whether the virtio-gpu is there and has 3D; the host's GPU (from the virgl
 capabilities); interrupts, host memory (blob), EDID and the warm-reboot restart (RING_RESET);
 the Workbench screen's card, size, depth and compositing; vividus.chip's board memory, 2D
-copies and fills, window effects and screen updates; the GL frames since start-up by the way
+copies and fills, window effects, screen updates and 8-bit screens; the GL frames since start-up by the way
 they went; host errors; and the `ENV:Vividus/` variables that are set.
 
 It works with any mix of installed parts. Each library is looked for before use, and a
@@ -19,6 +19,8 @@ vividus.chip 1.19 has the host CPU draw its 2D (host 2D); with vividus.library 1
 window-effect lines then say "Via host CPU (Celeritas host 2D)", with the requests done and
 refused since start-up. 1.3: with vividus.library 1.24, the GL frames into the screen that the
 host GPU wrote (`ENV:Vividus/GpuDirect` 1) are counted apart ("into the screen via host GPU").
+1.4: an "8-bit screens" line: drawn by the host GPU from their bytes and palette (vividus.chip
+1.31, reported by vividus.library 1.25) or converted by the AmigaOS CPU, with the reason.
 mesa.library is never opened: its version
 comes from the library list or from its file. With vividus.library it opens one session (which
 starts the virtio-gpu if nothing has yet) to read the host's GPU name, and closes it again.

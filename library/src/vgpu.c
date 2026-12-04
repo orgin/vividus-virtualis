@@ -3015,7 +3015,12 @@ static int32 APICALL m_Submit(struct VividusIFace *Self, struct VGPUSession *s, 
     put32(q->buf + 4, FLAG_FENCE);
     put64(q->buf + 8, q->fence);
     q->async = 1;
-    if (!queueReq(q)) {
+    /* 1.25: a command stream from the display driver's update task (vividus.chip 1.31: the draw of
+       an 8-bit screen) is part of its screen update: its notify goes with the flush (kick) */
+    base->holdForFlush = base->share.driverTask && IExec->FindTask(NULL) == base->share.driverTask && !base->noDefer;
+    int queued = queueReq(q);
+    base->holdForFlush = 0;
+    if (!queued) {
         discardReq(q);
         goto out;
     }
@@ -3067,8 +3072,11 @@ static int transfer(struct VGPUSession *s, uint32 type, uint32 ctx, uint32 handl
     put32(req + HDR + 44, layerStride);
     uint64 f = 0;
     /* 1.18: a transfer into the scanout is the first half of the board's screen update: its
-       notify goes with the flush that follows (kick) */
-    base->xferScan = type == CMD_TRANSFER_TO_HOST_3D && r == base->scanRes;
+       notify goes with the flush that follows (kick). 1.25: so is any transfer to the host by the
+       display driver's update task (vividus.chip 1.31 draws 8-bit screens on the host: their bytes
+       and palette go into textures, and a draw into the scanout follows, then the flush) */
+    base->xferScan = type == CMD_TRANSFER_TO_HOST_3D &&
+                     (r == base->scanRes || (base->share.driverTask && IExec->FindTask(NULL) == base->share.driverTask));
     base->holdForFlush = base->xferScan && !base->noDefer;
     rc = fencedCmd(req, HDR + 48, &f);
     base->holdForFlush = base->xferScan = 0;
@@ -4946,8 +4954,12 @@ static int32 APICALL m_GetFeatures(struct VividusIFace *Self, struct VGPUFeature
         f->host2DOps = base->share.host2DOps;
         f->host2DRefused = base->share.host2DRefused;
     }
-    if (fill >= sizeof(struct VGPUFeatures)) {
+    if (fill >= VGPU_FEATURES_SIZE_124) {
         f->presentsDirectGpu = base->gpuDirect; /* 1.24 */
+    }
+    if (fill >= sizeof(struct VGPUFeatures)) {
+        f->clutGpu = base->share.clutGpu; /* 1.25 */
+        f->clutGpuWhy = base->share.clutGpuWhy;
     }
     IExec->Permit();
     IExec->MutexRelease(base->mutex);
