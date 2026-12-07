@@ -326,6 +326,7 @@ static int32 palette(struct VGC *v) {
     IExec->MutexRelease(v->stateLock);
     struct VGPUBox box = {0, 0, 0, 256, 1, 1};
     int32 rc = v->IVGPU->TransferToHost(v->session, v->clutCtx, v->clutPal, &box, 0, 1024, 0, 0);
+    VGC_COUNT(22);
     if (rc == VGPU_OK) {
         v->clutPalSeen = serial;
         v->clutPalValid = 1;

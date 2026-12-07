@@ -31,6 +31,10 @@
 #define VGC_VERSION 1
 #define VGC_REVISION 31
 #define VGC_DATE "4.12.2026"
+#define VGC_STR_(x) #x
+#define VGC_STR(x) VGC_STR_(x)
+/* "1.31 (4.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
+#define VGC_VERSTRING VGC_STR(VGC_VERSION) "." VGC_STR(VGC_REVISION) " (" VGC_DATE ")"
 
 /* virgl formats and binds (virgl_hw.h) */
 #define VIRGL_FORMAT_B8G8R8X8_UNORM 2

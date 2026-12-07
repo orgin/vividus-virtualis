@@ -392,8 +392,20 @@ static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1, in
            the palette when it changed, the draw; then the flush as below */
         struct VGPUBox ib = {x, y, 0, w, h, 1};
         struct VGPUBox fb = {x, y, 0, w, h, 1};
+#ifdef VGC_TIMING
+        uint64 ta = vgc_UsNow();
+        int32 crc = vgc_ClutUpdate(v, indices ? &ib : NULL);
+        uint64 tb = vgc_UsNow();
+        int32 cfrc = crc == VGPU_OK ? (v->asyncFlush ? flushAsync(v, &fb) : v->IVGPU->FlushResource(v->session, v->scanRes, &fb))
+                                    : crc;
+        g_tTransfer += tb - ta;
+        g_tFlush += vgc_UsNow() - tb;
+        VGC_COUNT(23);
+        if (crc != VGPU_OK || cfrc != VGPU_OK) {
+#else
         if (vgc_ClutUpdate(v, indices ? &ib : NULL) != VGPU_OK ||
             (v->asyncFlush ? flushAsync(v, &fb) : v->IVGPU->FlushResource(v->session, v->scanRes, &fb)) != VGPU_OK) {
+#endif
             v->flushErrors++;
             if (v->flushErrors < 5) {
                 v->IExec->DebugPrintF("[vividus.chip] present failed\n");
@@ -457,6 +469,9 @@ static BOOL presentFull(struct VGC *v) {
 #ifdef VGC_TIMING
 uint32 g_calls[24];
 uint64 g_tTransfer, g_tFlush;
+/* host answer: from sending an update until the host says it was shown (async flush) */
+uint64 g_tAnswer, g_tAnswerMax;
+uint32 g_nAnswer;
 /* every 128 updates: their average and longest time, and the call counts since */
 static void timingNote(struct VGC *v, BOOL full, uint64 d) {
     static uint64 sum[2], mx[2];
@@ -480,8 +495,13 @@ static void timingNote(struct VGC *v, BOOL full, uint64 d) {
     v->IExec->DebugPrintF("[vividus.chip]   2D calls: fill %lu inv %lu blit %lu blitnm %lu tmpl %lu pat %lu line %lu p2c %lu p2d %lu; slot50 %lu; host copies %lu\n",
                           g_calls[0], g_calls[1], g_calls[2], g_calls[3], g_calls[4], g_calls[5], g_calls[6], g_calls[7],
                           g_calls[8], g_calls[19], g_calls[20]);
-    v->IExec->DebugPrintF("[vividus.chip]   per update: transfer call %lu us, flush call %lu us\n",
-                          (uint32)(g_tTransfer / total), (uint32)(g_tFlush / total));
+    v->IExec->DebugPrintF("[vividus.chip]   per update: transfer call %lu us, flush call %lu us; host answer "
+                          "avg %lu max %lu us (%lu); 8-bit host draws %lu, palette uploads %lu\n",
+                          (uint32)(g_tTransfer / total), (uint32)(g_tFlush / total),
+                          g_nAnswer ? (uint32)(g_tAnswer / g_nAnswer) : 0, (uint32)g_tAnswerMax, g_nAnswer,
+                          g_calls[23], g_calls[22]);
+    g_tAnswer = g_tAnswerMax = 0;
+    g_nAnswer = 0;
     v->IExec->DebugPrintF("[vividus.chip]   GPU copies %lu fills %lu; waits (n / us): flush %lu/%lu compose %lu/%lu present %lu/%lu "
                           "other %lu/%lu\n",
                           v->gpuCopies, v->gpuFills, g_gpuWaitN[0], (uint32)g_gpuWaitUs[0], g_gpuWaitN[1], (uint32)g_gpuWaitUs[1],
@@ -689,6 +709,14 @@ static void flushTask(void) {
             uint64 now = vgc_UsNow();
             v->flushInFlight = 0;
             v->holdUntil = now + (now - v->flushSentUs);
+#ifdef VGC_TIMING
+            {
+                uint64 a = now - v->flushSentUs;
+                g_tAnswer += a;
+                g_tAnswerMax = a > g_tAnswerMax ? a : g_tAnswerMax;
+                g_nAnswer++;
+            }
+#endif
         }
 #ifdef VGC_FLUSHSTATS
         {
