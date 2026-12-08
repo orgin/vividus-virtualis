@@ -20,3 +20,5 @@ tools/toftest/toftest
 tools/gapcheck/gapcheck
 tools/timertest/timertest
 tools/private/iconlike/iconlike
+tools/guestprof/pcname
+__pycache__/
