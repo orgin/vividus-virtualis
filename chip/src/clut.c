@@ -20,6 +20,11 @@
  * At board start a self-test draws a small picture (with a partial index update at an odd
  * offset and stride) and reads it back; if it is not exact (or comes out upside down and is not
  * exact the other way round either), the CPU conversion stays. vividusprobe shows which.
+ *
+ * 1.33: no rewrite of what an earlier draw may still be using (a Windows host's AMD OpenGL
+ * driver waited in the draws' commands, work-list 8-bit test 0030): the vertex buffer is
+ * written only when the size or the row order changes, and the palette goes into three
+ * textures in turn.
  */
 #include "vgc.h"
 #include <proto/exec.h>
@@ -61,7 +66,8 @@
 #define H_RAST 5
 #define H_VE 6
 #define H_SAMP 7
-#define H_PALVIEW 8
+#define H_PALVIEW(i) (8 + (i)) /* 1.33: one per palette texture (8-10) */
+#define CLUT_PALS 3
 #define H_SURF(set) (16 + 2 * (set))
 #define H_VIEW(set) (17 + 2 * (set))
 #define CLUT_CMD_WORDS 512
@@ -140,7 +146,7 @@ static void putShader(struct Stream *s, uint32 handle, uint32 type, const char *
 }
 
 /* the fixed objects: shaders, blending off, depth/stencil off, rasterizer, two vec4 vertex
-   attributes, nearest sampling clamped to the edge, the palette's view */
+   attributes, nearest sampling clamped to the edge, the palette textures' views */
 static void putState(struct VGC *v, struct Stream *s) {
     putShader(s, H_VS, SHADER_VERTEX, vsPass, sizeof(vsPass)); /* with the NUL */
     putShader(s, H_FS, SHADER_FRAGMENT, fsClut, sizeof(fsClut));
@@ -182,13 +188,15 @@ static void putState(struct VGC *v, struct Stream *s) {
     for (int i = 0; i < 7; i++) {
         put(s, 0);
     }
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
-    put(s, H_PALVIEW);
-    put(s, v->clutPal);
-    put(s, VIRGL_FORMAT_B8G8R8X8_UNORM | (PIPE_TEXTURE_2D << 24));
-    put(s, 0);
-    put(s, 0);
-    put(s, 0 | (1 << 3) | (2 << 6) | (3 << 9)); /* swizzle r g b a */
+    for (uint32 i = 0; i < CLUT_PALS; i++) {
+        put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
+        put(s, H_PALVIEW(i));
+        put(s, v->clutPal[i]);
+        put(s, VIRGL_FORMAT_B8G8R8X8_UNORM | (PIPE_TEXTURE_2D << 24));
+        put(s, 0);
+        put(s, 0);
+        put(s, 0 | (1 << 3) | (2 << 6) | (3 << 9)); /* swizzle r g b a */
+    }
 }
 
 /* a screen's surface (scanout) and index view in object set set */
@@ -213,6 +221,39 @@ static void putUnset(struct Stream *s, uint32 set) {
     put(s, H_SURF(set));
     put(s, VCMD(CCMD_DESTROY_OBJECT, OBJ_SAMPLER_VIEW, 1));
     put(s, H_VIEW(set));
+}
+
+/* the vertex buffer's six vertices for a w x h target (1.33: own function, sent only when
+   they change) */
+static void putVertices(struct VGC *v, struct Stream *s, uint32 w, uint32 h) {
+    uint32 t0 = v->clutFlip ? fU(h) : 0, t1 = v->clutFlip ? 0 : fU(h), fw = fU(w);
+    const uint32 vx[6][4] = {{F_MONE, F_ONE, 0, t0}, {F_ONE, F_ONE, fw, t0},   {F_MONE, F_MONE, 0, t1},
+                             {F_MONE, F_MONE, 0, t1}, {F_ONE, F_ONE, fw, t0}, {F_ONE, F_MONE, fw, t1}};
+    put(s, VCMD(CCMD_RESOURCE_INLINE_WRITE, 0, 11 + VB_BYTES / 4));
+    put(s, v->clutVb);
+    put(s, 0); /* level */
+    put(s, 0); /* usage */
+    put(s, 0); /* stride */
+    put(s, 0); /* layer stride */
+    put(s, 0); /* x */
+    put(s, 0);
+    put(s, 0);
+    put(s, VB_BYTES); /* w */
+    put(s, 1);
+    put(s, 1);
+    for (int i = 0; i < 6; i++) {
+        put(s, vx[i][0]);
+        put(s, vx[i][1]);
+        put(s, 0);
+        put(s, F_ONE);
+        put(s, vx[i][2]);
+        put(s, vx[i][3]);
+        put(s, 0);
+        put(s, F_ONE);
+    }
+    v->clutVbW = w;
+    v->clutVbH = h;
+    v->clutVbFlip = v->clutFlip;
 }
 
 /* The whole w x h target of set from its index texture and the palette. The viewport's negative
@@ -250,38 +291,16 @@ static void putDraw(struct VGC *v, struct Stream *s, uint32 set, uint32 w, uint3
     put(s, SHADER_FRAGMENT);
     put(s, 0);
     put(s, H_VIEW(set));
-    put(s, H_PALVIEW);
+    put(s, H_PALVIEW(v->clutPalCur));
     put(s, VCMD(CCMD_BIND_SAMPLER_STATES, 0, 4));
     put(s, SHADER_FRAGMENT);
     put(s, 0);
     put(s, H_SAMP);
     put(s, H_SAMP);
     /* two triangles over the target: top left, top right, bottom left; bottom left, top right,
-       bottom right */
-    uint32 t0 = v->clutFlip ? fU(h) : 0, t1 = v->clutFlip ? 0 : fU(h), fw = fU(w);
-    const uint32 vx[6][4] = {{F_MONE, F_ONE, 0, t0}, {F_ONE, F_ONE, fw, t0},   {F_MONE, F_MONE, 0, t1},
-                             {F_MONE, F_MONE, 0, t1}, {F_ONE, F_ONE, fw, t0}, {F_ONE, F_MONE, fw, t1}};
-    put(s, VCMD(CCMD_RESOURCE_INLINE_WRITE, 0, 11 + VB_BYTES / 4));
-    put(s, v->clutVb);
-    put(s, 0); /* level */
-    put(s, 0); /* usage */
-    put(s, 0); /* stride */
-    put(s, 0); /* layer stride */
-    put(s, 0); /* x */
-    put(s, 0);
-    put(s, 0);
-    put(s, VB_BYTES); /* w */
-    put(s, 1);
-    put(s, 1);
-    for (int i = 0; i < 6; i++) {
-        put(s, vx[i][0]);
-        put(s, vx[i][1]);
-        put(s, 0);
-        put(s, F_ONE);
-        put(s, vx[i][2]);
-        put(s, vx[i][3]);
-        put(s, 0);
-        put(s, F_ONE);
+       bottom right. 1.33: written only when they change (submit forgets them if it fails). */
+    if (v->clutVbW != w || v->clutVbH != h || v->clutVbFlip != v->clutFlip) {
+        putVertices(v, s, w, h);
     }
     put(s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
     put(s, 32);
@@ -305,6 +324,7 @@ static void putDraw(struct VGC *v, struct Stream *s, uint32 set, uint32 w, uint3
 static int submit(struct VGC *v, struct Stream *s, uint64 *fence) {
     uint64 f = 0;
     if (s->n > s->max || v->IVGPU->Submit(v->session, v->clutCtx, s->w, s->n, NULL, 0, &f) != VGPU_OK) {
+        v->clutVbW = 0; /* the vertices it may have carried: send them again */
         return 0;
     }
     if (fence) {
@@ -313,21 +333,24 @@ static int submit(struct VGC *v, struct Stream *s, uint64 *fence) {
     return 1;
 }
 
-/* the palette into its texture when it changed since the last upload */
+/* the palette, when it changed since the last upload, into the next of the palette textures
+   (1.33: not the one the last draws use); the draws after it use that one */
 static int32 palette(struct VGC *v) {
     uint32 serial = v->paletteSerial;
     if (serial == v->clutPalSeen && v->clutPalValid) {
         return VGPU_OK;
     }
+    uint32 next = v->clutPalCur + 1 < CLUT_PALS ? v->clutPalCur + 1 : 0;
     struct ExecIFace *IExec = v->IExec;
     IExec->MutexObtain(v->stateLock);
     serial = v->paletteSerial;
-    memcpy(v->clutPalBuf, v->palette, 1024); /* B,G,R,X per entry = the texture's bytes */
+    memcpy(v->clutPalBuf + 256 * next, v->palette, 1024); /* B,G,R,X per entry = the texture's bytes */
     IExec->MutexRelease(v->stateLock);
     struct VGPUBox box = {0, 0, 0, 256, 1, 1};
-    int32 rc = v->IVGPU->TransferToHost(v->session, v->clutCtx, v->clutPal, &box, 0, 1024, 0, 0);
+    int32 rc = v->IVGPU->TransferToHost(v->session, v->clutCtx, v->clutPal[next], &box, 0, 1024, 0, 0);
     VGC_COUNT(22);
     if (rc == VGPU_OK) {
+        v->clutPalCur = next;
         v->clutPalSeen = serial;
         v->clutPalValid = 1;
     }
@@ -372,8 +395,10 @@ void vgc_ClutInit(struct VGC *v) {
     return;
 #endif
     v->clutCmd = IExec->AllocVecTags(CLUT_CMD_WORDS * 4, AVT_Type, MEMF_SHARED, TAG_DONE);
-    v->clutPalBuf = IExec->AllocVecTags(1024, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
+    v->clutPalBuf = IExec->AllocVecTags(CLUT_PALS * 1024, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
                                         AVT_Alignment, 1024, AVT_ClearWithValue, 0, TAG_DONE);
+    v->clutPalCur = 0; /* the self-test's palette is the first texture's */
+    v->clutVbW = 0;
     uint8 *tIdx = IExec->AllocVecTags(4096, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
                                       AVT_Alignment, 4096, AVT_ClearWithValue, 0, TAG_DONE);
     uint32 tIdxRes = 0, tRt = 0;
@@ -381,11 +406,17 @@ void vgc_ClutInit(struct VGC *v) {
         clutOff(v, VGPU_WHY_NOMEM, "out of memory", 0);
         goto fail;
     }
+#ifdef VGC_CLUTMAINCTX
+    /* test build: the board's own context instead of one of its own (object handles 1-21 here,
+       the board's kernels use 0x7001-0x7003 and bind compute state only) */
+    v->clutCtx = v->ctx;
+#else
     if (v->IVGPU->CreateContext(v->session, "vividus.chip clut", &v->clutCtx) != VGPU_OK) {
         v->clutCtx = 0;
         clutOff(v, VGPU_WHY_SETUPFAILED, "no context", 0);
         goto fail;
     }
+#endif
     struct VGPUStatus st0, st1;
     memset(&st0, 0, sizeof(st0));
     memset(&st1, 0, sizeof(st1));
@@ -400,10 +431,12 @@ void vgc_ClutInit(struct VGC *v) {
     p.height = 1;
     p.depth = 1;
     p.arraySize = 1;
-    if (v->IVGPU->CreateResourceOn(v->session, v->clutCtx, &p, v->clutPalBuf, 1024, &v->clutPal) != VGPU_OK) {
-        v->clutPal = 0;
-        clutOff(v, VGPU_WHY_SETUPFAILED, "no palette texture", 0);
-        goto fail;
+    for (uint32 i = 0; i < CLUT_PALS; i++) {
+        if (v->IVGPU->CreateResourceOn(v->session, v->clutCtx, &p, v->clutPalBuf + 256 * i, 1024, &v->clutPal[i]) != VGPU_OK) {
+            v->clutPal[i] = 0;
+            clutOff(v, VGPU_WHY_SETUPFAILED, "no palette texture", i);
+            goto fail;
+        }
     }
     memset(&p, 0, sizeof(p));
     p.target = PIPE_BUFFER;
@@ -446,7 +479,7 @@ void vgc_ClutInit(struct VGC *v) {
         }
     }
     struct VGPUBox all = {0, 0, 0, TW, TH, 1}, part = {5, 2, 0, 36, 4, 1};
-    ok = v->IVGPU->TransferToHost(v->session, v->clutCtx, v->clutPal, &pb, 0, 1024, 0, 0) == VGPU_OK &&
+    ok = v->IVGPU->TransferToHost(v->session, v->clutCtx, v->clutPal[0], &pb, 0, 1024, 0, 0) == VGPU_OK &&
          v->IVGPU->TransferToHost(v->session, v->clutCtx, tIdxRes, &all, 0, TBPR, 0, 0) == VGPU_OK;
     for (uint32 y = 0; y < TH; y++) {
         for (uint32 x = 0; x < TW; x++) {
@@ -501,8 +534,13 @@ void vgc_ClutInit(struct VGC *v) {
     v->clutOn = 1;
     v->clutWhy = VGPU_WHY_NONE;
     IExec->FreeVec(tIdx);
+#ifdef VGC_CLUTMAINCTX
+    IExec->DebugPrintF("[vividus.chip] 8-bit screens converted on the host GPU, in the board's context%s\n",
+                       v->clutFlip ? " (rows flipped for this host)" : "");
+#else
     IExec->DebugPrintF("[vividus.chip] 8-bit screens converted on the host GPU%s\n",
                        v->clutFlip ? " (rows flipped for this host)" : "");
+#endif
     return;
 fail:
     if (tRt) {
@@ -515,14 +553,20 @@ fail:
         v->IVGPU->DestroyResource(v->session, v->clutVb);
         v->clutVb = 0;
     }
-    if (v->clutPal) {
-        v->IVGPU->DestroyResource(v->session, v->clutPal);
-        v->clutPal = 0;
+    for (uint32 i = 0; i < CLUT_PALS; i++) {
+        if (v->clutPal[i]) {
+            v->IVGPU->DestroyResource(v->session, v->clutPal[i]);
+            v->clutPal[i] = 0;
+        }
     }
+#ifdef VGC_CLUTMAINCTX
+    v->clutCtx = 0; /* the board's context stays */
+#else
     if (v->clutCtx) {
         v->IVGPU->DestroyContext(v->session, v->clutCtx);
         v->clutCtx = 0;
     }
+#endif
     if (tIdx) {
         IExec->FreeVec(tIdx);
     }
@@ -565,10 +609,14 @@ BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 bpr, 
     vgc_GpuWait(v); /* the host reads the screen's bytes */
     struct VGPUBox box = {0, 0, 0, w, h, 1};
     struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
-    putSet(&s, ns, sc, ix);
-    putDraw(v, &s, ns, w, h);
-    if (palette(v) != VGPU_OK ||
-        v->IVGPU->TransferToHost(v->session, v->clutCtx, ix, &box, 0, bpr, 0, 0) != VGPU_OK || !submit(v, &s, NULL)) {
+    /* the palette first: the draw names the palette texture it went into (1.33) */
+    int ok = palette(v) == VGPU_OK && v->IVGPU->TransferToHost(v->session, v->clutCtx, ix, &box, 0, bpr, 0, 0) == VGPU_OK;
+    if (ok) {
+        putSet(&s, ns, sc, ix);
+        putDraw(v, &s, ns, w, h);
+        ok = submit(v, &s, NULL);
+    }
+    if (!ok) {
         s.n = 0;
         putUnset(&s, ns);
         submit(v, &s, NULL);

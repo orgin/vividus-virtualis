@@ -29,11 +29,11 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 32
-#define VGC_DATE "7.12.2026"
+#define VGC_REVISION 33
+#define VGC_DATE "11.12.2026"
 #define VGC_STR_(x) #x
 #define VGC_STR(x) VGC_STR_(x)
-/* "1.32 (7.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
+/* "1.33 (11.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
 #define VGC_VERSTRING VGC_STR(VGC_VERSION) "." VGC_STR(VGC_REVISION) " (" VGC_DATE ")"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -183,8 +183,10 @@ struct VGC {
     int clutOn;                 /* its self-test passed */
     uint32 clutWhy;             /* why not (VGPU_WHY_*) */
     uint32 clutCtx;             /* its own virgl context */
-    uint32 clutPal, clutVb;     /* the palette texture (256x1), the vertex buffer */
-    uint32 *clutPalBuf;         /* the palette texture's backing */
+    uint32 clutPal[3], clutVb;  /* the palette textures (256x1, used in turn: 1.33), the vertex buffer */
+    uint32 *clutPalBuf;         /* the palette textures' backing, 256 entries each */
+    uint32 clutPalCur;          /* the palette texture the draws use */
+    uint32 clutVbW, clutVbH, clutVbFlip; /* 1.33: what the vertex buffer holds (clutVbW 0: nothing) */
     uint32 *clutCmd;            /* its command stream (flush task, and the self-test before it) */
     uint32 clutFlip;            /* the host's rows came out upside down in the self-test */
     uint32 clutIdx;             /* the shown screen's index texture (0: none, the CPU converts) */
