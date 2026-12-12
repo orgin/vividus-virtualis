@@ -21,6 +21,8 @@ refused since start-up. 1.3: with vividus.library 1.24, the GL frames into the s
 host GPU wrote (`ENV:Vividus/GpuDirect` 1) are counted apart ("into the screen via host GPU").
 1.4: an "8-bit screens" line: drawn by the host GPU from their bytes and palette (vividus.chip
 1.31, reported by vividus.library 1.25) or converted by the AmigaOS CPU, with the reason.
+1.5: "Via CPU (ENV:Vividus/GpuClut is 0)" when that setting has the CPU convert them (vividus.chip
+1.34 with vividus.library 1.26), and which part is too old when the variable is set but ignored.
 mesa.library is never opened: its version
 comes from the library list or from its file. With vividus.library it opens one session (which
 starts the virtio-gpu if nothing has yet) to read the host's GPU name, and closes it again.

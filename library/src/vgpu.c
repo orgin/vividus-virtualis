@@ -464,6 +464,13 @@ struct VGPUBase {
     int pSetup;                /* gpuPresentReady sets the present context up (mutex released meanwhile) */
     uint32 timeouts;           /* commands the host did not answer in time */
     struct TimerSlot { struct MsgPort *port; struct TimeRequest *tr; int used; } timers[8]; /* waitUntil's */
+    /* 1.26: the settings process (settingsKick): ENV:Vividus/GpuClut for the display driver */
+    struct Library *setDOSBase;
+    struct DOSIFace *setDOS;   /* its own dos.library interface (IDOS stays lateLibs') */
+    struct Task *volatile setProc;
+    volatile uint32 setSig;    /* its signal: read the variable again */
+    int setTried;              /* started once (or the start failed: not again) */
+    struct Hook setHook;       /* NotifyVar's: called in the process that changed the variable */
 };
 
 static struct VGPUBase *base;
@@ -1687,6 +1694,18 @@ static void readYieldSettings(void) {
     base->yieldUs = us < 1 ? 1 : us > 20000 ? 20000 : (uint32)us;
 }
 
+/* 1.26: ENV:Vividus/GpuClut 0: the display driver converts 8-bit screens on the AmigaOS CPU
+   (vividus.chip 1.34 reads the share; not set or anything else: the host GPU draws them, as
+   since vividus.chip 1.31). flag: readEnvFlag's value. */
+static void clutSetting(int flag, const char *from) {
+    uint32 cpu = flag == 0;
+    if (cpu != base->share.clutCpu) {
+        base->share.clutCpu = cpu;
+        LOG(1, "8-bit screens: %s (ENV:Vividus/GpuClut, read %s)\n", cpu ? "the AmigaOS CPU converts them" : "host GPU",
+            from);
+    }
+}
+
 /* The ENV:Vividus/ settings (needs DOS). */
 static void readSettings(void) {
     int d = readEnvFlag("Vividus/Debug");
@@ -1699,6 +1718,7 @@ static void readSettings(void) {
     base->syncPresent = readEnvFlag("Vividus/SyncPresent") == 1;
     base->noDirect = readEnvFlag("Vividus/Direct") == 0;
     readYieldSettings();
+    clutSetting(readEnvFlag("Vividus/GpuClut"), "when DOS started"); /* 1.26 */
 }
 
 /* The settings that may change while running, read again for each new session (DOS needed). */
@@ -1726,6 +1746,89 @@ static void readSessionSettings(void) {
         base->noGpuPresent = gp == 0; /* on by default (asynchronous where the driver waits) */
         base->noGpuDirect = readEnvFlag("Vividus/GpuDirect") != 1; /* 1.24: off unless 1 (presentDirect) */
         base->syncGpuPresent = gp == 2;
+        clutSetting(readEnvFlag("Vividus/GpuClut"), "at OpenSession"); /* 1.26 */
+    }
+}
+
+/* 1.26: the settings process. vividus.chip shows its screens long before a program opens a
+   session (where the other settings are read again), and its tasks cannot read ENV: (GetVar is
+   for processes only). So a process of the library's own, "vividus settings", reads
+   ENV:Vividus/GpuClut for it: at its start, at each new scanout (settingsKick, from SetScanout:
+   a screen opened, closed or brought to the front), and whenever the variable changes:
+   dos.library's NotifyVar calls our hook in the process that changed it (SetEnv, UnSetEnv),
+   which only signals ours. It is started at the first new scanout once dos.library is there
+   (CreateNewProc may be called from a task, such as the driver's flush task), waits otherwise,
+   and stays as long as the library (the driver keeps it open; lm_Expunge leaves the library
+   while it runs). Requesters are off (NP_WindowPtr -1): early at boot ENV: may not be there yet;
+   the next scanout reads it again. */
+static uint32 setHookFunc(struct Hook *h, APTR userdata, CONST_STRPTR name) {
+    struct Task *t = base->setProc;
+    if (t) {
+        IExec->Signal(t, base->setSig);
+    }
+    return 0;
+}
+
+static int32 settingsMain(STRPTR args, int32 len, struct ExecBase *sysBase) {
+    struct DOSIFace *dos = base->setDOS;
+    BYTE sig = IExec->AllocSignal(-1);
+    uint32 mask = sig >= 0 ? 1UL << sig : SIGBREAKF_CTRL_F;
+    IExec->Forbid();
+    base->setSig = mask;
+    base->setProc = IExec->FindTask(NULL);
+    IExec->Permit();
+    base->setHook.h_Entry = (HOOKFUNC)setHookFunc;
+    int notify = dos->NotifyVar("Vividus/GpuClut", &base->setHook, NV_ADD_NOTIFY, NULL);
+    LOG(1, "settings process started (ENV:Vividus/GpuClut %s)\n",
+        notify ? "followed as it changes" : "read at each new scanout only: no NotifyVar");
+    for (;;) {
+        char buf[8];
+        int flag = dos->GetVar("Vividus/GpuClut", buf, sizeof(buf), GVF_GLOBAL_ONLY) > 0 ? buf[0] - '0' : -1;
+        clutSetting(flag, "by the settings process");
+        IExec->Wait(mask);
+    }
+    return 0;
+}
+
+/* SetScanout's: the settings process reads ENV:Vividus/GpuClut again (it is started the first
+   time dos.library is there) */
+static void settingsKick(void) {
+    struct Task *t = base->setProc;
+    if (t) {
+        IExec->Signal(t, base->setSig);
+        return;
+    }
+    IExec->Forbid();
+    int tried = base->setTried;
+    struct Library *db = NULL;
+    if (!tried) {
+        struct Node *n = IExec->FindName(&((struct ExecBase *)IExec->Data.LibBase)->LibList, "dos.library");
+        if (n) {
+            base->setTried = 1;
+            db = (struct Library *)n;
+        }
+    }
+    IExec->Permit();
+    if (db == NULL || (db = IExec->OpenLibrary("dos.library", 53)) == NULL) {
+        return;
+    }
+    struct DOSIFace *dos = (struct DOSIFace *)IExec->GetInterface(db, "main", 1, NULL);
+    struct Process *p = NULL;
+    if (dos) {
+        base->setDOSBase = db;
+        base->setDOS = dos;
+        p = dos->CreateNewProcTags(NP_Entry, settingsMain, NP_Name, "vividus settings", NP_Priority, 1, NP_Child, FALSE,
+                                   NP_StackSize, 16384, NP_Input, ZERO, NP_Output, ZERO, NP_CloseInput, FALSE,
+                                   NP_CloseOutput, FALSE, NP_WindowPtr, (APTR)-1, TAG_DONE);
+    }
+    if (p == NULL) {
+        IExec->DebugPrintF("[vividus.library] no settings process: ENV:Vividus/GpuClut is read at OpenSession only\n");
+        if (dos) {
+            IExec->DropInterface((struct Interface *)dos);
+        }
+        IExec->CloseLibrary(db);
+        base->setDOS = NULL;
+        base->setDOSBase = NULL;
     }
 }
 
@@ -2663,6 +2766,9 @@ static int32 APICALL m_SetScanout(struct VividusIFace *Self, struct VGPUSession 
         }
     }
     IExec->MutexRelease(base->mutex);
+    if (rc == VGPU_OK && handle && scanout == 0) {
+        settingsKick(); /* 1.26: ENV:Vividus/GpuClut for the driver's new screen */
+    }
     return rc;
 }
 
@@ -4960,6 +5066,13 @@ static int32 APICALL m_GetFeatures(struct VividusIFace *Self, struct VGPUFeature
     if (fill >= sizeof(struct VGPUFeatures)) {
         f->clutGpu = base->share.clutGpu; /* 1.25 */
         f->clutGpuWhy = base->share.clutGpuWhy;
+        /* 1.26: vividus.chip 1.34 follows ENV:Vividus/GpuClut from its next update: what it uses
+           from then on (a status tool right after a change would see the old way otherwise) */
+        const struct VGPUChipInfo *c = &base->share.chip;
+        if ((c->version > 1 || c->revision >= 34) && (f->clutGpu || f->clutGpuWhy == VGPU_WHY_SETTING)) {
+            f->clutGpu = !base->share.clutCpu;
+            f->clutGpuWhy = f->clutGpu ? VGPU_WHY_NONE : VGPU_WHY_SETTING;
+        }
     }
     IExec->Permit();
     IExec->MutexRelease(base->mutex);
@@ -5018,7 +5131,7 @@ static void closeLibs(void) {
 
 static BPTR APICALL lm_Expunge(struct LibraryManagerInterface *Self) {
     BPTR seg = 0;
-    if (base->lib.lib_OpenCnt == 0 && base->helper == NULL) {
+    if (base->lib.lib_OpenCnt == 0 && base->helper == NULL && base->setProc == NULL) {
         seg = base->seglist;
         IExec->Remove(&base->lib.lib_Node);
         IExec->MutexObtain(base->mutex);

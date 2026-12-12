@@ -165,8 +165,9 @@ static void clutToShadow(struct VGC *v, const uint8 *origin, uint32 bpr, uint32 
    before the old one goes. */
 static BOOL buildScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 format, uint32 bpr) {
     struct ExecIFace *IExec = v->IExec;
-    if (format == RGBFB_CLUT && v->clutOn) {
-        /* 1.31: drawn on the host from the screen's bytes (clut.c); else the CPU's shadow below */
+    if (format == RGBFB_CLUT && v->clutOn && !v->clutCpu) {
+        /* 1.31: drawn on the host from the screen's bytes (clut.c); else the CPU's shadow below
+           (1.34: also when ENV:Vividus/GpuClut is 0) */
         uint32 sc = 0, idx = 0, set = 0;
         if (vgc_ClutScanout(v, src, w, h, bpr, &sc, &idx, &set)) {
             struct VGPUBox box = {0, 0, 0, w, h, 1};
@@ -337,7 +338,7 @@ static BOOL scanoutReady(struct VGC *v) {
         return FALSE; /* not in board memory: not a screen of ours */
     }
     if (v->scanRes == 0 || v->scanSrc != src || v->scanW != w || v->scanH != h || v->scanFormat != fmt ||
-        v->scanBpr != bpr) {
+        v->scanBpr != bpr || v->scanRebuild) {
 #ifdef VGC_DISPDEBUG
         IExec->DebugPrintF("[vgcdisp] rebuild: res %ld src %p/%p w %ld/%ld h %ld/%ld fmt %ld/%ld bpr %ld/%ld\n", v->scanRes,
                            v->scanSrc, src, v->scanW, w, v->scanH, h, v->scanFormat, fmt, v->scanBpr, bpr);
@@ -345,8 +346,37 @@ static BOOL scanoutReady(struct VGC *v) {
         if (!buildScanout(v, src, w, h, fmt, bpr)) {
             return FALSE;
         }
+        v->scanRebuild = 0;
     }
     return TRUE;
+}
+
+/* 1.34: ENV:Vividus/GpuClut, which vividus.library 1.26 passes in the share (its settings
+   process reads it at each new scanout and when it changes). An 8-bit screen shown now changes
+   its way with the next update: a new scanout from its bytes, made and shown by this task
+   before the old one goes, as when the screen moves or changes size, so the switch is safe
+   at any time (pixel-identical either way). Once per tick. */
+static void clutSettingTick(struct VGC *v) {
+    if (!v->shareClutCpu) {
+        return;
+    }
+    int cpu = v->share->clutCpu != 0;
+    if (cpu == v->clutCpu) {
+        return;
+    }
+    v->clutCpu = cpu;
+    vgc_ShareInfo(v);
+    if (!v->clutOn) {
+        return; /* the CPU converts them anyway */
+    }
+    v->IExec->DebugPrintF("[vividus.chip] 8-bit screens %s (ENV:Vividus/GpuClut)\n",
+                          cpu ? "converted by the CPU" : "drawn by the host GPU");
+    if (v->scanRes && v->scanFormat == RGBFB_CLUT && (v->clutIdx != 0) == cpu) {
+        v->scanRebuild = 1;
+        if (v->fullPending == 0) {
+            v->fullPending = 1;
+        }
+    }
 }
 
 /* library 1.13: the flush, not waited for; the flush task gets flushDoneSig when it is shown */
@@ -795,6 +825,7 @@ static void flushTask(void) {
 #ifdef VGC_OPSTATS
             vgc_OpStatsTick();
 #endif
+            clutSettingTick(v);
             if (ticks % (v->refreshUs ? 1000000 / v->refreshUs : 60) == 1 || v->panMem != v->composePan) {
                 v->composePan = v->panMem;
                 vgc_ComposeScanLater(v); /* new composited screens: their compose hooks get wrapped */

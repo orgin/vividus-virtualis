@@ -29,11 +29,11 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 33
-#define VGC_DATE "11.12.2026"
+#define VGC_REVISION 34
+#define VGC_DATE "12.12.2026"
 #define VGC_STR_(x) #x
 #define VGC_STR(x) VGC_STR_(x)
-/* "1.33 (11.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
+/* "1.34 (12.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
 #define VGC_VERSTRING VGC_STR(VGC_VERSION) "." VGC_STR(VGC_REVISION) " (" VGC_DATE ")"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -94,6 +94,7 @@ struct VGC {
     int shareHost2D;             /* 1.19, library 1.21: share->host2D and its counters exist */
     int shareRefresh;            /* 1.20, library 1.22: share->refreshUs exists */
     int shareClut;               /* 1.31, library 1.25: share->clutGpu exists */
+    int shareClutCpu;            /* 1.34, library 1.26: share->clutCpu exists (ENV:Vividus/GpuClut) */
     uint32 boardWhy, gpuWhy, compWhy; /* 1.12: why board memory is in RAM, GPU 2D / compositing off (VGPU_WHY_*) */
     int shareInfo;               /* library 1.16: share->chip exists (vgc_ShareInfo) */
     uint32 compMin;              /* bytes per composite from which the GPU does it */
@@ -181,6 +182,8 @@ struct VGC {
     struct Task *volatile composeTask; /* compose.task (its WaitBlitter calls do not count while hooks are wrapped) */
     /* 1.31: 8-bit screens converted on the host GPU (clut.c) */
     int clutOn;                 /* its self-test passed */
+    int clutCpu;                /* 1.34: ENV:Vividus/GpuClut is 0: the CPU converts them anyway (flush task) */
+    int scanRebuild;            /* 1.34: the shown 8-bit screen goes the other way: a new scanout */
     uint32 clutWhy;             /* why not (VGPU_WHY_*) */
     uint32 clutCtx;             /* its own virgl context */
     uint32 clutPal[3], clutVb;  /* the palette textures (256x1, used in turn: 1.33), the vertex buffer */

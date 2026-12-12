@@ -222,6 +222,8 @@ static BOOL openLibrary(struct VGC *v) {
     v->shareRefresh = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 22);
     /* 1.31: whether 8-bit screens are drawn by the host GPU (status tools) */
     v->shareClut = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 25);
+    /* 1.34: the library passes ENV:Vividus/GpuClut (the flush task follows it, see flush.c) */
+    v->shareClutCpu = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 26);
     /* 1.13: updates without waiting for the host's answer (ENV is not readable this early) */
     v->asyncFlush = lib->lib_Version > 1 || lib->lib_Revision >= 13;
 #ifdef VGC_SYNCFLUSH
@@ -331,8 +333,9 @@ void vgc_ShareInfo(struct VGC *v) {
         v->share->refreshUs = v->refreshUs;
     }
     if (v->shareClut) {
-        v->share->clutGpu = v->clutOn != 0;
-        v->share->clutGpuWhy = v->clutOn ? VGPU_WHY_NONE : v->clutWhy;
+        /* 1.34: off when ENV:Vividus/GpuClut is 0 (and the self-test passed) */
+        v->share->clutGpu = v->clutOn && !v->clutCpu;
+        v->share->clutGpuWhy = !v->clutOn ? v->clutWhy : v->clutCpu ? VGPU_WHY_SETTING : VGPU_WHY_NONE;
     }
     IExec->Permit();
 }

@@ -112,6 +112,18 @@ notify per update instead of three. `ENV:Vividus/DeferNotify` = 0 turns it off.
 - Waits reuse a few timer requests instead of opening `timer.device` each time; memory copies
   move whole words.
 
+**Settings process (1.26):** `ENV:Vividus/GpuClut` = 0 has the display driver (vividus.chip 1.34)
+convert 8-bit screens on the AmigaOS CPU instead of drawing them on the host GPU; not set (or
+any other value) keeps the host GPU. The driver starts before `ENV:` exists and its tasks cannot
+call `GetVar` (processes only), so the library reads the variable and passes it in
+`VGPUDisplayShare.clutCpu`. It does so in a process of its own, "vividus settings" (priority 1),
+started from `SetScanout` at the driver's first new scanout once dos.library is in the system:
+at its start, again at each new scanout, and whenever the variable changes (dos.library's
+`NotifyVar` calls a hook in the process that changed it, `SetEnv` or `UnSetEnv`, which only
+signals the settings process). `OpenSession` reads it too, as the other settings. The process
+waits otherwise and stays as long as the library (`Expunge` leaves the library while it runs).
+`GetFeatures` reports `clutGpu` 0 with `VGPU_WHY_SETTING` when the setting is the reason.
+
 ## Tests (vividustest)
 
 `vividustest` needs only vividus.library (no mesa.library): it writes its own virgl command

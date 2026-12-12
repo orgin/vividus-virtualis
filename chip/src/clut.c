@@ -25,6 +25,12 @@
  * driver waited in the draws' commands, work-list 8-bit test 0030): the vertex buffer is
  * written only when the size or the row order changes, and the palette goes into three
  * textures in turn.
+ *
+ * 1.34: ENV:Vividus/GpuClut 0 (vividus.library 1.26 reads it and passes it in the share) has the
+ * CPU convert 8-bit screens even when the self-test passed (a Windows host with an AMD card
+ * paid more for these draws than for the CPU conversion), at boot and while a screen is shown
+ * (flush.c, clutSettingTick). The context and textures are set up and tested at start-up all
+ * the same: the chip starts before ENV: can be read, and the setting can change later.
  */
 #include "vgc.h"
 #include <proto/exec.h>

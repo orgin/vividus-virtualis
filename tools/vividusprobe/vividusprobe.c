@@ -32,8 +32,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#define PROBE_VERSION "1.4"
-static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe " PROBE_VERSION " (4.12.2026)\0";
+#define PROBE_VERSION "1.5"
+static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe " PROBE_VERSION " (12.12.2026)\0";
 
 struct GraphicsIFace *IGraphics;
 struct IntuitionIFace *IIntuition;
@@ -232,6 +232,12 @@ static void workbenchLine(void) {
 }
 
 /* ---- ENV:Vividus/ -------------------------------------------------------------------------- */
+
+/* a variable's first digit (-1: not set) */
+static int envFlag(const char *name) {
+    char buf[8];
+    return IDOS->GetVar(name, buf, sizeof(buf), GVF_GLOBAL_ONLY) > 0 ? buf[0] - '0' : -1;
+}
 
 static void settingsLine(void) {
     char text[200] = "";
@@ -463,13 +469,21 @@ int main(void) {
         }
         line("Screen updates:", "%s", f.chip.asyncUpdates ? "Without waiting" : "Waiting for the host");
         /* 1.4: vividus.chip 1.31 draws 8-bit screens on the host GPU from their bytes and palette
-           (vividus.library 1.25 reports whether its self-test passed) */
+           (vividus.library 1.25 reports whether its self-test passed). 1.5: ENV:Vividus/GpuClut 0
+           has the CPU convert them (vividus.chip 1.34 with vividus.library 1.26) */
+        int gpuClut = envFlag("Vividus/GpuClut");
         if (f.chip.version == 1 && f.chip.revision < 31) {
             line("8-bit screens:", "Via CPU (vividus.chip 1.31 draws them on the host GPU)");
         } else if (lib.version == 1 && lib.revision < 25) {
             line("8-bit screens:", "unknown (needs vividus.library 1.25)");
+        } else if (f.clutGpu && gpuClut == 0 && f.chip.version == 1 && f.chip.revision < 34) {
+            line("8-bit screens:", "Via host GPU (ENV:Vividus/GpuClut needs vividus.chip 1.34)");
+        } else if (f.clutGpu && gpuClut == 0 && lib.version == 1 && lib.revision < 26) {
+            line("8-bit screens:", "Via host GPU (ENV:Vividus/GpuClut needs vividus.library 1.26)");
         } else if (f.clutGpu) {
             line("8-bit screens:", "Via host GPU");
+        } else if (f.clutGpuWhy == VGPU_WHY_SETTING) {
+            line("8-bit screens:", "Via CPU (ENV:Vividus/GpuClut is 0)");
         } else {
             line("8-bit screens:", "Via CPU (%s)", why(f.clutGpuWhy));
         }

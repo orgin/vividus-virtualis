@@ -148,8 +148,15 @@ struct VGPUDisplayShare {
     volatile uint32 refreshUs;
     /* 1.25: written by the driver (only with library 1.25 or newer): clutGpu 1 while its 8-bit
        screens are drawn by the host GPU from their bytes and palette (vividus.chip 1.31), else
-       the CPU converts them (clutGpuWhy: VGPU_WHY_*) */
+       the CPU converts them (clutGpuWhy: VGPU_WHY_*; vividus.chip 1.34: VGPU_WHY_SETTING when
+       clutCpu below turned it off) */
     volatile uint32 clutGpu, clutGpuWhy;
+    /* 1.26: written by the library (the driver reads it only with library 1.26 or newer):
+       1 when ENV:Vividus/GpuClut is 0: the driver converts 8-bit screens on the AmigaOS CPU
+       even where the host GPU could draw them (vividus.chip 1.34 switches a shown 8-bit screen
+       at its next update). The library reads the variable at each new scanout, when it
+       changes (SetEnv, UnSetEnv) and at each OpenSession. */
+    volatile uint32 clutCpu;
 };
 
 /* 1.16: GetFeatures(): what the library uses on this system and why not where something is
@@ -190,7 +197,8 @@ struct VGPUFeatures {
        screen by the host GPU (blob board memory) instead of copied by the host */
     uint32 presentsDirectGpu;
     /* 1.25 (filled only when structSize covers them): vividus.chip's 8-bit screens drawn by the
-       host GPU (1, vividus.chip 1.31 or newer) or converted by the AmigaOS CPU (0, why) */
+       host GPU (1, vividus.chip 1.31 or newer) or converted by the AmigaOS CPU (0, why;
+       1.26: VGPU_WHY_SETTING when ENV:Vividus/GpuClut is 0, with vividus.chip 1.34 or newer) */
     uint32 clutGpu, clutGpuWhy;
 };
 #define VGPU_FEATURES_SIZE_116 __builtin_offsetof(struct VGPUFeatures, host2D) /* 1.16-1.20 callers */
