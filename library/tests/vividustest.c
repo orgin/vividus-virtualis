@@ -75,6 +75,8 @@ enum { OBJ_BLEND = 1, OBJ_RASTERIZER = 2, OBJ_DSA = 3, OBJ_SHADER = 4, OBJ_VE = 
 #define BIND_INDEX_BUFFER (1 << 5)
 #define PIPE_BUFFER 0
 #define PIPE_TEXTURE_2D 2
+#define PIPE_TEXTURE_1D_ARRAY 6
+#define PIPE_TEXTURE_2D_ARRAY 7
 #define SHADER_VERTEX 0
 #define SHADER_FRAGMENT 1
 #define PRIM_TRIANGLES 4
@@ -659,6 +661,97 @@ static int needs13(void) {
         return 0;
     }
     return 1;
+}
+
+/* 1.27: values the host must never see. Each row must be refused by the library (error 3) with
+   no command sent (the host's error count stays); flush boxes are cut to the resource instead.
+   A triangle must still draw afterwards. Never run this against an older library: its rows reach
+   the host (a huge scanout box ends QEMU, the strides make it read 2-4 GB past a backing) or the
+   guest heap (Submit's length wrap). The blob row passes trivially without blob; the host's
+   error count is global, so another program's errors during the run show here too. */
+static int tBad(void) {
+    if (VividusBase->lib_Version == 1 && VividusBase->lib_Revision < 27) {
+        printf("FAIL: needs %s 1.27 (this is %u.%u): older ones send these values on\n", VIVIDUS_NAME,
+               VividusBase->lib_Version, VividusBase->lib_Revision);
+        return 0;
+    }
+    const uint32 w = 64, h = 32, stride = w * 4, size = stride * h;
+    uint32 rt = rtCreate(w, h), words[8] = {0};
+    if (!rt) {
+        return 0;
+    }
+    struct VGPUStatus st0 = {sizeof(st0)}, st1 = {sizeof(st1)};
+    IVividus->GetStatus(&st0);
+    int ok = 1;
+#define BAD(what, call)                                                                                                \
+    do {                                                                                                               \
+        int32 rc_ = (call);                                                                                            \
+        if (rc_ != VGPU_ERR_INVALID) {                                                                                 \
+            printf("FAIL: %s: %ld, not refused\n", what, (long)rc_);                                                  \
+            ok = 0;                                                                                                    \
+        }                                                                                                              \
+    } while (0)
+    /* a 2D array of 3 layers, for the layer strides (a 2D texture's d > 1 the host refuses anyway) */
+    struct VGPUResourceParams ap = {PIPE_TEXTURE_2D_ARRAY, FMT_B8G8R8A8, BIND_SAMPLER_VIEW, w, h, 1, 3, 0, 0, 0, size * 3};
+    uint32 arr = 0;
+    if (!check("CreateResource (2D array)", IVividus->CreateResource(S, CTX, &ap, &arr))) {
+        IVividus->DestroyResource(S, rt);
+        return 0;
+    }
+    struct VGPUBox b3 = {0, 0, 0, 1, 3, 1}, one = {0, 0, 0, 1, 1, 1}, deep = {0, 0, 0, 1, 1, 3}, flat = {0, 0, 0, 1, 0, 3};
+    BAD("TransferToHost stride 0x80000000 x 3 rows", IVividus->TransferToHost(S, CTX, rt, &b3, 0, 0x80000000u, 0, 0));
+    BAD("TransferFromHost stride 0x80000000 x 3 rows",
+        IVividus->TransferFromHost(S, CTX, rt, &b3, 0, 0x80000000u, 0, 0));
+    BAD("TransferToHost offset at the backing's end", IVividus->TransferToHost(S, CTX, rt, &one, 0, stride, 0, size));
+    BAD("TransferToHost offset 0xFFFFFFF0", IVividus->TransferToHost(S, CTX, rt, &one, 0, stride, 0, 0xFFFFFFF0u));
+    BAD("TransferToHost layer stride 0x80000000 x 3 layers",
+        IVividus->TransferToHost(S, CTX, arr, &deep, 0, stride, 0x80000000u, 0));
+    BAD("TransferToHost stride 0x80000000, the host's own layer stride",
+        IVividus->TransferToHost(S, CTX, arr, &deep, 0, 0x80000000u, 0, 0));
+    BAD("TransferToHost h 0, 3 layers, stride 0x80000000", IVividus->TransferToHost(S, CTX, arr, &flat, 0, 0x80000000u, 0, 0));
+    /* a 1D array: the host writes d rows a stride apart, whatever the layer stride says */
+    struct VGPUResourceParams lp = {PIPE_TEXTURE_1D_ARRAY, FMT_B8G8R8A8, BIND_SAMPLER_VIEW, w, 1, 1, 3, 0, 0, 0, w * 4 * 3};
+    uint32 arr1 = 0;
+    if (check("CreateResource (1D array)", IVividus->CreateResource(S, CTX, &lp, &arr1))) {
+        BAD("TransferToHost 1D array, h 0, layer stride 1, stride 0x80000000",
+            IVividus->TransferToHost(S, CTX, arr1, &flat, 0, 0x80000000u, 1, 0));
+        IVividus->DestroyResource(S, arr1);
+    } else {
+        ok = 0;
+    }
+    BAD("TransferToHost unknown handle", IVividus->TransferToHost(S, CTX, 0x3FF0, &one, 0, stride, 0, 0));
+    struct VGPUBox huge = {0, 0, 0, 65535, 65535, 1}, wrap = {0xFFFFFFF0u, 0, 0, 0x20, 1, 1}, empty = {0, 0, 0, 0, 0, 1},
+                   over = {1, 0, 0, w, h, 1};
+    BAD("SetScanout 65535 x 65535", IVividus->SetScanout(S, 0, rt, &huge));
+    BAD("SetScanout x + w wrapping", IVividus->SetScanout(S, 0, rt, &wrap));
+    BAD("SetScanout empty box", IVividus->SetScanout(S, 0, rt, &empty));
+    BAD("SetScanout one pixel past the right edge", IVividus->SetScanout(S, 0, rt, &over));
+    BAD("Submit 0x3FFFFFFA words (length wrap)", IVividus->Submit(S, CTX, words, 0x3FFFFFFAu, NULL, 0, NULL));
+    BAD("Submit 4 Mi + 1 words", IVividus->Submit(S, CTX, words, (4u << 20) + 1, NULL, 0, NULL));
+    uint32 bh = 0;
+    BAD("CreateBlobBuffer 0xFFFFF001 bytes", IVividus->CreateBlobBuffer(S, CTX, 0xFFFFF001u, 1 << 3, 1 << 1, &bh));
+#undef BAD
+    /* accepted: cut to the resource, or exactly inside it (the last row's start decides, not h * stride) */
+    struct VGPUBox all = {0, 0, 0, w, h, 1}, lastHalf = {w / 2, h - 1, 0, w / 2, 1, 1}, part = {60, 30, 0, 100, 100, 1};
+    ok &= check("FlushResource x + w wrapping (cut to nothing)", IVividus->FlushResource(S, rt, &wrap));
+    ok &= check("FlushResource past the corner (cut)", IVividus->FlushResource(S, rt, &part));
+    ok &= check("TransferToHost the whole resource", IVividus->TransferToHost(S, CTX, rt, &all, 0, stride, 0, 0));
+    ok &= check("TransferToHost the right half of the last row",
+                IVividus->TransferToHost(S, CTX, rt, &lastHalf, 0, stride, 0, (h - 1) * stride + (w / 2) * 4));
+    struct VGPUBox allLayers = {0, 0, 0, w, h, 3};
+    ok &= check("TransferToHost all 3 layers (the host's own layer stride)",
+                IVividus->TransferToHost(S, CTX, arr, &allLayers, 0, stride, 0, 0));
+    ok &= check("Wait", IVividus->Wait(S, rt, 5000)) && check("Wait", IVividus->Wait(S, arr, 5000));
+    IVividus->GetStatus(&st1);
+    if (st1.hostErrors != st0.hostErrors) {
+        printf("FAIL: the host answered %lu errors (last 0x%04lx)\n", (unsigned long)(st1.hostErrors - st0.hostErrors),
+               (unsigned long)st1.lastHostError);
+        ok = 0;
+    }
+    IVividus->DestroyResource(S, arr);
+    IVividus->DestroyResource(S, rt);
+    printf("bad values: %s\n", ok ? "all refused or cut" : "NOT all refused");
+    return ok && tTri();
 }
 
 static int tPresent(int frames) {
@@ -2237,6 +2330,8 @@ int main(int argc, char **argv) {
             ok = tClear();
         } else if (strcmp(cmd, "tri") == 0) {
             ok = tTri();
+        } else if (strcmp(cmd, "bad") == 0) {
+            ok = tBad();
         } else if (strcmp(cmd, "stress") == 0) {
             ok = tStress(arg > 0 ? arg : 1000);
         } else if (strcmp(cmd, "tex") == 0) {
@@ -2270,7 +2365,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(cmd, "presentprof") == 0) {
             ok = tPresentProf(arg > 0 ? arg : 100);
         } else {
-            printf("usage: vividustest status|caps|clear|tri|stress [n]|tex [size]|leak|hold|present [frames]|directcheck [16|32]|presentprof [n [w h]]|presentasync [frames]|asyncclose [n]|blob [MB]|gpucopy [n]|expunge\n");
+            printf("usage: vividustest status|caps|clear|tri|bad|stress [n]|tex [size]|leak|hold|present [frames]|directcheck [16|32]|presentprof [n [w h]]|presentasync [frames]|asyncclose [n]|blob [MB]|gpucopy [n]|expunge\n");
             ok = 0;
         }
     }

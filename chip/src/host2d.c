@@ -75,6 +75,17 @@ static BOOL run(uint32 *b) {
 
 static inline BOOL on(void) { return g_vgc && g_vgc->h2dOn; }
 
+/* 1.35: a request's rectangle (n bytes per row, h rows) inside the registered board memory,
+   checked as the device checks it, before the request goes out (defence in depth: the device's
+   LINE check let a line write outside the region before Celeritas 7f777b5). Refused: the CPU path */
+static BOOL inBoard(const uint8 *a, uint32 bpr, uint32 n, uint32 h) {
+    const uint8 *m = (const uint8 *)g_vgc->mem;
+    if (n == 0 || h == 0 || a < m) {
+        return FALSE;
+    }
+    return (uint64)(uint32)(a - m) + (uint64)(h - 1) * bpr + n <= g_vgc->memSize;
+}
+
 void vgc_H2DInit(struct VGC *v) {
     struct ExecIFace *IExec = v->IExec;
     struct Library *expansion = IExec->OpenLibrary("expansion.library", 50);
@@ -120,7 +131,7 @@ void vgc_H2DInit(struct VGC *v) {
 }
 
 BOOL vgc_H2DFill(uint8 *p, uint32 bpr, uint32 w, uint32 h, uint32 bpp, uint32 color) {
-    if (!on() || w * h * bpp < H2D_FILL_MIN) {
+    if (!on() || w * h * bpp < H2D_FILL_MIN || !inBoard(p, bpr, w * bpp, h)) {
         return FALSE;
     }
     REQ(b);
@@ -131,7 +142,7 @@ BOOL vgc_H2DFill(uint8 *p, uint32 bpr, uint32 w, uint32 h, uint32 bpp, uint32 co
 }
 
 BOOL vgc_H2DInvert(uint8 *p, uint32 bpr, uint32 w, uint32 h, uint32 bpp) {
-    if (!on()) {
+    if (!on() || !inBoard(p, bpr, w * bpp, h)) {
         return FALSE;
     }
     REQ(b);
@@ -144,7 +155,7 @@ BOOL vgc_H2DInvert(uint8 *p, uint32 bpr, uint32 w, uint32 h, uint32 bpp) {
 /* flags: CA_F_SAME (one surface), CA_F_UP (rows from the last), CA_F_BACK (bytes from the last) */
 BOOL vgc_H2DCopy(const uint8 *s, uint32 sb, uint8 *d, uint32 db, uint32 w, uint32 h, uint32 bpp, uint32 op,
                  uint32 flags) {
-    if (!on() || w * h * bpp < H2D_COPY_MIN) {
+    if (!on() || w * h * bpp < H2D_COPY_MIN || !inBoard(d, db, w * bpp, h) || !inBoard(s, sb, w * bpp, h)) {
         return FALSE;
     }
     REQ(b);
@@ -157,7 +168,7 @@ BOOL vgc_H2DCopy(const uint8 *s, uint32 sb, uint8 *d, uint32 db, uint32 w, uint3
 
 BOOL vgc_H2DTemplate(uint8 *p, uint32 bpr, const uint8 *t, int32 tbpr, uint32 xo, uint32 dm, uint32 fg, uint32 bg,
                      uint32 w, uint32 h, uint32 bpp) {
-    if (!on() || w * h < H2D_TEMPLATE_MIN) {
+    if (!on() || w * h < H2D_TEMPLATE_MIN || !inBoard(p, bpr, w * bpp, h)) {
         return FALSE;
     }
     REQ(b);
@@ -171,7 +182,7 @@ BOOL vgc_H2DTemplate(uint8 *p, uint32 bpr, const uint8 *t, int32 tbpr, uint32 xo
 
 BOOL vgc_H2DPattern(uint8 *p, uint32 bpr, const uint16 *pat, uint32 rows, uint32 xo, uint32 yo, uint32 dm, uint32 fg,
                     uint32 bg, uint32 w, uint32 h, uint32 bpp) {
-    if (!on()) {
+    if (!on() || !inBoard(p, bpr, w * bpp, h)) {
         return FALSE;
     }
     REQ(b);
@@ -185,7 +196,10 @@ BOOL vgc_H2DPattern(uint8 *p, uint32 bpr, const uint16 *pat, uint32 rows, uint32
 
 /* box: min x, min y, max x, max y of the pixels drawn (for damage()) */
 BOOL vgc_H2DLine(uint8 *base, uint32 bpr, const struct ChipLine *l, uint32 bpp, int32 *box) {
-    if (!on() || (uint32)l->Length + 1 < H2D_LINE_MIN) {
+    /* the device checks the line's whole box; here only its first pixel (the box needs a walk
+       of the line, which the device does on the host) */
+    if (!on() || (uint32)l->Length + 1 < H2D_LINE_MIN || l->X < 0 || l->Y < 0 ||
+        !inBoard(base + (uint32)l->Y * bpr + (uint32)l->X * bpp, bpr, bpp, 1)) {
         return FALSE;
     }
     REQ(b);
@@ -208,7 +222,8 @@ BOOL vgc_H2DLine(uint8 *base, uint32 bpr, const struct ChipLine *l, uint32 bpp, 
 /* slot 50's CPU kinds (composite.c cpuComposite): mode 4 required */
 BOOL vgc_H2DComposite(uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const uint8 *msk, uint32 mp, uint32 w,
                       uint32 h, uint32 mode, uint32 a8) {
-    if (!on() || !(mode & 4)) {
+    if (!on() || !(mode & 4) || !inBoard(dst, dp, w * 4, h) || !inBoard(src, sp, w * 4, h) ||
+        ((mode & 2) && !inBoard(msk, mp, w, h))) {
         return FALSE;
     }
     REQ(b);

@@ -124,6 +124,17 @@ signals the settings process). `OpenSession` reads it too, as the other settings
 waits otherwise and stays as long as the library (`Expunge` leaves the library while it runs).
 `GetFeatures` reports `clutGpu` 0 with `VGPU_WHY_SETTING` when the setting is the reason.
 
+**Checks on what goes to the host (1.27, from the 12-13 review):** `SetScanout` takes only a box
+inside its resource and at most 8192 pixels a side (QEMU's virgl `SET_SCANOUT` resizes its screen
+to the box unchecked); `FlushResource` and `FlushResourceAsync` cut the box to the resource (the
+answer still comes for an empty one). A transfer is refused when the start of its last row (of
+blocks, for compressed formats) in its last layer lies past the backing, summed in 64 bits as the
+host sums it in 32 (virglrenderer 1.2.0's `check_iov_bounds` wraps: a stride of 0x80000000 passed);
+a layer stride of 0 counts as the host's own. `Submit` takes at most 4 Mi words, `CreateBlobBuffer`
+at most the host-visible size. These catch mistakes, not attacks: a program can always reach the
+device itself, and command streams (`RESOURCE_INLINE_WRITE`, `COPY_TRANSFER3D`) reach the host's
+check unchanged; the real fix belongs in virglrenderer.
+
 ## Tests (vividustest)
 
 `vividustest` needs only vividus.library (no mesa.library): it writes its own virgl command
@@ -136,6 +147,7 @@ streams and shaders and checks what the host gives back. Each command prints PAS
 | `caps` | the capsets the host offers (virgl versions, GLSL level, limits) |
 | `reopen [n]` | opens and closes the library, a session and a context n times; no memory may be lost |
 | `clear`, `tri` | a clear, and a triangle drawn with shaders, on the host's GPU; read back and checked pixel by pixel |
+| `bad` | (1.27) values the host must never see: scanout boxes outside their resource or over 8192 a side, transfers whose rows or layers reach past the backing (huge strides, layer strides, 1D arrays, offsets), Submit length wraps, an oversized blob; each must be refused with no command sent, flush boxes cut; a triangle still draws afterwards. Never run it against an older library |
 | `stress [n]` | n fenced submits: every fence signals and the last result is right |
 | `tex [size]` | a size x size texture with scatter-gather backing, drawn on an indexed quad, read back and checked texel by texel |
 | `leak` | closing a session frees everything it held (run other tests at the same time to check that sessions stay apart) |

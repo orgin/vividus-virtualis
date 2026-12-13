@@ -226,6 +226,7 @@ enum { CAP_COMMON = 1, CAP_NOTIFY = 2, CAP_ISR = 3, CAP_DEVICE = 4, CAP_SHM = 8,
 
 #define MAX_CTX 64
 #define MAX_RES 16384
+#define MAX_SUBMIT_WORDS (4u << 20) /* 1.27: 16 MB of command words per Submit */
 #define MAX_WAITERS 32
 #define MAX_CAPSETS 4
 /* request pool (1.3): reused request/response buffers instead of three locked allocations and
@@ -2747,11 +2748,49 @@ static int32 APICALL m_CreateResourceOn(struct VividusIFace *Self, struct VGPUSe
     return createRes(s, ctx, p, memory, size, handle);
 }
 
+/* 1.27: a scanout box inside the resource's first level (64-bit sums: no wrap), at most 8192 a
+   side. QEMU's virgl SET_SCANOUT resizes its console to the box with no check of its own: a huge
+   box ended the emulator, and a host texture can be 16384 or more a side (a 1-4 GB surface) */
+#define MAX_SCANOUT_SIDE 8192
+static BOOL boxInRes(const struct Res *r, const struct VGPUBox *box) {
+    return box->w && box->h && box->w <= MAX_SCANOUT_SIDE && box->h <= MAX_SCANOUT_SIDE &&
+           (uint64)box->x + box->w <= r->p.width && (uint64)box->y + box->h <= r->p.height;
+}
+
+/* 1.27: rows of pixels per row of blocks in a virgl format (virgl_hw.h): stride counts block rows.
+   A compressed format missing here counts 1 (checks stay safe: only stricter) */
+static uint32 blockRows(uint32 f) {
+    static const uint8 astc2d[14] = {4, 4, 5, 5, 6, 5, 6, 8, 5, 6, 8, 10, 10, 12}; /* 4x4 .. 12x12 */
+    static const uint8 astc3d[10] = {3, 3, 4, 4, 4, 5, 5, 5, 6, 6};                /* 3x3x3 .. 6x6x6 */
+    if ((f >= 105 && f <= 116) || (f >= 143 && f <= 146) || f == 226 || (f >= 255 && f <= 258) ||
+        (f >= 269 && f <= 278) || f == 395 || f == 396) { /* DXT, RGTC, LATC, ETC1, BPTC, ETC2/EAC, FXT1 */
+        return 4;
+    }
+    if (f >= 279 && f <= 306) {
+        return astc2d[(f - 279) % 14];
+    }
+    if (f >= 348 && f <= 367) {
+        return astc3d[(f - 348) / 2];
+    }
+    return 1;
+}
+
+/* 1.27: a flush box cut to the resource (possibly empty: the answer still comes, for FlushResourceAsync's
+   notify); out = x, y, w, h */
+static void clipBox(const struct Res *r, const struct VGPUBox *box, uint32 *out) {
+    uint32 x0 = box->x < r->p.width ? box->x : r->p.width, y0 = box->y < r->p.height ? box->y : r->p.height;
+    uint64 x1 = (uint64)box->x + box->w, y1 = (uint64)box->y + box->h;
+    x1 = x1 < r->p.width ? x1 : r->p.width;
+    y1 = y1 < r->p.height ? y1 : r->p.height;
+    out[0] = x0, out[1] = y0, out[2] = (uint32)x1 - x0, out[3] = (uint32)y1 - y0;
+}
+
 static int32 APICALL m_SetScanout(struct VividusIFace *Self, struct VGPUSession *s, uint32 scanout, uint32 handle,
                                   const struct VGPUBox *box) {
     IExec->MutexObtain(base->mutex);
     int rc = VGPU_ERR_INVALID;
-    if (handle == 0 || (handle < MAX_RES && base->res[handle] && base->res[handle]->session == s)) {
+    if (handle == 0 ||
+        (handle < MAX_RES && base->res[handle] && base->res[handle]->session == s && boxInRes(base->res[handle], box))) {
         uint8 req[HDR + 24];
         header(req, CMD_SET_SCANOUT, 0);
         put32(req + HDR, handle ? box->x : 0);
@@ -2778,11 +2817,13 @@ static int32 APICALL m_FlushResource(struct VividusIFace *Self, struct VGPUSessi
     int rc = VGPU_ERR_INVALID;
     if (handle < MAX_RES && base->res[handle] && base->res[handle]->session == s) {
         uint8 req[HDR + 24];
+        uint32 c[4];
+        clipBox(base->res[handle], box, c);
         header(req, CMD_RESOURCE_FLUSH, 0);
-        put32(req + HDR, box->x);
-        put32(req + HDR + 4, box->y);
-        put32(req + HDR + 8, box->w);
-        put32(req + HDR + 12, box->h);
+        put32(req + HDR, c[0]);
+        put32(req + HDR + 4, c[1]);
+        put32(req + HDR + 8, c[2]);
+        put32(req + HDR + 12, c[3]);
         put32(req + HDR + 16, handle);
         put32(req + HDR + 20, 0);
         rc = simpleCmd(req, HDR + 24);
@@ -2802,11 +2843,13 @@ static int32 APICALL m_FlushResourceAsync(struct VividusIFace *Self, struct VGPU
         rc = VGPU_ERR_NOMEM;
         struct Req *r = newReq(HDR + 24, HDR);
         if (r) {
+            uint32 c[4];
+            clipBox(res, box, c);
             header(r->buf, CMD_RESOURCE_FLUSH, 0);
-            put32(r->buf + HDR, box->x);
-            put32(r->buf + HDR + 4, box->y);
-            put32(r->buf + HDR + 8, box->w);
-            put32(r->buf + HDR + 12, box->h);
+            put32(r->buf + HDR, c[0]);
+            put32(r->buf + HDR + 4, c[1]);
+            put32(r->buf + HDR + 8, c[2]);
+            put32(r->buf + HDR + 12, c[3]);
             put32(r->buf + HDR + 16, handle);
             put32(r->buf + HDR + 20, 0);
             /* not fenced: a fence makes QEMU create a GL fence (the host's GL flushes and syncs
@@ -2889,7 +2932,9 @@ static int32 APICALL m_CreateBlobBuffer(struct VividusIFace *Self, struct VGPUSe
     int rc = VGPU_ERR_INVALID;
     struct Res *r = NULL;
     uint32 id = 0;
-    if (!base->blob || size == 0 || ctx == 0 || !ctxOwned(s, ctx)) {
+    /* 1.27: no bigger than the host-visible region (it could never be mapped; a size near 4 GB
+       rounded to 0, and the host's PIPE_RESOURCE_CREATE of width 0 put the context in error) */
+    if (!base->blob || size == 0 || size > base->hostmemSize || ctx == 0 || !ctxOwned(s, ctx)) {
         goto out;
     }
     size = (size + 4095) & ~4095U;
@@ -3104,7 +3149,9 @@ static int32 APICALL m_Submit(struct VividusIFace *Self, struct VGPUSession *s, 
                               uint32 numWords, const uint32 *handles, uint32 numHandles, uint64 *fenceOut) {
     IExec->MutexObtain(base->mutex);
     int rc = VGPU_ERR_INVALID;
-    if (!ctxOwned(s, ctx)) {
+    /* 1.27: a bound before the arithmetic (numWords from 0x3FFFFFF9 made a 4-28 byte request and
+       a ~4 GB copy); Mesa's command buffers stay far below it */
+    if (!ctxOwned(s, ctx) || numWords > MAX_SUBMIT_WORDS) {
         goto out;
     }
     rc = VGPU_ERR_NOMEM;
@@ -3153,12 +3200,37 @@ static int transfer(struct VGPUSession *s, uint32 type, uint32 ctx, uint32 handl
     if (r == NULL || r->backing == NULL || (ctx != 0 && !ctxOwned(s, ctx))) {
         goto out;
     }
+    /* 1.27: the start of the box's last row (of blocks) in its last layer must lie in the backing,
+       summed as the host sums it but in 64 bits. virglrenderer 1.2.0 sums it in 32 (check_iov_bounds):
+       stride 0x80000000 over 3 rows passed against 12 bytes, and the host GL read (or wrote) 2-4 GB
+       past them. Rows and layers count at least 1; a layer stride of 0 with a stride is the host's
+       own, stride x the level's rows; a layer is at least a row apart (1D arrays: the host writes
+       d rows a stride apart, h 0 made its minimum layer stride 0). Each term is checked alone, so
+       the 64-bit sum cannot wrap. The last row's length the host checks against the box (within
+       the resource). This catches mistakes only: command streams (RESOURCE_INLINE_WRITE,
+       COPY_TRANSFER3D) and the device itself still reach the host's check, so the real fix is in
+       virglrenderer */
+    uint64 rows = 1, layers = 1, ls = 0;
+    if (box->w) {
+        uint32 bh = blockRows(r->p.format);
+        uint32 lh = level < 32 ? r->p.height >> level : 0;
+        rows = ((uint64)(box->h ? box->h : 1) + bh - 1) / bh;
+        layers = box->d ? box->d : 1;
+        ls = layerStride ? layerStride : layers > 1 ? (uint64)stride * (((lh ? lh : 1) + bh - 1) / bh) : 0;
+        if (layers > 1 && ls < stride) {
+            ls = stride;
+        }
+        uint64 down = (rows - 1) * stride, deep = layers > 1 && ls >= r->size ? r->size : (layers - 1) * ls;
+        if (offset >= r->size || down >= r->size || deep >= r->size || offset + down + deep >= r->size) {
+            goto out;
+        }
+    }
     /* (with CacheOps) write back what the CPU wrote (to host) / drop stale lines before the
-       device writes (from host): only the bytes the box covers, the whole backing when the
-       stride is not given */
+       device writes (from host): only the bytes the box covers (rows and layers as above), the
+       whole backing when the stride is not given */
     uint32 from = 0, len = r->size;
-    if (stride && box->h && offset < r->size) {
-        uint64 span = (uint64)(box->d > 1 ? box->d - 1 : 0) * layerStride + (uint64)box->h * stride;
+    if (stride && box->w) {
+        uint64 span = (layers - 1) * ls + rows * stride;
         from = offset;
         len = span < r->size - offset ? (uint32)span : r->size - offset;
     }
