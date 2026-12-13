@@ -217,8 +217,14 @@ static uint32 composeHook(struct Hook *h, APTR obj, struct LayerComposeMsg *m) {
         VGC_COUNT(m->Action == LCM_COMPOSE ? 17 : 18);
         note(v, w, &m->Bounds);
         /* 1.15: wake the flush task: a tick that found the compositor writing sends its update now
-           (flush.c), and when timer.device answers late, this wake makes the overdue tick */
-        if (v->flushTask && v->flushSig) {
+           (flush.c), and when timer.device answers late, this wake makes the overdue tick. 1.38:
+           only then: when it waits for this compose's end, or when the pending tick is overdue
+           (the time-base clock is cheap; with GetUpTime, after 8 composes without a tick);
+           every compose woke it, ~500 task switches a second (review 12-13, D L3) */
+        int overdue = v->tbState > 0 ? v->tickOverdueUs && vgc_UsNow() >= v->tickOverdueUs
+                                     : ++v->composesSinceTick > 8;
+        if (v->flushTask && v->flushSig && (v->waitCompose || overdue)) {
+            v->composesSinceTick = 0;
             v->IExec->Signal(v->flushTask, v->flushSig);
         }
 #ifdef VGC_TIMING

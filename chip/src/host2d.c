@@ -69,9 +69,13 @@ static BOOL run(uint32 *b) {
     return FALSE;
 }
 
+/* 1.38: cleared in words (the chip's byte memset took ~135 guest instructions per request;
+   review 12-13, D L2) */
 #define REQ(b)                                                                                                         \
     uint32 b[CA_B_WORDS] __attribute__((aligned(128)));                                                                \
-    memset(b, 0, sizeof(b))
+    for (uint32 i_ = 0; i_ < CA_B_WORDS; i_++) {                                                                       \
+        b[i_] = 0;                                                                                                     \
+    }
 
 static inline BOOL on(void) { return g_vgc && g_vgc->h2dOn; }
 
@@ -176,7 +180,7 @@ BOOL vgc_H2DTemplate(uint8 *p, uint32 bpr, const uint8 *t, int32 tbpr, uint32 xo
     b[CA_B_DST] = (uint32)p, b[CA_B_DBPR] = bpr, b[CA_B_W] = w, b[CA_B_H] = h;
     b[CA_B_SRC] = (uint32)t, b[CA_B_SBPR] = (uint32)tbpr, b[CA_B_A] = fg, b[CA_B_B] = bg, b[CA_B_C] = xo,
     b[CA_B_D] = dm;
-    vgc_GpuWait(g_vgc);
+    /* (the caller in blit.c has waited for queued GPU work: 1.38, one wait per call) */
     return run(b);
 }
 
@@ -190,7 +194,7 @@ BOOL vgc_H2DPattern(uint8 *p, uint32 bpr, const uint16 *pat, uint32 rows, uint32
     b[CA_B_DST] = (uint32)p, b[CA_B_DBPR] = bpr, b[CA_B_W] = w, b[CA_B_H] = h;
     b[CA_B_SRC] = (uint32)pat, b[CA_B_A] = fg, b[CA_B_B] = bg, b[CA_B_C] = (xo & 0xFFFF) | yo << 16,
     b[CA_B_D] = (dm & 0xFF) | rows << 8;
-    vgc_GpuWait(g_vgc);
+    /* (the caller in blit.c has waited for queued GPU work: 1.38, one wait per call) */
     return run(b);
 }
 
@@ -210,7 +214,7 @@ BOOL vgc_H2DLine(uint8 *base, uint32 bpr, const struct ChipLine *l, uint32 bpp, 
     b[CA_B_LDX] = (uint16)l->dX, b[CA_B_LDY] = (uint16)l->dY, b[CA_B_LSD] = (uint16)l->sDelta;
     b[CA_B_LLD] = (uint16)l->lDelta, b[CA_B_LERR] = (uint16)l->twoSDminusLD;
     b[CA_B_LPTRN] = l->LinePtrn, b[CA_B_LSHIFT] = l->PatternShift, b[CA_B_LHORIZ] = l->Horizontal;
-    vgc_GpuWait(g_vgc);
+    /* (the caller in blit.c has waited for queued GPU work: 1.38, one wait per call) */
     if (!run(b)) {
         return FALSE;
     }

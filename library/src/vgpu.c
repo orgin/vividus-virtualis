@@ -265,6 +265,7 @@ struct Req {
     uint8 *resp;
     uint32 respLen;
     uint64 fence;
+    int wantFence;    /* 1.30: queueDescs numbers its fence once its descriptors are taken */
     struct Task *waiter;
     uint32 sigmask;
     volatile uint32 done;
@@ -1101,9 +1102,15 @@ static int waitUntil(int (*cond)(void *), void *arg, uint32 sigmask, int32 timeo
         } else if (base->nudge && base->qnotify && round > 0) {
             NOTIFY(NT_NUDGE);
         }
+        /* 1.30: never past the deadline (a 2 ms wait slept a whole 20 ms step) */
+        uint32 st = step;
+        if (end) {
+            uint64 now = usNow();
+            st = end > now && end - now < st ? (uint32)(end - now) : st;
+        }
         tr->Request.io_Command = TR_ADDREQUEST;
-        tr->Time.Seconds = step / 1000000;
-        tr->Time.Microseconds = step % 1000000;
+        tr->Time.Seconds = st / 1000000;
+        tr->Time.Microseconds = st % 1000000;
         IExec->SendIO((struct IORequest *)tr);
         IExec->Wait((irqs ? sigmask : 0) | tsig);
         if (!IExec->CheckIO((struct IORequest *)tr)) {
@@ -1297,16 +1304,30 @@ static struct Req *newReq(uint32 len, uint32 respLen) {
 
 static int notDone(void *a) { return ((struct Req *)a)->done; }
 
+static void waitProgress(uint16 seen);
+
 /* Queues the request (mutex held). The request buffer may be scattered; the response must be
    one piece. */
 /* Puts a request on the ring: n buffer pieces (bufs/lens) then the one-piece response. Mutex held. */
 static int queueDescs(struct Req *r, uint32 n, const uint32 *bufs, const uint32 *lens, uint32 respPhys) {
     uint32 need = n + 1;
-    for (reap(); base->numFree < need; reap()) {
+    for (uint16 seen = base->used ? get16(base->used + 2) : 0; reap(), base->numFree < need;
+         seen = base->used ? get16(base->used + 2) : 0) {
         NOTIFY(NT_FULL); /* a batch may still hold its notify */
         IExec->MutexRelease(base->mutex);
-        sleepTick();
+        waitProgress(seen); /* 1.30: until the device uses something (was a whole tick; review 12-13, D L8) */
         IExec->MutexObtain(base->mutex);
+    }
+    /* 1.30: a fence is numbered only now that the descriptors are this request's: the wait above
+       releases the mutex, and a later-numbered request queued meanwhile went first, so the
+       device's in-order answer for it marked the earlier, unqueued fence done too */
+    if (r->wantFence) {
+        r->fence = ++base->nextFence;
+        put32(r->buf + 4, FLAG_FENCE);
+        put64(r->buf + 8, r->fence);
+        if (base->cacheOps) {
+            IExec->CacheClearE(r->buf, HDR, CACRF_ClearD);
+        }
     }
     uint16 head = base->freeHead, d = head, last = head;
     for (uint32 i = 0; i < need; i++) {
@@ -1587,9 +1608,7 @@ static int fencedCmd(uint8 *reqData, uint32 len, uint64 *fence) {
         return VGPU_ERR_NOMEM;
     }
     memcpy(r->buf, reqData, len);
-    r->fence = ++base->nextFence;
-    put32(r->buf + 4, FLAG_FENCE);
-    put64(r->buf + 8, r->fence);
+    r->wantFence = 1; /* 1.30: numbered when queued (queueDescs) */
     r->async = 1;
     if (!queueReq(r)) {
         discardReq(r);
@@ -2326,6 +2345,37 @@ static int ctxOwned(struct VGPUSession *s, uint32 ctx) {
 
 static int fenceDone(void *a) { return doneNow() >= *(uint64 *)a; }
 
+/* 1.30: waits (mutex NOT held) until the device has put something new in the used ring, at most
+   2 ms: a full ring frees descriptors as soon as the host answers, not a whole tick later */
+static int usedMoved(void *a) { return base->used == NULL || get16(base->used + 2) != *(uint16 *)a; }
+static void waitProgress(uint16 seen) { /* seen: the used index before the last reap */
+    BYTE sig = IExec->AllocSignal(-1);
+    int slot = -1;
+    if (sig >= 0) {
+        IExec->Disable();
+        for (int i = 0; i < MAX_WAITERS; i++) {
+            if (base->waitTask[i] == NULL) {
+                slot = i;
+                base->waitMask[i] = 1UL << sig;
+                base->waitTask[i] = IExec->FindTask(NULL);
+                break;
+            }
+        }
+        IExec->Enable();
+    }
+    if (slot >= 0) {
+        waitUntil(usedMoved, &seen, 1UL << sig, 2);
+        IExec->Disable();
+        base->waitTask[slot] = NULL;
+        IExec->Enable();
+    } else {
+        sleepTick(); /* (no waiter slot: as before) */
+    }
+    if (sig >= 0) {
+        IExec->FreeSignal(sig);
+    }
+}
+
 /* Waits for a fence (mutex NOT held). */
 static int waitFence(uint64 fence, int32 timeoutMs) {
     if (fence == 0 || doneNow() >= fence) {
@@ -2923,9 +2973,12 @@ static int32 createRes(struct VGPUSession *s, uint32 ctx, const struct VGPUResou
     if (mem || p->size) {
         r->size = mem ? memSize : p->size;
         r->foreign = mem != NULL;
+        /* 1.30: not cleared: the host overwrites a backing on readback and reads only what a
+           client wrote (8 MB a screen-sized buffer on the emulated CPU at every resize;
+           review 12-13, D L5) */
         r->backing = mem ? mem
                          : IExec->AllocVecTags(p->size, AVT_Type, MEMF_SHARED, AVT_Lock, TRUE, AVT_Alignment, 4096,
-                                               AVT_ClearWithValue, 0, TAG_DONE);
+                                               TAG_DONE);
         r->ndma = r->backing ? IExec->StartDMA(r->backing, r->size, 0) : 0;
         if (r->ndma) {
             r->dma = IExec->AllocSysObjectTags(ASOT_DMAENTRY, ASODMAE_NumEntries, r->ndma, TAG_DONE);
@@ -3396,10 +3449,24 @@ static int32 APICALL m_Submit(struct VividusIFace *Self, struct VGPUSession *s, 
     header(q->buf, CMD_SUBMIT_3D, ctx);
     put32(q->buf + HDR, 4 * numWords);
     put32(q->buf + HDR + 4, 0);
-    memcpy(q->buf + HDR + 8, words, 4 * numWords); /* already little-endian */
-    q->fence = ++base->nextFence;
-    put32(q->buf + 4, FLAG_FENCE);
-    put64(q->buf + 8, q->fence);
+    /* 1.30: the stream (up to MAX_SUBMIT_WORDS) is copied with the mutex released: the request is
+       this caller's until it is queued, and other tasks (the display driver's update) no longer
+       wait behind the copy (review 12-13, D L7). Already little-endian. */
+    if (numWords > 1024) {
+        IExec->MutexRelease(base->mutex);
+        memcpy(q->buf + HDR + 8, words, 4 * numWords);
+        IExec->MutexObtain(base->mutex);
+        /* the session or its context may have gone meanwhile (CloseSession, DestroyContext: the
+           id could even be another session's now) */
+        if (!sessionListed(s) || s->closing || !ctxOwned(s, ctx)) {
+            discardReq(q);
+            rc = VGPU_ERR_INVALID;
+            goto out;
+        }
+    } else {
+        memcpy(q->buf + HDR + 8, words, 4 * numWords);
+    }
+    q->wantFence = 1; /* 1.30: numbered when queued (queueDescs) */
     q->async = 1;
     /* 1.25: a command stream from the display driver's update task (vividus.chip 1.31: the draw of
        an 8-bit screen) is part of its screen update: its notify goes with the flush (kick) */
@@ -4773,9 +4840,7 @@ static uint64 submitFenced(uint32 ctx, const uint32 *words, uint32 n) {
     put32(q->buf + HDR, 4 * n);
     put32(q->buf + HDR + 4, 0);
     memcpy(q->buf + HDR + 8, words, 4 * n);
-    q->fence = ++base->nextFence;
-    put32(q->buf + 4, FLAG_FENCE);
-    put64(q->buf + 8, q->fence);
+    q->wantFence = 1; /* 1.30: numbered when queued (queueDescs) */
     q->async = 1;
     if (!queueReq(q)) {
         discardReq(q);

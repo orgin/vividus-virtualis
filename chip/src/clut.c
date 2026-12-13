@@ -70,6 +70,7 @@
 #define H_BLEND 3
 #define H_DSA 4
 #define H_RAST 5
+#define H_RAST_SC 12 /* 1.38: the same with the scissor on (an update's box only) */
 #define H_VE 6
 #define H_SAMP 7
 #define H_PALVIEW(i) (8 + (i)) /* 1.33: one per palette texture (8-10) */
@@ -168,16 +169,18 @@ static void putState(struct VGC *v, struct Stream *s) {
     for (int i = 0; i < 4; i++) {
         put(s, 0);
     }
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_RASTERIZER, 9));
-    put(s, H_RAST);
-    put(s, (1u << 1) | (1u << 29)); /* depth clip, half-pixel centres; no culling */
-    put(s, F_ONE);                  /* point size */
-    put(s, 0);
-    put(s, 0);
-    put(s, F_ONE); /* line width */
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
+    for (int sc = 0; sc < 2; sc++) { /* 1.38: H_RAST_SC also cuts to the scissor (bit 14) */
+        put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_RASTERIZER, 9));
+        put(s, sc ? H_RAST_SC : H_RAST);
+        put(s, (1u << 1) | (1u << 29) | (sc ? 1u << 14 : 0)); /* depth clip, half-pixel centres; no culling */
+        put(s, F_ONE);                                      /* point size */
+        put(s, 0);
+        put(s, 0);
+        put(s, F_ONE); /* line width */
+        put(s, 0);
+        put(s, 0);
+        put(s, 0);
+    }
     put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_VE, 9));
     put(s, H_VE);
     put(s, 0);
@@ -266,7 +269,8 @@ static void putVertices(struct VGC *v, struct Stream *s, uint32 w, uint32 h) {
    y scale puts clip-space y = +1 at row 0 (as vividustest's textured quad, exact); texture
    coordinates are pixels, so each fragment gets its own texel's centre. flip: rows the other
    way round (a host whose rows came out upside down in the self-test). */
-static void putDraw(struct VGC *v, struct Stream *s, uint32 set, uint32 w, uint32 h) {
+/* box (1.38): draw only that part of the screen (the rest of the scanout stays); NULL: all of it */
+static void putDraw(struct VGC *v, struct Stream *s, uint32 set, uint32 w, uint32 h, const struct VGPUBox *box) {
     put(s, VCMD(CCMD_SET_FRAMEBUFFER_STATE, 0, 3));
     put(s, 1);
     put(s, 0);
@@ -276,7 +280,13 @@ static void putDraw(struct VGC *v, struct Stream *s, uint32 set, uint32 w, uint3
     put(s, VCMD(CCMD_BIND_OBJECT, OBJ_DSA, 1));
     put(s, H_DSA);
     put(s, VCMD(CCMD_BIND_OBJECT, OBJ_RASTERIZER, 1));
-    put(s, H_RAST);
+    put(s, box ? H_RAST_SC : H_RAST);
+    if (box) { /* framebuffer rows run as the screen's (the canary's readback relies on it too) */
+        put(s, VCMD(15 /* SET_SCISSOR_STATE */, 0, 3));
+        put(s, 0);
+        put(s, box->x | box->y << 16);
+        put(s, (box->x + box->w) | (box->y + box->h) << 16);
+    }
     put(s, VCMD(CCMD_BIND_OBJECT, OBJ_VE, 1));
     put(s, H_VE);
     put(s, VCMD(CCMD_BIND_SHADER, 0, 2));
@@ -369,22 +379,25 @@ static int32 palette(struct VGC *v) {
 #define TBPR 72
 static uint8 patA(uint32 x, uint32 y) { return (uint8)(x * 5 + y * 61 + 3); }
 static uint8 patB(uint32 x, uint32 y) { return (uint8)(x * 11 + y * 29 + 128); }
+static uint8 patC(uint32 x, uint32 y) { return (uint8)(x * 3 + y * 7 + 17); } /* 1.38: the scissor test's new indices (inside and outside the box) */
 static uint32 palTest(uint32 i) { return (i << 24) | (((i * 7 + 13) & 255) << 16) | ((255 - i) << 8) | 0xFF; }
 static int inBox(uint32 x, uint32 y) { return x >= 5 && x < 41 && y >= 2 && y < 6; }
 
 /* the test target's pixels as expected: 0 wrong, else how many are wrong (flip: upside down) */
-static uint32 testWrong(const uint8 *px, int flip) {
+/* in (1.38): the pattern expected inside the box (patB, or patC for the scissor test) */
+static uint32 testWrongIn(const uint8 *px, int flip, uint8 (*in)(uint32, uint32)) {
     uint32 bad = 0;
     for (uint32 y = 0; y < TH; y++) {
         uint32 sy = flip ? TH - 1 - y : y;
         for (uint32 x = 0; x < TW; x++) {
-            uint32 c = palTest(inBox(x, sy) ? patB(x, sy) : patA(x, sy));
+            uint32 c = palTest(inBox(x, sy) ? in(x, sy) : patA(x, sy));
             const uint8 *p = px + 4 * (y * TW + x);
             bad += p[0] != (uint8)(c >> 24) || p[1] != (uint8)(c >> 16) || p[2] != (uint8)(c >> 8);
         }
     }
     return bad;
 }
+static uint32 testWrong(const uint8 *px, int flip) { return testWrongIn(px, flip, patB); }
 
 static void clutOff(struct VGC *v, uint32 why, const char *what, uint32 n) {
     v->clutWhy = why;
@@ -498,7 +511,7 @@ void vgc_ClutInit(struct VGC *v) {
     struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
     putState(v, &s);
     putSet(&s, 2, tRt, tIdxRes);
-    putDraw(v, &s, 2, TW, TH);
+    putDraw(v, &s, 2, TW, TH, NULL);
     uint64 fence = 0;
     uint8 *px = v->IVGPU->MapResource(v->session, tRt);
     uint32 bad = TW * TH, badFlip = TW * TH;
@@ -516,12 +529,35 @@ void vgc_ClutInit(struct VGC *v) {
         /* the host's rows came out the other way round: draw with flipped texture rows, check again */
         v->clutFlip = 1;
         s.n = 0;
-        putDraw(v, &s, 2, TW, TH);
+        putDraw(v, &s, 2, TW, TH, NULL);
         memset(px, 0x55, TW * TH * 4);
         ok = submit(v, &s, &fence) && v->IVGPU->WaitFence(v->session, fence, 2000) == VGPU_OK &&
              v->IVGPU->TransferFromHost(v->session, v->clutCtx, tRt, &all, 0, TW * 4, 0, 0) == VGPU_OK &&
              v->IVGPU->Wait(v->session, tRt, 2000) == VGPU_OK;
         bad = ok ? testWrong(px, 0) : TW * TH;
+    }
+    /* 1.38: an update's box drawn alone (vgc_ClutUpdate, the scissor): every index changes, but
+       only the box may be drawn: new colours inside (patC, which differs from patB at every box
+       pixel), the old ones outside (patA). Wrong (a host whose scissor rows run the other way, or
+       that drops the draw): updates draw the whole screen, as before */
+    v->clutScissor = 0;
+    if (ok && bad == 0) {
+        for (uint32 y = 0; y < TH; y++) {
+            for (uint32 x = 0; x < TW; x++) {
+                tIdx[y * TBPR + x] = patC(x, y);
+            }
+        }
+        memset(px, 0x55, TW * TH * 4);
+        s.n = 0;
+        putDraw(v, &s, 2, TW, TH, &part);
+        int sok = v->IVGPU->TransferToHost(v->session, v->clutCtx, tIdxRes, &all, 0, TBPR, 0, 0) == VGPU_OK &&
+                  submit(v, &s, &fence) && v->IVGPU->WaitFence(v->session, fence, 2000) == VGPU_OK &&
+                  v->IVGPU->TransferFromHost(v->session, v->clutCtx, tRt, &all, 0, TW * 4, 0, 0) == VGPU_OK &&
+                  v->IVGPU->Wait(v->session, tRt, 2000) == VGPU_OK;
+        uint32 sbad = sok ? testWrongIn(px, 0, patC) : TW * TH;
+        v->clutScissor = sok && sbad == 0;
+        IExec->DebugPrintF("[vividus.chip] 8-bit updates draw %s (self-test: %ld pixels wrong)\n",
+                           v->clutScissor ? "their box only" : "the whole screen", sbad);
     }
     v->IVGPU->GetStatus(&st1);
     s.n = 0;
@@ -691,8 +727,9 @@ BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint8 *base, uint32 w, uint32 h,
     ok = ok && v->IVGPU->TransferToHost(v->session, v->clutCtx, ix, &box, 0, bpr, 0, 0) == VGPU_OK;
     if (ok) {
         putSet(&s, ns, sc, ix);
-        putDraw(v, &s, ns, w, h);
+        putDraw(v, &s, ns, w, h, NULL);
         ok = submit(v, &s, NULL);
+        v->clutPalDrawn[ns] = ok ? v->clutPalCur + 1 : 0; /* 1.38 (vgc_ClutUpdate) */
     }
     /* 1.37: checked for each newly seen screen bitmap, by its base (flips between the last few,
        panning and drags rebuild without it); after two not judged in a row it counts */
@@ -744,14 +781,23 @@ void vgc_ClutForget(struct VGC *v, uint32 idx, uint32 set) {
    follows (library 1.25: the flush task's requests). */
 int32 vgc_ClutUpdate(struct VGC *v, const struct VGPUBox *box) {
     int32 rc = palette(v);
+    /* 1.38: an index change alone redraws only its box (each pointer move drew the whole screen,
+       two textures at 1920x1080; review 12-13, D M5): only while this screen was last drawn whole
+       with the palette now current (a palette change, or an earlier update that failed after its
+       upload, draws the whole screen); no box: the whole screen */
+    const struct VGPUBox *drawBox =
+        v->clutScissor && box && v->clutPalDrawn[v->clutSet] == v->clutPalCur + 1 ? box : NULL;
     if (rc == VGPU_OK && box) {
         rc = v->IVGPU->TransferToHost(v->session, v->clutCtx, v->clutIdx, box, 0, v->scanBpr, 0,
                                       box->y * v->scanBpr + box->x);
     }
     if (rc == VGPU_OK) {
         struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
-        putDraw(v, &s, v->clutSet, v->scanW, v->scanH);
+        putDraw(v, &s, v->clutSet, v->scanW, v->scanH, drawBox);
         rc = submit(v, &s, NULL) ? VGPU_OK : VGPU_ERR_NOMEM;
+        if (rc == VGPU_OK && drawBox == NULL) {
+            v->clutPalDrawn[v->clutSet] = v->clutPalCur + 1;
+        }
     }
     return rc;
 }

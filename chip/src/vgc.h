@@ -29,11 +29,11 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 37
+#define VGC_REVISION 38
 #define VGC_DATE "13.12.2026"
 #define VGC_STR_(x) #x
 #define VGC_STR(x) VGC_STR_(x)
-/* "1.37 (13.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
+/* "1.38 (13.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
 #define VGC_VERSTRING VGC_STR(VGC_VERSION) "." VGC_STR(VGC_REVISION) " (" VGC_DATE ")"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -148,6 +148,17 @@ struct VGC {
     uint32 clutSeen[3][3], clutNext, clutTries;
     int no32;                    /* 1.37: the host cannot show 32-bit screens (no X8R8G8B8 texture) */
     volatile uint32 vblankRescues; /* 1.36: vblanks it made */
+    /* 1.38: the compose hook wakes the flush task only when it waits for a compose's end, or when
+       its tick looks overdue (many composes since the last one), not on every compose */
+    volatile int waitCompose;
+    volatile uint64 tickOverdueUs; /* 1.38: when the pending tick counts as overdue (the compose hook's wake) */
+    uint32 clutPalDrawn[2];      /* 1.38: the palette texture each object set's screen was last drawn whole with */
+    int clutScissor;             /* 1.38: the self-test showed an 8-bit update's box can be drawn alone */
+    /* 1.38: vgc_UsNow from the CPU's time base (as vividus.library 1.17-1.19): 0 not set up,
+       1 set up (checked against GetUpTime once a second later), 2 checked, -1 GetUpTime */
+    int tbState;
+    uint64 tbSpeed, tbUp0, tbTb0;
+    volatile uint32 composesSinceTick;
     uint64 lastVblankUs;
     int irqEnabled;
     struct Task *waiters[MAX_WAITERS];

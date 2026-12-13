@@ -340,9 +340,11 @@ static BOOL sharedMemory(struct VGC *v) {
             v->IVGPU->DestroyResource(v->session, h);
             continue;
         }
-        uint32 *w = (uint32 *)m;
-        for (uint32 i = 0; i < size / 4; i += 8) { /* the host does not clear it */
-            w[i] = w[i + 1] = w[i + 2] = w[i + 3] = w[i + 4] = w[i + 5] = w[i + 6] = w[i + 7] = 0;
+        /* the host does not clear it. 1.38: in doubles (stfd: 8 bytes a store, half the stores of
+           the word loop; 256 MB at every boot on the emulated CPU; review 12-13, D L6) */
+        double *dz = (double *)m;
+        for (uint32 i = 0; i < size / 8; i += 8) {
+            dz[i] = dz[i + 1] = dz[i + 2] = dz[i + 3] = dz[i + 4] = dz[i + 5] = dz[i + 6] = dz[i + 7] = 0.0;
         }
         /* 1.37: how fast the guest CPU reads it. The host driver chooses where the buffer lives
            (write-combined on Mesa's AMD drivers, unknown on others): uncached, every CPU read of

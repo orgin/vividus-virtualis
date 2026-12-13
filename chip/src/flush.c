@@ -40,14 +40,71 @@ extern uint32 g_gpuWaitN[4];
 #endif
 #endif
 
+static uint64 upTime(struct VGC *v) {
+    struct TimeVal tv;
+    v->ITimer->GetUpTime(&tv);
+    return (uint64)tv.Seconds * 1000000 + tv.Microseconds;
+}
+
+static uint64 readTB(void) {
+    uint32 hi, lo, hi2;
+    do {
+        __asm__ volatile("mftbu %0" : "=r"(hi));
+        __asm__ volatile("mftb %0" : "=r"(lo));
+        __asm__ volatile("mftbu %0" : "=r"(hi2));
+    } while (hi != hi2);
+    return ((uint64)hi << 32) | lo;
+}
+
+/* Microseconds since boot (GetUpTime's clock). 1.38: from the CPU's time base, as vividus.library
+   does since 1.17: GetUpTime is a system call, slow under emulation, and the flush task, the
+   composites and WaitTOF read the clock 1-2 thousand times a second (review 12-13, D L1). Set up
+   against GetUpTime and checked against it once a second later; only on CPU families with the
+   classic mftb/mftbu (QEMU's AmigaOne and Pegasos II); Book E cores (Sam460ex) keep GetUpTime. */
 uint64 vgc_UsNow(void) {
     struct VGC *v = g_vgc;
     if (v == NULL || v->ITimer == NULL) {
         return 0;
     }
-    struct TimeVal tv;
-    v->ITimer->GetUpTime(&tv);
-    return (uint64)tv.Seconds * 1000000 + tv.Microseconds;
+    if (v->tbState > 0) {
+        uint64 d = readTB() - v->tbTb0;
+        uint64 us = v->tbUp0 + d / v->tbSpeed * 1000000 + d % v->tbSpeed * 1000000 / v->tbSpeed;
+        if (v->tbState == 1 && us - v->tbUp0 >= 1000000) {
+            uint64 up = upTime(v), a = us - v->tbUp0, b = up - v->tbUp0;
+            if ((a > b ? a - b : b - a) > b / 100) {
+                v->tbState = -1;
+                v->IExec->DebugPrintF("[vividus.chip] time base (%lu Hz) does not match GetUpTime: GetUpTime kept\n",
+                                      (uint32)v->tbSpeed);
+                return up;
+            }
+            v->tbState = 2;
+        }
+        return us;
+    }
+    if (v->tbState == 0) {
+        struct ExecIFace *IExec = v->IExec;
+        uint64 speed = 0;
+        uint32 family = CPUFAMILY_UNKNOWN;
+        IExec->Forbid();
+        if (v->tbState == 0) {
+            IExec->GetCPUInfoTags(GCIT_TimeBaseSpeed, &speed, GCIT_Family, &family, TAG_DONE);
+            int classic = family == CPUFAMILY_60X || family == CPUFAMILY_7X0 || family == CPUFAMILY_74XX ||
+                          family == CPUFAMILY_E300 || family == CPUFAMILY_PA6T;
+            if (classic && speed >= 1000000 && speed <= 10000000000ULL) {
+                v->tbSpeed = speed;
+                v->tbUp0 = upTime(v);
+                v->tbTb0 = readTB();
+                v->tbState = 1;
+            } else {
+                v->tbState = -1;
+            }
+        }
+        IExec->Permit();
+        if (v->tbState > 0) {
+            return vgc_UsNow();
+        }
+    }
+    return upTime(v);
 }
 
 static void findTimer(struct VGC *v) {
@@ -228,7 +285,12 @@ static void clutToShadow(struct VGC *v, const uint8 *origin, uint32 bpr, uint32 
     for (uint32 j = 0; j < h; j++) {
         const uint8 *src = origin + (y + j) * bpr + x;
         uint32 *dst = (uint32 *)v->shadow + (y + j) * shadowW + x;
-        for (uint32 i = 0; i < w; i++) {
+        uint32 i = 0;
+        for (; i + 4 <= w; i += 4) { /* 1.38: four a round (the loop's overhead; review 12-13, D L12) */
+            uint32 a = pal[src[i]], b = pal[src[i + 1]], c = pal[src[i + 2]], d = pal[src[i + 3]];
+            dst[i] = a, dst[i + 1] = b, dst[i + 2] = c, dst[i + 3] = d;
+        }
+        for (; i < w; i++) {
             dst[i] = pal[src[i]];
         }
     }
@@ -826,6 +888,7 @@ static void flushTask(void) {
                 }
                 nextTick = now + period;
             }
+            v->tickOverdueUs = nextTick + TICK_SLACK_US; /* 1.38: the compose hook's overdue point */
             uint32 wait = now ? (uint32)(nextTick - now) : period;
             tr->Request.io_Command = TR_ADDREQUEST;
             tr->Time.Seconds = 0;
@@ -885,7 +948,7 @@ static void flushTask(void) {
         if (timerPending && IExec->CheckIO((struct IORequest *)tr)) {
             IExec->WaitIO((struct IORequest *)tr);
             timerPending = 0;
-            if (nextTick > lastTickDue) {
+            if (nextTick > lastTickDue) { /* (the tick request's answer) */
                 tick = 1;
                 lastTickDue = nextTick;
             }
@@ -904,10 +967,12 @@ static void flushTask(void) {
                 tick = 1;
                 v->earlyTicks++;
                 lastTickDue = now - due >= period ? now : due;
+                v->tickOverdueUs = lastTickDue + period + TICK_SLACK_US; /* 1.38: the next one's */
             }
         }
 #endif
         if (tick) {
+            v->composesSinceTick = 0; /* 1.38 (compose.c) */
             ticks++;
 #ifdef VGC_FLUSHSTATS
             {
@@ -951,6 +1016,7 @@ static void flushTask(void) {
                picture standing still for up to a second. The next compose waits for the host to
                have read this update (compose.c), so it is not read half written. */
             afterCompose = 0;
+            v->waitCompose = 0;
             VGC_STAT(afterCompose);
         } else if (deferred && !(v->share && v->share->presenting)) {
             deferred = 0; /* the present this tick waited for has ended (the library woke us) */
@@ -985,15 +1051,17 @@ static void flushTask(void) {
             }
         }
         uint32 second = v->refreshUs ? 1000000 / v->refreshUs : 60;
+        v->waitCompose = 1; /* 1.38: before the look: a compose that ends after it wakes us */
         if (v->composing) {
             /* 1.11: the compositor is writing into the screen (the soft pointer may be off):
                the host would read it later, half drawn. 1.15: as soon as it has ended (above). */
             VGC_COUNT(21);
             VGC_STAT(composeSkips);
-            afterCompose = 1;
+            afterCompose = 1; /* (waitCompose stays set: the compose hook wakes us at its end) */
             continue;
         }
         afterCompose = 0;
+        v->waitCompose = 0;
         if (v->composeTask && v->composeTask->tc_State == TS_READY && composeBusy < COMPOSE_BUSY_MAX) {
             /* 1.16: compose.task was interrupted, by this task (which runs above it) or another: it may be
                writing the screen with the soft pointer taken off for it, outside a compose hook (the 1.11
@@ -1045,6 +1113,9 @@ static void flushTask(void) {
             VGC_STAT(holdSkips);
             continue;
         }
+        /* (the whole screen once a second stays: programs that draw into a locked bitmap
+           (LockBitMap, software renderers) report no damage, and this is how their pictures
+           appear; review 12-13, D L12 checked) */
         BOOL full = v->fullPending > 0 || ticks - v->lastFull >= second;
         if (full) {
             if (!presentFull(v)) {

@@ -806,6 +806,10 @@ BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, ui
        translucent inactive GL window is blended for every frame (4 MB at 1290x775), and the
        CPU took ~20 ms for it and the copy behind it (Seascape inactive, blob: 50 fps on the
        CPU, 94-115 on the GPU; active windows are presented straight into the screen) */
+    /* 1.38: below both limits no clock is read (review 12-13, D L1) */
+    if (bytes < (VGC_COMPGLMIN < v->compMin ? VGC_COMPGLMIN : v->compMin) && !gpuBusy(v)) {
+        return FALSE;
+    }
     int presenting = v->presentSeen != 0 && vgc_UsNow() - v->presentSeen <= 250000;
     if (bytes < (presenting ? VGC_COMPGLMIN : v->compMin) && !gpuBusy(v)) {
         return FALSE;
@@ -856,6 +860,10 @@ BOOL vgc_GpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, 
         return FALSE;
     }
     uint32 px4 = w * h * 4; /* as many bytes as at 32 bits: the thresholds count pixels */
+    /* 1.38: below both limits no clock is read (review 12-13, D L1) */
+    if (px4 < (VGC_COMPGLMIN < v->compMin ? VGC_COMPGLMIN : v->compMin) && !gpuBusy(v)) {
+        return FALSE;
+    }
     int presenting = v->presentSeen != 0 && vgc_UsNow() - v->presentSeen <= 250000;
     if (px4 < (presenting ? VGC_COMPGLMIN : v->compMin) && !gpuBusy(v)) {
         return FALSE;
