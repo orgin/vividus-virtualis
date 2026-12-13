@@ -224,6 +224,8 @@ static BOOL openLibrary(struct VGC *v) {
     v->shareClut = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 25);
     /* 1.34: the library passes ENV:Vividus/GpuClut (the flush task follows it, see flush.c) */
     v->shareClutCpu = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 26);
+    /* 1.36: the share's presentingSerial (a present that never ends no longer stops the screen) */
+    v->sharePresSerial = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 28);
     /* 1.13: updates without waiting for the host's answer (ENV is not readable this early) */
     v->asyncFlush = lib->lib_Version > 1 || lib->lib_Revision >= 13;
 #ifdef VGC_SYNCFLUSH

@@ -157,6 +157,11 @@ struct VGPUDisplayShare {
        at its next update). The library reads the variable at each new scanout, when it
        changes (SetEnv, UnSetEnv) and at each OpenSession. */
     volatile uint32 clutCpu;
+    /* 1.28: written by the library (the driver reads it only with library 1.28 or newer): changes
+       at every present's begin and end. presenting set while this stays the same for long means
+       the presenting task died inside its present (a crash: the Grim Reaper suspends it); the
+       driver then stops putting its screen updates off for it (vividus.chip 1.36). */
+    volatile uint32 presentingSerial;
 };
 
 /* 1.16: GetFeatures(): what the library uses on this system and why not where something is

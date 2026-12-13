@@ -21,7 +21,8 @@
  * drop from 35 to 9 fps. What changes meanwhile is collected for the next update.
  *
  * The tick is also the vblank: GetVSyncState toggles, WaitVerticalSync waiters wake, and
- * bi->SoftInterrupt is caused while SetInterrupt has enabled it.
+ * bi->SoftInterrupt is caused while SetInterrupt has enabled it. 1.36: while this task waits for
+ * the host (seconds when it stalls), the "vividus vblank" task makes them (vblankTask).
  *
  * Lessons: priority 10 (lower starves under 2D load),
  * CreateTaskTags (not AllocVec + AddTask), never AbortIO the timer request (races
@@ -117,22 +118,64 @@ void vgc_WaitVblank(void) {
     }
 }
 
-static void vblank(struct VGC *v) {
+static void vblank(struct VGC *v, uint64 now) {
     struct ExecIFace *IExec = v->IExec;
+    IExec->Forbid(); /* 1.36: all of it: the vblank task (below) may make one too */
     v->vblankPhase ^= 1;
     v->vblankCount++;
-    v->lastVblankUs = vgc_UsNow();
-    IExec->Forbid();
+    v->lastVblankUs = now;
     for (int i = 0; i < MAX_WAITERS; i++) {
         if (v->waiters[i]) {
             IExec->Signal(v->waiters[i], v->waiterSig[i]);
             v->waiters[i] = NULL;
         }
     }
-    IExec->Permit();
     struct BoardInfo *bi = v->bi;
     if (v->irqEnabled && bi->SoftInterrupt.is_Code) {
         IExec->Cause(&bi->SoftInterrupt);
+    }
+    IExec->Permit();
+}
+
+/* 1.36: the vblank goes on while the flush task waits for the host. The tick is the flush task's,
+   which also makes slow host calls (a new scanout, a resource's destruction, the board's GPU
+   wait: up to seconds when the host stalls); Intuition waits for a vblank while it holds IBase,
+   so a slow host stopped the whole GUI, not only the picture (review 12-13, B L4). This task
+   wakes every two periods and makes a vblank itself only when the last one is older than that;
+   while the flush task ticks it does nothing else. Started by the flush task once timer.device
+   is there. */
+static void vblankTask(void) {
+    struct VGC *v = g_vgc;
+    struct ExecIFace *IExec = v->IExec;
+    struct MsgPort *port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
+    struct TimeRequest *tr = port ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
+                                                              ASOIOR_ReplyPort, port, TAG_DONE)
+                                  : NULL;
+    if (tr && IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)tr, 0) == 0) {
+        while (v->flushRunning) {
+            uint32 period = v->refreshUs ? v->refreshUs : 16667;
+            tr->Request.io_Command = TR_ADDREQUEST;
+            tr->Time.Seconds = 0;
+            tr->Time.Microseconds = 2 * period;
+            IExec->DoIO((struct IORequest *)tr);
+            uint64 now = vgc_UsNow();
+            IExec->Forbid(); /* (vblank writes it under Forbid: read whole) */
+            uint64 last = v->lastVblankUs;
+            IExec->Permit();
+            if (last && now > last && now - last > 2 * (uint64)period) {
+                vblank(v, now);
+                v->vblankRescues++;
+            }
+        }
+        IExec->CloseDevice((struct IORequest *)tr);
+    } else {
+        IExec->DebugPrintF("[vividus.chip] vblank task: no timer.device\n");
+    }
+    if (tr) {
+        IExec->FreeSysObject(ASOT_IOREQUEST, tr);
+    }
+    if (port) {
+        IExec->FreeSysObject(ASOT_PORT, port);
     }
 }
 
@@ -145,6 +188,36 @@ static void dropScanout(struct VGC *v) {
         v->IVGPU->DestroyResource(v->session, v->scanRes);
         v->scanRes = 0;
     }
+}
+
+/* 1.36: a task that died inside a present (a crash: the Grim Reaper suspends it) leaves the
+   share's presenting set for good, and the screen stopped updating (review 12-13, B M2). With
+   library 1.28 the share's presentingSerial changes at every present's begin and end: unchanged
+   for PRESENT_STUCK_US while presenting stays set, the present is taken for dead and updates go
+   on. Longer than a live present's waits (the library waits up to 2 s for the host); while other
+   programs present, the library drops the dead one's slot itself after as long. */
+#define PRESENT_STUCK_US 2500000
+static int presenterStuck(struct VGC *v) {
+    if (!v->sharePresSerial) {
+        return 0;
+    }
+    uint32 s = v->share->presentingSerial;
+    uint64 now = vgc_UsNow();
+    if (s != v->presSerialSeen || v->presSerialSince == 0) {
+        v->presSerialSeen = s;
+        v->presSerialSince = now;
+        v->presStuckTold = 0;
+        return 0;
+    }
+    if (now - v->presSerialSince < PRESENT_STUCK_US) {
+        return 0;
+    }
+    if (!v->presStuckTold) {
+        v->presStuckTold = 1;
+        v->IExec->DebugPrintF("[vividus.chip] a present has not ended for %lu ms (task %p): screen updates go on\n",
+                              (uint32)((now - v->presSerialSince) / 1000), (APTR)v->share->presenting);
+    }
+    return 1;
 }
 
 /* CLUT: the palette-converted copy of a rectangle of the visible screen (at origin, bpr bytes
@@ -668,6 +741,7 @@ static void flushTask(void) {
     int retryPending = 0, composeWait = 0, composeBusy = 0;
     int timerOpen = 0, timerPending = 0;
     uint32 ticks = 0, lateTicks = 0;
+    uint32 rescuesSeen = 0; /* 1.36: the vblank task's count at the last tick */
 #ifdef VGC_FLUSHSTATS
     uint32 wakeLate5 = 0, wakeLateMax = 0, workMax = 0, work5 = 0;
     uint64 tickStart = 0;
@@ -692,6 +766,9 @@ static void flushTask(void) {
         if (!timerOpen && tr && IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)tr, 0) == 0) {
             timerOpen = 1;
             findTimer(v);
+            if (v->vblankTask == NULL) { /* 1.36: vblanks while this task waits for the host */
+                v->vblankTask = IExec->CreateTaskTags("vividus vblank", 11, (CONST_APTR)vblankTask, 8192, TAG_DONE);
+            }
         }
         if (timerOpen && v->ITimer == NULL) {
             findTimer(v);
@@ -760,11 +837,11 @@ static void flushTask(void) {
                 IExec->DebugPrintF("[vgcstat] 5 s: %lu wakes, %lu ticks (%lu late by a period, %lu made early), %lu "
                                    "updates, %lu put off (busy); woke late >5 ms %lu (max %lu us), tick work >5 ms %lu "
                                    "(max %lu us); update gaps >30 ms %lu (max %lu us); skipped: composing %lu (sent after "
-                                   "it %lu), compose.task busy %lu, presenting %lu, paced %lu\n",
+                                   "it %lu), compose.task busy %lu, presenting %lu, paced %lu, vblanks by the vblank task %lu\n",
                                    wakes, ticks - lastTicks, lateTicks - lastLate, v->earlyTicks - lastEarly,
                                    v->flushes - lastFlushes, v->flushBusy - lastBusy, wakeLate5, wakeLateMax, work5,
                                    workMax, v->gaps30, v->gapMax, v->composeSkips, v->afterCompose, v->composeBusySkips,
-                                   v->presentSkips, v->holdSkips);
+                                   v->presentSkips, v->holdSkips, v->vblankRescues);
                 wakeLate5 = wakeLateMax = work5 = workMax = 0;
                 v->gaps30 = v->gapMax = 0;
                 v->composeSkips = v->afterCompose = v->composeBusySkips = v->presentSkips = v->holdSkips = 0;
@@ -821,7 +898,20 @@ static void flushTask(void) {
                 tickStart = now;
             }
 #endif
-            vblank(v);
+            /* 1.36: not right after one the vblank task made (this tick, overdue after a stall,
+               came next: WaitTOF callers got two frames back to back); only then */
+            {
+                uint64 now = vgc_UsNow();
+                IExec->Forbid();
+                uint64 last = v->lastVblankUs;
+                uint32 rescues = v->vblankRescues;
+                IExec->Permit();
+                uint32 period = v->refreshUs ? v->refreshUs : 16667;
+                if (!(rescues != rescuesSeen && last && now > last && now - last < period / 2)) {
+                    vblank(v, now);
+                }
+                rescuesSeen = rescues;
+            }
 #ifdef VGC_OPSTATS
             vgc_OpStatsTick();
 #endif
@@ -901,7 +991,7 @@ static void flushTask(void) {
         }
         composeBusy = 0;
         composeWait = 0;
-        if (v->share && v->share->presenting) {
+        if (v->share && v->share->presenting && !presenterStuck(v)) {
             /* a direct present is between its write and the pointer's repair: the screen is
                not whole now. The library wakes us when it is (library 1.7), else next tick. */
             VGC_COUNT(14);

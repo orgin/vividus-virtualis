@@ -76,8 +76,13 @@ struct VividusIFace {
     /* Since 1.5, for the display driver (vividus.chip):
        CreateResourceOn is CreateResource with the caller's memory as the backing (locked,
        not freed by the library; DestroyResource only detaches it); p->size is ignored.
-       SetScanout shows box of the resource on the scanout (handle 0: scanout off).
-       FlushResource tells the host that box of a displayed resource changed.
+       1.28: memory in a mapped blob (the host-visible memory) takes an id from a window of 64
+       for the whole system, which a warm reboot's takeover always clears; beyond that
+       VGPU_ERR_NOMEM.
+       SetScanout shows box of the resource on the scanout (handle 0: scanout off). 1.27: the box
+       must lie inside the resource, at most 8192 a side (else VGPU_ERR_INVALID).
+       FlushResource tells the host that box of a displayed resource changed (1.27: cut to the
+       resource).
        GetDisplay reads the host's size for the scanout and its EDID. */
     int32 APICALL (*CreateResourceOn)(struct VividusIFace *Self, struct VGPUSession *s, uint32 ctx,
                                       const struct VGPUResourceParams *p, APTR memory, uint32 size,

@@ -196,14 +196,27 @@ static BOOL SetInterrupt(struct BoardInfo *bi, BOOL enable) {
    wait for it. Up to 1.21 it was a square wave that flipped every tick, TRUE for whole frames:
    WaitTOF returned at once half the time and programs pacing themselves with it ran
    unthrottled (toftest: 120 frames in 0 ms). */
+/* 1.36: the last vblank's time, read whole: the flush task writes it as two words on this 32-bit
+   CPU, and a read between them gave one wrong answer (review 12-13, B L7) */
+static uint64 vblankUs(struct VGC *v) {
+    volatile uint64 *p = (volatile uint64 *)&v->lastVblankUs;
+    uint64 a, b;
+    do {
+        a = *p;
+        b = *p;
+    } while (a != b);
+    return a;
+}
+
 static BOOL GetVSyncState(struct BoardInfo *bi, BOOL toggle) {
     (void)bi;
     (void)toggle;
     struct VGC *v = g_vgc;
-    if (v->lastVblankUs == 0) {
+    uint64 last = vblankUs(v);
+    if (last == 0) {
         return FALSE;
     }
-    uint64 due = v->lastVblankUs + v->refreshUs, now = vgc_UsNow();
+    uint64 due = last + v->refreshUs, now = vgc_UsNow();
     uint32 blank = v->refreshUs / 25;
     blank = blank < 100 ? 100 : blank;
     return now < due && now + blank >= due;
@@ -211,7 +224,7 @@ static BOOL GetVSyncState(struct BoardInfo *bi, BOOL toggle) {
 
 static ULONG GetCurrentY(struct BoardInfo *bi) {
     struct VGC *v = g_vgc;
-    uint64 since = vgc_UsNow() - v->lastVblankUs;
+    uint64 since = vgc_UsNow() - vblankUs(v);
     uint32 h = v->modeH ? v->modeH : 480;
     return v->refreshUs ? (ULONG)((since % v->refreshUs) * h / v->refreshUs) : 0;
 }

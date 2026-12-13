@@ -29,11 +29,11 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 35
+#define VGC_REVISION 36
 #define VGC_DATE "13.12.2026"
 #define VGC_STR_(x) #x
 #define VGC_STR(x) VGC_STR_(x)
-/* "1.35 (13.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
+/* "1.36 (13.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
 #define VGC_VERSTRING VGC_STR(VGC_VERSION) "." VGC_STR(VGC_REVISION) " (" VGC_DATE ")"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -95,6 +95,9 @@ struct VGC {
     int shareRefresh;            /* 1.20, library 1.22: share->refreshUs exists */
     int shareClut;               /* 1.31, library 1.25: share->clutGpu exists */
     int shareClutCpu;            /* 1.34, library 1.26: share->clutCpu exists (ENV:Vividus/GpuClut) */
+    int sharePresSerial;         /* 1.36, library 1.28: share->presentingSerial exists */
+    uint32 presSerialSeen, presStuckTold; /* 1.36: the serial while presenting stays set, and since when */
+    uint64 presSerialSince;
     uint32 boardWhy, gpuWhy, compWhy; /* 1.12: why board memory is in RAM, GPU 2D / compositing off (VGPU_WHY_*) */
     int shareInfo;               /* library 1.16: share->chip exists (vgc_ShareInfo) */
     uint32 compMin;              /* bytes per composite from which the GPU does it */
@@ -138,6 +141,8 @@ struct VGC {
     volatile int flushRunning;
     volatile uint32 vblankPhase;
     volatile uint32 vblankCount;
+    struct Task *vblankTask;     /* 1.36: makes vblanks while the flush task waits for the host */
+    volatile uint32 vblankRescues; /* 1.36: vblanks it made */
     uint64 lastVblankUs;
     int irqEnabled;
     struct Task *waiters[MAX_WAITERS];

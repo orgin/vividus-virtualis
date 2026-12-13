@@ -47,6 +47,7 @@ static struct DOSIFace *IDOS;
 static struct PCIIFace *IPCI;
 static struct GraphicsIFace *IGraphics;
 static struct TimerIFace *ITimer;
+static struct MMUIFace *IMMU; /* 1.28: exec's MMU interface (physical addresses, presentOffscreen) */
 static struct IntuitionIFace *IIntuition;
 static struct LayersIFace *ILayers;
 static struct Library *IntuitionBase, *LayersBase;
@@ -247,6 +248,12 @@ enum { CAP_COMMON = 1, CAP_NOTIFY = 2, CAP_ISR = 3, CAP_DEVICE = 4, CAP_SHM = 8,
    it on the host (QEMU's DMA map references the memory region), and unmapping a held blob
    stops QEMU's command queue until the region is free: so blobs go last, at takeover too. */
 #define BLOB_FIRST (MAX_RES - 64)
+/* 1.28: resources whose backing lies in the host-visible memory (vividus.chip's scanout and 8-bit
+   index textures on blob board memory) take their ids from this window below the blobs, which the
+   takeover always scans in full. Made while a GL program held a few hundred ids, such a resource
+   sat above a gap once those were freed; the scan stopped at the gap, the blob's unref then waited
+   for the resource's reference forever, and QEMU's renderer stopped for good (review 12-13, B H2) */
+#define BACKED_FIRST (BLOB_FIRST - 64)
 
 /* ---- state ------------------------------------------------------------------------------- */
 
@@ -328,14 +335,22 @@ struct VGPUSession {
     /* 1.18: the GPU present's damage call (the compositor copies the window into the screen),
        made by the helper once the present is done, so the caller does not wait for the host
        GPU; a newer present before it is made only updates it (see deferDamage) */
+    /* 1.28: one call per window (up to four): a GL library may present every program's windows
+       through one session, and with one call per session a second window's call replaced the
+       first one's, whose frame was then never composed (review 12-13, B M1). dmgPending counts
+       the calls waiting; dmgBusy: the helper is making one */
     volatile int dmgPending, dmgBusy;
-    struct Layer *dLayer;
-    struct Screen *dScreen;
-    struct BitMap *dObm;
-    int32 ddx, ddy;
-    uint32 dw, dh;
-    uint64 dFence;
-    uint64 dLast;            /* 1.22: when the helper last took this session's damage call */
+    struct DmgCall {
+        struct Layer *layer;     /* the window's layer (kept after the call: its gap, see last) */
+        struct Screen *scr;
+        struct BitMap *obm;
+        int32 dx, dy;
+        uint32 w, h;
+        uint64 fence;
+        uint64 last;             /* 1.22: when the helper last took this window's call */
+        int pending;
+    } dmg[4];
+    uint32 dmgNext;              /* 1.28: where the helper's next look at dmg[] starts (round robin) */
     uint64 lastOffPresentUs; /* when presentOffscreen began the last time (for deferDamage) */
     uint32 presentAllocPixf;  /* 1.20: the pixel format the present bitmap / RAM copy was made for */
 };
@@ -364,6 +379,11 @@ struct VGPUBase {
     volatile uint32 notifyPending;
     uint32 noDefer, holdForFlush, heldForFlush, xferScan;
     uint32 noDeferDamage, damagesDeferred, damagesDropped, damagesMerged, damagesSync; /* 1.18 */
+    uint64 presentersSince[4]; /* 1.28: when each share.presenters slot was taken (stale ones dropped) */
+    uint32 presentersDropped;  /* 1.28: slots of presents that never ended */
+    int settingsSkipped;       /* 1.28: readSettings was called from a plain task: read again later */
+    int dmaMovedTold;          /* 1.28: presentOffscreen found a bitmap's pages moved (logged once) */
+    int backedFullTold;        /* 1.28: the window of ids for host-memory resources was full (logged once) */
     uint32 damageGapUs, damageGapSet; /* 1.22: ENV:Vividus/ComposeHz (damageGap) */
     uint32 cpuFamily; /* 1.19: GCIT_Family, for the time base (usNow) */
     uint32 isrReads, isrSlow; /* -DVGPU_NOTIFY_TIMING */
@@ -462,6 +482,7 @@ struct VGPUBase {
     int starting;              /* startDevice runs (it waits for the host with the mutex released) */
     int ringMapped;            /* StartDMA was done on the ring */
     int helperStopping;        /* helperStopNow waits for the old helper to leave */
+    int helperStarting;        /* 1.28: helperStart waits for a new helper's start without the mutex */
     int pSetup;                /* gpuPresentReady sets the present context up (mutex released meanwhile) */
     uint32 timeouts;           /* commands the host did not answer in time */
     struct TimerSlot { struct MsgPort *port; struct TimeRequest *tr; int used; } timers[8]; /* waitUntil's */
@@ -588,6 +609,9 @@ static struct Library *openIfThere(CONST_STRPTR name, uint32 version) {
 static void readSettings(void);
 
 static void lateLibs(void) {
+    if (IMMU == NULL) { /* 1.28: exec's own interface, there from the start */
+        IMMU = (struct MMUIFace *)IExec->GetInterface((struct Library *)IExec->Data.LibBase, "mmu", 1, NULL);
+    }
     if (ITimer == NULL) {
         /* timer.device is resident and never expunged: its interface for GetUpTime, without
            an I/O request */
@@ -605,8 +629,10 @@ static void lateLibs(void) {
     }
     if (IDOS == NULL && (DOSBase = openIfThere("dos.library", 53)) != NULL) {
         IDOS = (struct DOSIFace *)IExec->GetInterface(DOSBase, "main", 1, NULL);
+        /* the device started before DOS: settings now (1.28: from a task, readSettings leaves
+           them for the next OpenSession of a process) */
         if (IDOS && base->ready) {
-            readSettings(); /* the device started before DOS: settings now */
+            readSettings();
         }
     }
     if (IGraphics == NULL && (GfxBase = openIfThere("graphics.library", 54)) != NULL) {
@@ -1324,13 +1350,21 @@ static int queueDescs(struct Req *r, uint32 n, const uint32 *bufs, const uint32 
 static int queuePooled(struct Req *r) {
     if (base->cacheOps) { /* 1.17: as for resource data (see cacheOps) */
         IExec->CacheClearE(r->buf, r->len, CACRF_ClearD);
-        IExec->CacheClearE(r->resp, r->respLen, CACRF_InvalidateD);
+        IExec->CacheClearE(r->resp, r->respLen, CACRF_ClearD); /* 1.28: the 0 type reaches memory */
     }
     uint32 b = r->bufPhys, l = r->len;
     return queueDescs(r, 1, &b, &l, r->respPhys);
 }
 
 static int queueReq(struct Req *r) {
+    /* 1.28: the answer's type 0 until the device writes it. QEMU's virtio-gpu has no queue_reset
+       handler: requests it still held at a takeover are completed into the new ring with their
+       old descriptor ids, and one that matched a new request's head completed it early, with a
+       pooled answer buffer's previous type read as success; now that reads as no answer (0,
+       VGPU_ERR_NODEVICE; review 12-13, B L5). Left: such a request is still freed and its
+       descriptors reused, so the host's real answer can land in a reused buffer later; without a
+       queue_reset handler in QEMU the guest cannot tell the two answers apart. */
+    put32(r->resp, 0);
     if (r->poolClass) {
         return queuePooled(r);
     }
@@ -1612,7 +1646,7 @@ static void removeLeftovers(void) {
         simpleCmd(req, HDR); /* not counted: QEMU answers OK for any context (1.20) */
     }
     uint32 gap = 0;
-    for (uint32 id = 1; id < BLOB_FIRST && gap < LEFTOVER_GAP; id++) {
+    for (uint32 id = 1; id < BACKED_FIRST && gap < LEFTOVER_GAP; id++) {
         header(req, CMD_RESOURCE_UNREF, 0);
         put32(req + HDR, id);
         put32(req + HDR + 4, 0);
@@ -1623,7 +1657,7 @@ static void removeLeftovers(void) {
             gap++;
         }
     }
-    for (uint32 id = BLOB_FIRST; id < MAX_RES; id++) { /* blobs after everything they back */
+    for (uint32 id = BACKED_FIRST; id < MAX_RES; id++) { /* all of these: what blobs back, then the blobs */
         header(req, CMD_RESOURCE_UNREF, 0);
         put32(req + HDR, id);
         put32(req + HDR + 4, 0);
@@ -1666,9 +1700,14 @@ static int createCmd(uint8 *req, uint32 len, uint32 id) {
     return VGPU_OK;
 }
 
+/* 1.28: GetVar needs a process; the first callers can be the display driver's tasks (its init and
+   flush tasks open sessions and start the device). From those the settings are left for the next
+   process (review 12-13, B L2) */
+static int isProcess(void) { return IExec->FindTask(NULL)->tc_Node.ln_Type == NT_PROCESS; }
+
 static int32 readEnvNum(CONST_STRPTR name, int32 dflt) {
     char buf[12];
-    if (IDOS->GetVar(name, buf, sizeof(buf), GVF_GLOBAL_ONLY) > 0) {
+    if (IDOS && isProcess() && IDOS->GetVar(name, buf, sizeof(buf), GVF_GLOBAL_ONLY) > 0) {
         int32 v = 0;
         for (char *c = buf; *c >= '0' && *c <= '9'; c++) {
             v = v * 10 + (*c - '0');
@@ -1680,7 +1719,7 @@ static int32 readEnvNum(CONST_STRPTR name, int32 dflt) {
 
 static int readEnvFlag(CONST_STRPTR name) {
     char buf[8];
-    if (IDOS->GetVar(name, buf, sizeof(buf), GVF_GLOBAL_ONLY) > 0) {
+    if (IDOS && isProcess() && IDOS->GetVar(name, buf, sizeof(buf), GVF_GLOBAL_ONLY) > 0) {
         return buf[0] - '0';
     }
     return -1;
@@ -1707,8 +1746,14 @@ static void clutSetting(int flag, const char *from) {
     }
 }
 
-/* The ENV:Vividus/ settings (needs DOS). */
+/* The ENV:Vividus/ settings (needs DOS and a process: from a task they wait for the next
+   OpenSession of a process, 1.28). */
 static void readSettings(void) {
+    if (!isProcess()) {
+        base->settingsSkipped = 1;
+        return;
+    }
+    base->settingsSkipped = 0;
     int d = readEnvFlag("Vividus/Debug");
     base->debug = d < 0 ? 0 : (uint32)d;
     base->pollMode = readEnvFlag("Vividus/Poll") == 1;
@@ -1724,7 +1769,10 @@ static void readSettings(void) {
 
 /* The settings that may change while running, read again for each new session (DOS needed). */
 static void readSessionSettings(void) {
-    if (IDOS) {
+    if (IDOS && base->settingsSkipped) {
+        readSettings(); /* 1.28: left by a task at boot (a no-op from a task again) */
+    }
+    if (IDOS && isProcess()) {
         int d = readEnvFlag("Vividus/Debug");
         base->debug = d < 0 ? 0 : (uint32)d;
         base->syncPresent = readEnvFlag("Vividus/SyncPresent") == 1;
@@ -1871,15 +1919,19 @@ static int startDevice(void) {
 
 static int startDeviceNow(void) {
     lateLibs();
-    if (IDOS) {
+    if (IDOS && isProcess()) {
         readSettings();
     } else {
-        /* boot, before DOS: defaults; ENV: is read once DOS runs (lateLibs) */
+        /* boot, before DOS: defaults; ENV: is read once DOS runs (lateLibs). 1.28: also when a
+           plain task starts the device (the display driver's), the next process reads them */
         base->debug = 0;
         base->pollMode = 0;
         base->nudge = 1;
         base->nudgeUs = 1000;
         base->syncPresent = 0;
+        base->yieldAfterUs = 20000; /* readYieldSettings' defaults */
+        base->yieldUs = 1000;
+        base->settingsSkipped = IDOS != NULL;
     }
 
     struct PCIDevice *dev =
@@ -2659,13 +2711,21 @@ static int32 createRes(struct VGPUSession *s, uint32 ctx, const struct VGPUResou
     if (ctx != 0 && !ctxOwned(s, ctx)) {
         goto out;
     }
-    for (uint32 i = 1; i < BLOB_FIRST && id == 0; i++) { /* lowest free: keeps ids dense (takeover) */
+    /* backing in the host-visible memory: the window the takeover always scans (BACKED_FIRST);
+       others the lowest free id, which keeps them dense for the takeover's scan */
+    uint8 *m = (uint8 *)mem;
+    BOOL backed = m && base->hostmem && m < base->hostmem + base->hostmemSize && m + memSize > base->hostmem;
+    for (uint32 i = backed ? BACKED_FIRST : 1; i < (backed ? BLOB_FIRST : BACKED_FIRST) && id == 0; i++) {
         if (base->res[i] == NULL) {
             id = i;
         }
     }
     rc = VGPU_ERR_NOMEM;
     if (id == 0 || (r = IExec->AllocVecTags(sizeof(*r), AVT_ClearWithValue, 0, TAG_DONE)) == NULL) {
+        if (backed && id == 0 && !base->backedFullTold) {
+            base->backedFullTold = 1;
+            LOG(0, "no id left for a resource in the host-visible memory (all %lu in use)\n", (uint32)(BLOB_FIRST - BACKED_FIRST));
+        }
         goto out;
     }
     r->id = id;
@@ -3505,22 +3565,56 @@ static void putTransfer(uint8 *req, uint32 type, uint32 ctx, uint32 id, uint32 x
    (presentShow), whose WaitBlitter calls must still wait for the board's GPU work;
    share.presenting stays one of them, for drivers before 1.17. */
 #define PRESENTERS (sizeof(base->share.presenters) / sizeof(base->share.presenters[0]))
+/* 1.28: a slot taken longer ago than this is a present that never ended: its task died in it (a
+   crash) and its slot kept share.presenting set for good while other programs presented: the
+   display froze (review 12-13, B M2). Longer than a live present's waits (PRESENT_WAIT_MS, the
+   host's fence wait; on a stalled host a present's command can wait CMD_TIMEOUT_MS, and dropping
+   such a live one's slot only costs the driver a WaitBlitter that waits and a full update).
+   Forbid held: drops such slots, and presenting with them. */
+#define PRESENT_STALE_US 2500000
+static void dropStalePresenters(uint64 now) {
+    for (uint32 i = 0; i < PRESENTERS; i++) {
+        uint32 p = base->share.presenters[i];
+        if (p && now > base->presentersSince[i] && now - base->presentersSince[i] > PRESENT_STALE_US) {
+            base->share.presenters[i] = 0;
+            base->presentersDropped++;
+            if (base->share.presenting == (struct Task *)(p & ~1u)) {
+                base->share.presenting = NULL;
+            }
+        }
+    }
+    if (base->share.presenting == NULL) {
+        for (uint32 i = 0; i < PRESENTERS; i++) {
+            if (base->share.presenters[i]) {
+                base->share.presenting = (struct Task *)(base->share.presenters[i] & ~1u);
+                break;
+            }
+        }
+    }
+}
+
 static void presentingBegin(struct Task *me, int blit) {
+    uint64 now = usNow();
     IExec->Forbid();
+    dropStalePresenters(now);
     for (uint32 i = 0; i < PRESENTERS; i++) {
         if (base->share.presenters[i] == 0) {
             base->share.presenters[i] = (uint32)me | (blit ? 1 : 0);
+            base->presentersSince[i] = now;
             break;
         }
     }
     base->share.presenting = me;
+    base->share.presentingSerial++; /* 1.28: the driver sees presents go on (a dead one: no change) */
     IExec->Permit();
 }
 
 /* 1.6: the present by task me has ended; 1.7: wakes the display driver if its update waits for
    the last present to end. */
 static void presentingDone(struct Task *me) {
+    uint64 now = usNow();
     IExec->Forbid();
+    dropStalePresenters(now);
     int found = 0;
     struct Task *other = NULL;
     for (uint32 i = 0; i < PRESENTERS; i++) {
@@ -3539,6 +3633,7 @@ static void presentingDone(struct Task *me) {
     if (base->share.presenting == me || other == NULL) {
         base->share.presenting = other;
     }
+    base->share.presentingSerial++;
     struct Task *t = base->share.driverTask;
     int wake = base->share.presenting == NULL && base->share.driverWaiting && t;
     if (wake) {
@@ -3695,28 +3790,47 @@ static int presentFinishOf(struct VGPUSession *s, int all, int32 timeoutMs) {
    window can close until it is unlocked) and returned. A window closed before its last picture
    was shown is simply skipped. */
 static struct Layer_Info *lockLiveLayerOf(struct Screen *scr, struct Layer *layer) {
-    int open = 0;
-    uint32 ib = IIntuition->LockIBase(0);
-    for (struct Screen *x = ((struct IntuitionBase *)IntuitionBase)->FirstScreen; x; x = x->NextScreen) {
-        if (x == scr) {
-            open = 1;
-            break;
+    /* 1.28: the Layer_Info lock is attempted while IBase is still held, so the screen cannot close
+       between the check and the lock (it could, between UnlockIBase and LockLayerInfo; review
+       12-13, B L9). An attempt never waits, so the lock order (Layer_Info before IBase) cannot
+       deadlock; vividus.chip's compose scan does the same (and releases it as here). A busy
+       lock: again a tick later, for up to PRESENT_WAIT_MS, then the picture is dropped as for a
+       closed window. Only the helper comes here, so no program's present waits for it. */
+    for (uint32 waited = 0;; waited += 20) {
+        int open = 0, locked = 0;
+        uint32 ib = IIntuition->LockIBase(0);
+        for (struct Screen *x = ((struct IntuitionBase *)IntuitionBase)->FirstScreen; x; x = x->NextScreen) {
+            if (x == scr) {
+                open = 1;
+                break;
+            }
         }
-    }
-    IIntuition->UnlockIBase(ib);
-    if (!open) {
-        return NULL;
-    }
-    struct Layer_Info *li = &scr->LayerInfo;
-    ILayers->LockLayerInfo(li);
-    for (struct Layer *l = li->top_layer; l; l = l->back) {
-        if (l == layer) {
-            return li;
+        struct Layer_Info *li = &scr->LayerInfo;
+        if (open) {
+            locked = IExec->AttemptSemaphore(&li->Lock);
         }
+        IIntuition->UnlockIBase(ib);
+        if (!open) {
+            return NULL;
+        }
+        if (locked) {
+            for (struct Layer *l = li->top_layer; l; l = l->back) {
+                if (l == layer) {
+                    return li;
+                }
+            }
+            IExec->ReleaseSemaphore(&li->Lock);
+            return NULL;
+        }
+        if (waited >= PRESENT_WAIT_MS) {
+            return NULL;
+        }
+        sleepTick();
     }
-    ILayers->UnlockLayerInfo(li);
-    return NULL;
 }
+
+/* 1.28: lockLiveLayerOf's lock (taken with AttemptSemaphore) */
+static void unlockLiveLayer(struct Layer_Info *li) { IExec->ReleaseSemaphore(&li->Lock); }
 
 static struct Layer_Info *lockLiveLayer(struct VGPUSession *s) { return lockLiveLayerOf(s->pScreen, s->pLayer); }
 
@@ -3725,17 +3839,19 @@ static struct Layer_Info *lockLiveLayer(struct VGPUSession *s) { return lockLive
    and only while the window and its off-screen bitmap are the ones the frame went to (a closed
    or resized window: dropped, its next picture follows). The place is taken from the layer
    now (a window moved since). */
-static void damageComplete(struct VGPUSession *s) {
+static void damageComplete(struct VGPUSession *s, int i) {
     IExec->MutexObtain(base->mutex);
-    struct Layer *l = s->dLayer;
-    struct Screen *scr = s->dScreen;
-    struct BitMap *bm = s->dObm;
-    int32 dx = s->ddx, dy = s->ddy;
-    uint32 w = s->dw, h = s->dh;
-    uint64 f = s->dFence;
+    struct DmgCall *c = &s->dmg[i];
+    struct Layer *l = c->layer;
+    struct Screen *scr = c->scr;
+    struct BitMap *bm = c->obm;
+    int32 dx = c->dx, dy = c->dy;
+    uint32 w = c->w, h = c->h;
+    uint64 f = c->fence;
     s->dmgBusy = 1;
-    s->dmgPending = 0;
-    s->dLast = usNow(); /* 1.22: the next one damageGap() from now at the earliest */
+    c->pending = 0;
+    s->dmgPending--;
+    c->last = usNow(); /* 1.22: this window's next one damageGap() from now at the earliest */
     IExec->MutexRelease(base->mutex);
     if (f) {
         waitFence(f, 2000); /* no lock held meanwhile */
@@ -3765,7 +3881,7 @@ static void damageComplete(struct VGPUSession *s) {
             done = 1;
         }
         ILayers->UnlockLayer(l);
-        ILayers->UnlockLayerInfo(li);
+        unlockLiveLayer(li);
     }
     IExec->MutexObtain(base->mutex);
     if (done) {
@@ -3793,7 +3909,7 @@ static void presentComplete(struct VGPUSession *s) {
         struct Layer_Info *li = lockLiveLayer(s);
         if (li) {
             presentShow(s, s->pLayer->rp, s->pdx, s->pdy, s->pw, s->ph);
-            ILayers->UnlockLayerInfo(li);
+            unlockLiveLayer(li);
         } else {
             base->asyncDropped++;
             LOG(2, "present: window gone, picture dropped\n");
@@ -3892,7 +4008,7 @@ static int32 helperMain(STRPTR args, int32 len, struct ExecBase *sysBase) {
         while (!base->helperStop) {
             struct VGPUSession *s = NULL;
             IExec->MutexObtain(base->mutex);
-            int dmg = 0;
+            int dmg = 0, di = 0;
             uint64 now = usNow(), due = 0;
             for (struct MinNode *m = base->sessions.mlh_Head; m->mln_Succ; m = m->mln_Succ) {
                 struct VGPUSession *x = (struct VGPUSession *)m;
@@ -3904,19 +4020,28 @@ static int32 helperMain(STRPTR args, int32 len, struct ExecBase *sysBase) {
                 if (x->dmgPending && s == NULL) {
                     /* 1.22: at most one damage call per damageGap() for each window */
                     uint32 gap = damageGap();
-                    uint64 at = gap && x->dLast ? x->dLast + gap : 0;
-                    if (at <= now) {
-                        s = x;
-                        dmg = 1;
-                    } else if (due == 0 || at < due) {
-                        due = at;
+                    int n = (int)(sizeof(x->dmg) / sizeof(x->dmg[0]));
+                    for (int k = 0; k < n && s == NULL; k++) { /* round robin: no window starves */
+                        int i = (int)((x->dmgNext + k) % n);
+                        struct DmgCall *c = &x->dmg[i];
+                        uint64 at = gap && c->last ? c->last + gap : 0;
+                        if (!c->pending) {
+                            continue;
+                        } else if (at <= now) {
+                            s = x;
+                            dmg = 1;
+                            di = i;
+                            x->dmgNext = (uint32)(i + 1) % n;
+                        } else if (due == 0 || at < due) {
+                            due = at;
+                        }
                     }
                 }
             }
             IExec->MutexRelease(base->mutex);
             if (s) {
                 if (dmg) {
-                    damageComplete(s);
+                    damageComplete(s, di);
                 } else {
                     presentComplete(s);
                 }
@@ -3938,11 +4063,12 @@ static int32 helperMain(STRPTR args, int32 len, struct ExecBase *sysBase) {
     return 0;
 }
 
-/* Starts the helper if it is not running. Mutex held. */
+/* Starts the helper if it is not running. Mutex held (1.28: released while it waits for the new
+   helper's start: callers read their state again after). */
 static int helperStart(void) {
     /* 1.20: an old helper still on its way out (helperStopNow): a new one only after it has gone
        (resetting helperStop meanwhile kept the old one running, and its stopper waited forever) */
-    while (base->helperStopping) {
+    while (base->helperStopping || base->helperStarting) {
         IExec->MutexRelease(base->mutex);
         sleepTick();
         IExec->MutexObtain(base->mutex);
@@ -3966,7 +4092,14 @@ static int helperStart(void) {
                                                 NP_Child, FALSE, NP_StackSize, 16384, NP_Input, ZERO, NP_Output,
                                                 ZERO, NP_CloseInput, FALSE, NP_CloseOutput, FALSE, TAG_DONE);
     if (p) {
+        /* 1.28: its start is waited for without the mutex (the flush task and the compositor's
+           m_Wait in the compose hook blocked on it meanwhile; review 12-13, B L8); other callers
+           wait for helperStarting above. The caller's state may have changed meanwhile. */
+        base->helperStarting = 1;
+        IExec->MutexRelease(base->mutex);
         IExec->Wait(base->helperAckMask);
+        IExec->MutexObtain(base->mutex);
+        base->helperStarting = 0;
         base->helper = (struct Task *)p;
     }
     IExec->FreeSignal(sig);
@@ -4807,6 +4940,17 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
                 IExec->EndDMA(s->offAddr, s->offLen, 0); /* same bitmap, other rows: still allocated */
                 s->offN = 0;
             }
+            /* 1.28: the same bitmap and rows can be a new bitmap at the same addresses (a window
+               closed and opened again): for one in RAM its pages may be others, and the host
+               wrote the frame into freed memory. The rows' first page must still be the list's
+               (review 12-13, B L1); a moved bitmap is dropped without EndDMA, as above */
+            if (s->offN && IMMU && (uint32)IMMU->GetPhysicalAddress(rows) != (uint32)s->offList[0].PhysicalAddress) {
+                s->offN = 0;
+                if (!base->dmaMovedTold) {
+                    base->dmaMovedTold = 1;
+                    LOG(0, "offscreen present: a window bitmap's pages moved (new mapping)\n");
+                }
+            }
             if (s->offN == 0) {
                 uint64 tm = usNow();
                 uint32 n = IExec->StartDMA(rows, len, 0);
@@ -4889,20 +5033,45 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
            (lastPresentFence) before it locks the layer, so the helper's call, which waits for
            the newest present in the board's copy while holding the layer, never holds up a
            present that is not waiting anyway (the 12-40% Seascape lost with 1.18's first try). */
-        if (helperStart()) {
-            int wake = !s->dmgPending; /* a pending call is already the helper's to look at */
-            if (!wake) {
-                base->damagesMerged++;
+        /* 1.28: this window's call (DmgCall): its pending one is updated, else a free one is
+           taken (its own earlier one first, for its gap); with every call pending for other
+           windows this frame's call is made here, as without deferring */
+        struct DmgCall *c = NULL;
+        if (helperStart()) { /* (may release the mutex while it waits: the table is read after) */
+            int n = (int)(sizeof(s->dmg) / sizeof(s->dmg[0]));
+            for (int i = 0; i < n && c == NULL; i++) {
+                c = s->dmg[i].layer == l ? &s->dmg[i] : NULL;
             }
-            s->dLayer = l;
-            s->dScreen = ((struct Window *)l->Window)->WScreen;
-            s->dObm = obm;
-            s->ddx = dx;
-            s->ddy = dy;
-            s->dw = (uint32)w;
-            s->dh = (uint32)h;
-            s->dFence = s->lastPresentFence;
-            s->dmgPending = 1;
+            for (int i = 0; i < n; i++) { /* a free one: never used first, else the oldest */
+                struct DmgCall *x = &s->dmg[i];
+                if (!x->pending && (c == NULL || (c->layer && (x->layer == NULL || x->last < c->last)))) {
+                    c = x;
+                }
+            }
+            if (c && c->layer != l) {
+                c->layer = l;
+                c->last = 0;
+            }
+        }
+        if (c == NULL) {
+            if (base->helper) {
+                base->damagesSync++; /* made here (the counter was unused before) */
+            }
+        } else {
+            int wake = !c->pending; /* a new call (the helper may be asleep until another's gap) */
+            if (c->pending) {
+                base->damagesMerged++;
+            } else {
+                s->dmgPending++;
+            }
+            c->scr = ((struct Window *)l->Window)->WScreen;
+            c->obm = obm;
+            c->dx = dx;
+            c->dy = dy;
+            c->w = (uint32)w;
+            c->h = (uint32)h;
+            c->fence = s->lastPresentFence;
+            c->pending = 1;
             if (wake) {
                 IExec->Signal(base->helper, base->helperNew);
             }
@@ -5187,6 +5356,8 @@ static void closeLibs(void) {
     IntuitionBase = NULL;
     if (ITimer) IExec->DropInterface((struct Interface *)ITimer);
     ITimer = NULL;
+    if (IMMU) IExec->DropInterface((struct Interface *)IMMU);
+    IMMU = NULL;
     if (IGraphics) IExec->DropInterface((struct Interface *)IGraphics);
     if (GfxBase) IExec->CloseLibrary(GfxBase);
     if (IPCI) IExec->DropInterface((struct Interface *)IPCI);
@@ -5262,6 +5433,7 @@ static struct Library *libInit(struct Library *lib, BPTR seglist, struct ExecIFa
     IPCI = NULL;
     IGraphics = NULL;
     ITimer = NULL;
+    IMMU = NULL;
     IIntuition = NULL;
     ILayers = NULL;
     IntuitionBase = LayersBase = DOSBase = ExpansionBase = GfxBase = NULL;

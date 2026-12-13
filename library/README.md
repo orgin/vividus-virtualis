@@ -135,6 +135,17 @@ at most the host-visible size. These catch mistakes, not attacks: a program can 
 device itself, and command streams (`RESOURCE_INLINE_WRITE`, `COPY_TRANSFER3D`) reach the host's
 check unchanged; the real fix belongs in virglrenderer.
 
+**AmigaOS-side fixes (1.28, same review):** resources whose backing lies in the host-visible
+memory take ids from a window of 64 below the blobs, which a warm reboot's takeover always scans
+in full (one left above a gap kept its blob referenced, and QEMU's renderer then waited forever).
+Deferred damage calls are kept per window (four per session), so two GL windows of one session no
+longer drop each other's frames. A present slot older than 2.5 s is dropped (its task died in it),
+and `VGPUDisplayShare.presentingSerial` changes at every present's begin and end so the display
+driver can tell a dead present from a live one. Settings are read only from a process (a task
+that starts the device gets the defaults; the next process's `OpenSession` reads them). The
+present helper's start no longer holds the library's lock, and its Layer_Info lock is attempted
+under IBase (no window between the screen check and the lock).
+
 ## Tests (vividustest)
 
 `vividustest` needs only vividus.library (no mesa.library): it writes its own virgl command
