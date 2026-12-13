@@ -135,9 +135,8 @@ static APTR CalculateMemory(struct BoardInfo *bi, ULONG mem, RGBFTYPE format) {
 }
 
 static ULONG GetCompatibleFormats(struct BoardInfo *bi, RGBFTYPE format) {
-    (void)bi;
     (void)format;
-    return RGBFF_CLUT | RGBFF_R5G6B5PC | RGBFF_A8R8G8B8;
+    return (RGBFF_CLUT | RGBFF_R5G6B5PC | RGBFF_A8R8G8B8) & bi->RGBFormats; /* 1.37: no 32-bit on some hosts */
 }
 
 static BOOL SetDisplay(struct BoardInfo *bi, BOOL enabled) {

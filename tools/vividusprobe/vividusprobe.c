@@ -32,8 +32,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#define PROBE_VERSION "1.5"
-static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe " PROBE_VERSION " (12.12.2026)\0";
+#define PROBE_VERSION "1.6"
+static const char verstag[] __attribute__((used)) = "\0$VER: vividusprobe " PROBE_VERSION " (13.12.2026)\0";
 
 struct GraphicsIFace *IGraphics;
 struct IntuitionIFace *IIntuition;
@@ -158,6 +158,7 @@ static const char *why(uint32 w) {
     case VGPU_WHY_NOTASK: return "a task could not be started";
     case VGPU_WHY_SETUPFAILED: return "the host refused the set-up";
     case VGPU_WHY_GPU2DOFF: return "needs the GPU's 2D, which is off";
+    case VGPU_WHY_SLOWHOSTMEM: return "the host memory reads far slower than RAM";
     default: return "reason unknown";
     }
 }

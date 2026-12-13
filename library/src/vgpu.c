@@ -298,6 +298,11 @@ struct VGPUSession {
     struct MinList resources;
     uint64 contexts; /* bit n: context n + 1 */
     struct Task *owner;
+    uint32 ownerPid;  /* 1.29: owner's DOS process id (0: a plain task, or the session is shared) */
+    int shared;       /* 1.29: SetSessionOwner(NULL): a library's session, never reclaimed */
+    int system;       /* 1.29: the display driver's (SetScanout, GetDisplay): never reclaimed */
+    int reclaiming;   /* 1.29: reclaimDeadSessions is closing it (mutex) */
+    int closing;      /* 1.29: CloseSession is closing it: never reclaimed (mutex) */
     /* presentation: an off-screen bitmap in video memory, friend of the last RastPort's */
     struct BitMap *presentBm;
     uint32 presentW, presentH;
@@ -463,6 +468,10 @@ struct VGPUBase {
     uint32 pctx;        /* the library's own context for it (0: none yet; in no session) */
     uint32 pReady;      /* its shaders and sampler state exist */
     uint32 pBlob;       /* the blob bound as its shader buffer */
+    int pVerified, pVerifying; /* 1.29: the GPU present checked on this blob's first frame (gpuPresentVerify) */
+    int gpuPresentWrong;       /* 1.29: its check failed: off for this boot */
+    int reclaiming;            /* 1.29: reclaimDeadSessions runs (one task at a time) */
+    uint32 pVerifyTries;       /* 1.29: checks that could not run (no test texture) */
     uint32 gpuPresents;
     /* 1.9 (experimental): the device's host-visible memory (QEMU hostmem=, virtio shared memory
        region 1), where MapBlob maps blob resources; blob: RESOURCE_BLOB negotiated */
@@ -529,20 +538,26 @@ static void processUsed(void) {
     if (base->used == NULL) {
         return;
     }
-    while (base->lastUsed != get16(base->used + 2)) {
-        uint32 id = get32(base->used + 4 + 8 * (base->lastUsed % QSIZE));
-        base->lastUsed++;
-        struct Req *r = id < QSIZE ? base->slot[id] : NULL;
-        if (r == NULL) {
-            continue;
-        }
-        base->slot[id] = NULL;
-        if (r->fence > base->doneFence) {
-            base->doneFence = r->fence; /* QEMU retires fences in order */
-        }
-        r->done = 1;
-        if (r->waiter) {
-            IExec->Signal(r->waiter, r->sigmask);
+    for (uint16 idx = get16(base->used + 2); base->lastUsed != idx; idx = get16(base->used + 2)) {
+        /* 1.29: the entries are read only after the index (virtio asks for a read barrier here;
+           on an ARM64 host the device's writes could otherwise be seen out of order; review
+           12-13, C L5) */
+        __asm__ volatile("sync" ::: "memory");
+        while (base->lastUsed != idx) {
+            uint32 id = get32(base->used + 4 + 8 * (base->lastUsed % QSIZE));
+            base->lastUsed++;
+            struct Req *r = id < QSIZE ? base->slot[id] : NULL;
+            if (r == NULL) {
+                continue;
+            }
+            base->slot[id] = NULL;
+            if (r->fence > base->doneFence) {
+                base->doneFence = r->fence; /* QEMU retires fences in order */
+            }
+            r->done = 1;
+            if (r->waiter) {
+                IExec->Signal(r->waiter, r->sigmask);
+            }
         }
     }
     for (int i = 0; i < MAX_WAITERS; i++) {
@@ -2559,6 +2574,7 @@ static int32 APICALL m_OpenSession(struct VividusIFace *Self, struct VGPUSession
     IExec->MutexObtain(base->mutex);
     lateLibs();
     readSessionSettings();
+    base->pVerified = 0; /* 1.29: the GPU present is checked again on the next frame (a context the host stopped since) */
     int rc = startDevice();
     if (rc == VGPU_OK) {
         struct VGPUSession *s = IExec->AllocVecTags(sizeof(*s), AVT_ClearWithValue, 0, TAG_DONE);
@@ -2567,6 +2583,7 @@ static int32 APICALL m_OpenSession(struct VividusIFace *Self, struct VGPUSession
         } else {
             IExec->NewMinList(&s->resources);
             s->owner = IExec->FindTask(NULL);
+            s->ownerPid = s->owner->tc_Node.ln_Type == NT_PROCESS ? ((struct Process *)s->owner)->pr_ProcessID : 0;
             IExec->AddTail((struct List *)&base->sessions, (struct Node *)&s->node);
             *out = s;
         }
@@ -2577,12 +2594,145 @@ static int32 APICALL m_OpenSession(struct VividusIFace *Self, struct VGPUSession
 
 static int presentFinishOf(struct VGPUSession *s, int all, int32 timeoutMs);
 static void helperStopNow(void);
+
+/* 1.29: SetSessionOwner (owner NULL: a library's shared session, never reclaimed) */
+static void APICALL m_SetSessionOwner(struct VividusIFace *Self, struct VGPUSession *s, struct Task *owner) {
+    if (s == NULL) {
+        return;
+    }
+    IExec->MutexObtain(base->mutex);
+    s->owner = owner;
+    s->shared = owner == NULL;
+    s->ownerPid = owner && owner->tc_Node.ln_Type == NT_PROCESS ? ((struct Process *)owner)->pr_ProcessID : 0;
+    IExec->MutexRelease(base->mutex);
+}
+
+/* 1.29: is DOS process pid still there? (ProcessScan: the list cannot change meanwhile) */
+static uint32 pidHook(struct Hook *h, APTR userdata, struct Process *p) {
+    return p->pr_ProcessID == (uint32)userdata;
+}
+static int processAlive(uint32 pid) {
+    struct Hook h;
+    memset(&h, 0, sizeof(h));
+    h.h_Entry = (HOOKFUNC)pidHook;
+    return IDOS->ProcessScan(&h, (CONST_APTR)pid, 0) != 0;
+}
+
+/* 1.29: is s in the list of sessions (not closed yet)? Mutex held. */
+static int sessionListed(struct VGPUSession *s) {
+    for (struct MinNode *m = base->sessions.mlh_Head; m->mln_Succ; m = m->mln_Succ) {
+        if ((struct VGPUSession *)m == s) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1.29: closes the sessions whose owner process has ended (a program that crashed or quit
+   without CloseSession kept its host contexts and resources until reboot; the host has only 64
+   contexts; review 12-13, B M3). Never the display driver's, a library's or any other shared one
+   (used from another task than its owner), nor a plain task's (no process id to check). Only from
+   a process (ProcessScan), with the mutex NOT held: the owners are looked up outside it, and a
+   session is closed only if it is still listed and the helper is done with it (else it waits
+   for the next shortage). The number closed; 1 also when another task's reclaim just ran (the
+   caller looks again). */
+#define RECLAIM_MAX 64
+static int reclaimDeadSessions(void) {
+    if (IDOS == NULL || DOSBase->lib_Version < 51 || !isProcess()) {
+        return 0;
+    }
+    IExec->MutexObtain(base->mutex);
+    int mine = !base->reclaiming;
+    base->reclaiming = 1;
+    IExec->MutexRelease(base->mutex);
+    if (!mine) { /* another task's reclaim: wait for it (up to 5 s), then the caller looks again */
+        for (int t = 0; t < 250 && base->reclaiming; t++) {
+            sleepTick();
+        }
+        return 1;
+    }
+    /* the candidates' owners, then which of them have ended (outside the mutex) */
+    uint32 pid[RECLAIM_MAX], n = 0;
+    IExec->MutexObtain(base->mutex);
+    for (struct MinNode *m = base->sessions.mlh_Head; m->mln_Succ && n < RECLAIM_MAX; m = m->mln_Succ) {
+        struct VGPUSession *x = (struct VGPUSession *)m;
+        if (!x->shared && !x->system && !x->closing && x->ownerPid) {
+            pid[n++] = x->ownerPid;
+        }
+    }
+    IExec->MutexRelease(base->mutex);
+    uint32 dead[RECLAIM_MAX], nd = 0;
+    for (uint32 i = 0; i < n; i++) {
+        if (!processAlive(pid[i])) {
+            dead[nd++] = pid[i];
+        }
+    }
+    int closed = 0;
+    for (uint32 i = 0; i < nd; i++) {
+        for (;;) { /* every session of that process */
+            IExec->MutexObtain(base->mutex);
+            struct VGPUSession *x = NULL;
+            for (struct MinNode *m = base->sessions.mlh_Head; m->mln_Succ && x == NULL; m = m->mln_Succ) {
+                struct VGPUSession *y = (struct VGPUSession *)m;
+                if (y->ownerPid == dead[i] && !y->shared && !y->system && !y->closing && !y->reclaiming) {
+                    x = y;
+                }
+            }
+            if (x) {
+                x->reclaiming = 1; /* a CloseSession meanwhile waits for it (m_CloseSession) */
+            }
+            IExec->MutexRelease(base->mutex);
+            if (x == NULL) {
+                break;
+            }
+            int done = presentFinishOf(x, 1, 2000); /* the helper still has it: the next shortage */
+            struct PresentBits b = {NULL, NULL};
+            IExec->MutexObtain(base->mutex);
+            if (done && sessionListed(x) && !x->shared && !x->closing) {
+                LOG(0, "closing the session of ended process %lu (its contexts and resources)\n", dead[i]);
+                closeSession(x, &b);
+                reap();
+                closed++;
+            } else if (sessionListed(x)) {
+                x->reclaiming = 0;
+            }
+            IExec->MutexRelease(base->mutex);
+            presentBitsFree(&b);
+            if (!done) {
+                break;
+            }
+        }
+    }
+    IExec->MutexObtain(base->mutex);
+    base->reclaiming = 0;
+    IExec->MutexRelease(base->mutex);
+    return closed;
+}
 static int32 presentSync(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
                          struct RastPort *rp, int32 dx, int32 dy);
 
+static int sessionListed(struct VGPUSession *s);
 static void APICALL m_CloseSession(struct VividusIFace *Self, struct VGPUSession *s) {
     if (s == NULL) {
         return;
+    }
+    /* 1.29: decided under the mutex: a session reclaimDeadSessions is closing is waited for (its
+       backing may be the caller's memory, which it frees after this returns), however long the
+       host makes it take; if it is still
+       listed after that, it is closed here. Else it is marked closing: the reclaimer keeps off. */
+    IExec->MutexObtain(base->mutex);
+    while (sessionListed(s) && s->reclaiming) { /* (no limit: the reclaim's own waits are bounded) */
+        IExec->MutexRelease(base->mutex);
+        sleepTick();
+        IExec->MutexObtain(base->mutex);
+    }
+    int listed = sessionListed(s);
+    if (listed) {
+        s->closing = 1;
+    }
+    IExec->MutexRelease(base->mutex);
+    if (!listed) {
+        return; /* closed by the reclaim */
     }
     presentFinishOf(s, 1, -1); /* the helper may still use the session: no time limit here */
     struct PresentBits b = {NULL, NULL};
@@ -2637,13 +2787,33 @@ static int32 APICALL m_GetCaps(struct VividusIFace *Self, struct VGPUSession *s,
     return VGPU_ERR_INVALID;
 }
 
+static int reclaimDeadSessions(void);
+/* 1.29: a session used from another task than its owner is shared (a library or a program that
+   opens it in one process and uses it from another): never reclaimed. Mutex held. */
+static inline void noteUser(struct VGPUSession *s) {
+    if (!s->shared && s->owner != ((struct ExecBase *)IExec->Data.LibBase)->ThisTask) {
+        s->shared = 1;
+    }
+}
 static int32 APICALL m_CreateContext(struct VividusIFace *Self, struct VGPUSession *s, CONST_STRPTR name,
                                      uint32 *ctxOut) {
     IExec->MutexObtain(base->mutex);
+    noteUser(s);
     uint32 ctx = 0;
-    for (uint32 c = 1; c <= MAX_CTX && ctx == 0; c++) {
-        if (!(base->ctxUsed & (1ULL << (c - 1)))) {
-            ctx = c;
+    for (int pass = 0; pass < 2 && ctx == 0; pass++) {
+        /* 1.29: none free: close the sessions of programs that have ended, once */
+        if (pass == 1) {
+            IExec->MutexRelease(base->mutex);
+            int n = reclaimDeadSessions();
+            IExec->MutexObtain(base->mutex);
+            if (n == 0) {
+                break;
+            }
+        }
+        for (uint32 c = 1; c <= MAX_CTX && ctx == 0; c++) {
+            if (!(base->ctxUsed & (1ULL << (c - 1)))) {
+                ctx = c;
+            }
         }
     }
     int rc = VGPU_ERR_NOMEM;
@@ -2711,6 +2881,7 @@ static int32 createRes(struct VGPUSession *s, uint32 ctx, const struct VGPUResou
     if (ctx != 0 && !ctxOwned(s, ctx)) {
         goto out;
     }
+    noteUser(s); /* 1.29 */
     /* backing in the host-visible memory: the window the takeover always scans (BACKED_FIRST);
        others the lowest free id, which keeps them dense for the takeover's scan */
     uint8 *m = (uint8 *)mem;
@@ -2848,6 +3019,7 @@ static void clipBox(const struct Res *r, const struct VGPUBox *box, uint32 *out)
 static int32 APICALL m_SetScanout(struct VividusIFace *Self, struct VGPUSession *s, uint32 scanout, uint32 handle,
                                   const struct VGPUBox *box) {
     IExec->MutexObtain(base->mutex);
+    s->system = 1; /* 1.29: the display driver's session (never reclaimed) */
     int rc = VGPU_ERR_INVALID;
     if (handle == 0 ||
         (handle < MAX_RES && base->res[handle] && base->res[handle]->session == s && boxInRes(base->res[handle], box))) {
@@ -3214,6 +3386,7 @@ static int32 APICALL m_Submit(struct VividusIFace *Self, struct VGPUSession *s, 
     if (!ctxOwned(s, ctx) || numWords > MAX_SUBMIT_WORDS) {
         goto out;
     }
+    noteUser(s); /* 1.29 */
     rc = VGPU_ERR_NOMEM;
     uint32 len = HDR + 8 + 4 * numWords;
     struct Req *q = newReq(len, HDR);
@@ -4727,8 +4900,61 @@ static int gpuPresentSetUp(struct Res *blob) {
         base->gpuPresentFailed = 0;
         base->pReady = 1;
         base->pBlob = blob->id;
+        base->pVerified = 0; /* 1.29: checked again on its first frame */
     }
     return 1;
+}
+
+static uint64 gpuPresentRaw(struct Res *blob, struct Res *fr, const uint8 *rows, uint32 bpr, const struct VGPUBox *box,
+                            uint32 w, uint32 h, uint32 lpf, int barrier);
+
+/* 1.29: the GPU present's check on a blob's first frame. Its kernels were trusted once their
+   set-up raised no host error, but virglrenderer reports nothing for a command stream it
+   rejects (it only stops that context), so a host that cannot run them (no compute shaders, a
+   compile difference, a smaller shader-buffer limit) showed black or stale GL windows (review
+   12-13, C H2). A small texture of known bytes, uploaded, is presented into the first rows of
+   the real target (which the frame's own present writes over right after) and the bytes compared.
+   1: right; 0: wrong bytes after a finished fence (GPU presents off for the boot); -1: the box
+   too small to tell, or no test texture (a later frame; after 8 such, unchecked: pVerifyTries
+   is never reset); -2: it did not finish (not judged until the next session). Mutex held
+   (recursive: createRes and transfer take it again). */
+static int gpuPresentVerify(struct Res *blob, struct Res *fr, const uint8 *rows, uint32 bpr, uint32 w, uint32 h,
+                            uint32 lpf, int barrier) {
+    const uint32 tw = 3, th = 2, bpp = lpf == PIXF_R5G6B5PC ? 2 : 4;
+    uint32 fmt = virglFormatOf(lpf);
+    if (w < tw || h < th || fmt == 0 || fr->session == NULL) {
+        return -1;
+    }
+    struct VGPUResourceParams p = {2 /* TEXTURE_2D */, fmt, (1 << 1) | (1 << 3), tw, th, 1, 1, 0, 0, 0, tw * th * bpp};
+    uint32 handle = 0;
+    if (createRes(fr->session, fr->ctx, &p, NULL, 0, &handle) != VGPU_OK) {
+        return ++base->pVerifyTries > 8 ? 1 : -1; /* (no texture: after 8 tries, unchecked) */
+    }
+    struct Res *t = findRes(fr->session, handle);
+    int ok = -1;
+    if (t && t->backing) {
+        for (uint32 i = 0; i < tw * th * bpp; i++) {
+            t->backing[i] = (uint8)(i * 37 + 11);
+        }
+        struct VGPUBox bx = {0, 0, 0, tw, th, 1};
+        uint64 f = 0;
+        if (transfer(fr->session, CMD_TRANSFER_TO_HOST_3D, fr->ctx, handle, &bx, 0, tw * bpp, 0, 0) == VGPU_OK &&
+            (f = gpuPresentRaw(blob, t, rows, bpr, &bx, tw, th, lpf, barrier)) != 0 &&
+            waitFenceReleased(f, 2000) == VGPU_OK) {
+            ok = 1;
+            for (uint32 y = 0; y < th; y++) {
+                for (uint32 x = 0; x < tw * bpp; x++) {
+                    ok &= rows[y * bpr + x] == t->backing[y * tw * bpp + x];
+                }
+            }
+        } else {
+            ok = 2; /* not finished (a host compiling the kernel slowly, say): not judged */
+        }
+    }
+    if (t) {
+        destroyRes(t);
+    }
+    return ok == 2 ? -2 : ok;
 }
 
 /* Writes box (w x h of it) of frame resource fr into the bitmap rows at 'rows' (pitch bpr) in
@@ -4737,11 +4963,38 @@ static int gpuPresentSetUp(struct Res *blob) {
    may read and merge. Mutex held. */
 static uint64 gpuPresent(struct Res *blob, struct Res *fr, const uint8 *rows, uint32 bpr,
                          const struct VGPUBox *box, uint32 w, uint32 h, uint32 lpf, int barrier) {
-    if (!gpuPresentReady(blob)) {
+    if (base->gpuPresentWrong || !gpuPresentReady(blob)) {
         return 0;
     }
-    uint32 bw[64];
-    struct Words s = {bw, 0, 64};
+    if (!base->pVerified) {
+        /* 1.29: checked on the blob's first frame big enough. The check releases the mutex while
+           it waits, so this frame then goes the transfer way (fr may be gone meanwhile); one
+           check at a time */
+        if (base->pVerifying) {
+            return 0;
+        }
+        base->pVerifying = 1;
+        int v = gpuPresentVerify(blob, fr, rows, bpr, w, h, lpf, barrier);
+        base->pVerifying = 0;
+        if (v == 0) {
+            LOG(0, "GPU presents: the host's result was wrong: frames go through transfers for this boot\n");
+            base->gpuPresentWrong = 1;
+        } else if (v > 0) {
+            base->pVerified = 1;
+            base->gpuPresentFailed = 0;
+        } else if (v == -2) {
+            base->pVerified = 1; /* not judged: again at the next OpenSession */
+            LOG(1, "GPU presents: the check did not finish in 2 s (again with the next program)\n");
+        }
+        return 0;
+    }
+    return gpuPresentRaw(blob, fr, rows, bpr, box, w, h, lpf, barrier);
+}
+
+static uint64 gpuPresentRaw(struct Res *blob, struct Res *fr, const uint8 *rows, uint32 bpr, const struct VGPUBox *box,
+                            uint32 w, uint32 h, uint32 lpf, int barrier) {
+    uint32 bw[96];
+    struct Words s = {bw, 0, 96};
     if (barrier) {
         pw(&s, PV_CMD(36 /* MEMORY_BARRIER */, 0, 1));
         pw(&s, 2 /* PIPE_BARRIER_SHADER_BUFFER */);
@@ -4771,30 +5024,49 @@ static uint64 gpuPresent(struct Res *blob, struct Res *fr, const uint8 *rows, ui
     pw(&s, PV_CMD(31 /* BIND_SHADER */, 0, 2));
     pw(&s, b16 ? PV_SHADER16 : PV_SHADER32);
     pw(&s, 5);
-    pw(&s, PV_CMD(12 /* SET_CONSTANT_BUFFER */, 0, 2 + 12));
-    pw(&s, 5);
-    pw(&s, 0);
-    pw(&s, (uint32)(rows - (base->hostmem + blob->mapOffset)));
-    pw(&s, bpr);
-    pw(&s, w);
-    pw(&s, h);
-    pw(&s, box->x);
-    pw(&s, box->y);
-    pw(&s, fr->p.height - 1 - box->y);
-    pw(&s, 0);
-    pw(&s, 1);
-    pw(&s, 0);
-    pw(&s, 0);
-    pw(&s, (fr->p.flags & 1 /* VIRGL_RESOURCE_Y_0_TOP */) ? ~0u : 0);
-    pw(&s, PV_CMD(37 /* LAUNCH_GRID */, 0, 8));
-    pw(&s, 64);
-    pw(&s, 1);
-    pw(&s, 1);
-    pw(&s, (words + 63) / 64);
-    pw(&s, h);
-    pw(&s, 1);
-    pw(&s, 0);
-    pw(&s, 0);
+    /* 1.29: 16-bit rows that share an edge word (bpr - 2w < 4) in two passes, even rows then odd,
+       with a barrier between: in one dispatch two threads stored the shared word and one row's
+       pixel was lost (review 12-13, A M1); vividus.chip's kernels split them the same way */
+    int split = b16 && h > 1 && bpr < 2 * w + 4;
+    for (int pass = 0; pass < (split ? 2 : 1); pass++) {
+        uint32 rowsThis = split ? (pass == 0 ? (h + 1) / 2 : h / 2) : h;
+        if (pass) {
+            pw(&s, PV_CMD(36 /* MEMORY_BARRIER */, 0, 1));
+            pw(&s, 2 /* PIPE_BARRIER_SHADER_BUFFER */);
+        }
+        pw(&s, PV_CMD(12 /* SET_CONSTANT_BUFFER */, 0, 2 + 12));
+        pw(&s, 5);
+        pw(&s, 0);
+        pw(&s, (uint32)(rows - (base->hostmem + blob->mapOffset)));
+        pw(&s, bpr);
+        pw(&s, w);
+        pw(&s, h);
+        pw(&s, box->x);
+        pw(&s, box->y);
+        pw(&s, fr->p.height - 1 - box->y);
+        pw(&s, 0);
+        pw(&s, split ? 2 : 1); /* rowStep */
+        pw(&s, (uint32)pass); /* rowStart */
+        pw(&s, 0);
+        pw(&s, (fr->p.flags & 1 /* VIRGL_RESOURCE_Y_0_TOP */) ? ~0u : 0);
+        pw(&s, PV_CMD(37 /* LAUNCH_GRID */, 0, 8));
+        pw(&s, 64);
+        pw(&s, 1);
+        pw(&s, 1);
+        pw(&s, (words + 63) / 64);
+        pw(&s, rowsThis);
+        pw(&s, 1);
+        pw(&s, 0);
+        pw(&s, 0);
+    }
+    /* 1.29: the board's CPU paths read the result through the persistent mapping: GL asks for
+       this barrier before the fence (coherent mapping or not; some host drivers need it; review
+       12-13, A L3) */
+    pw(&s, PV_CMD(36 /* MEMORY_BARRIER */, 0, 1));
+    pw(&s, 1 /* PIPE_BARRIER_MAPPED_BUFFER */);
+    if (s.n > s.max) {
+        return 0;
+    }
     return submitFenced(base->pctx, bw, s.n);
 }
 
@@ -5276,7 +5548,9 @@ static int32 APICALL m_GetFeatures(struct VividusIFace *Self, struct VGPUFeature
         f->directWhy = base->noDirect ? VGPU_WHY_SETTING : VGPU_WHY_NONE;
         f->offscreen = !base->noOffscreen;
         f->offscreenWhy = base->noOffscreen ? VGPU_WHY_SETTING : VGPU_WHY_NONE;
-        if (base->gpuPresentFailed) {
+        if (base->gpuPresentWrong) {
+            f->gpuPresentWhy = VGPU_WHY_TESTWRONG; /* 1.29: its check on the first frame */
+        } else if (base->gpuPresentFailed) {
             f->gpuPresentWhy = VGPU_WHY_SETUPFAILED;
         } else if (base->noGpuPresent || base->noReadback || base->noOffscreen) {
             f->gpuPresentWhy = VGPU_WHY_SETTING;
@@ -5336,7 +5610,7 @@ static const APTR main_vectors[] = {
     (APTR)m_PresentToRastPortAsync, (APTR)m_PresentFinish,
     (APTR)m_CreateResourceOn, (APTR)m_SetScanout, (APTR)m_FlushResource,
     (APTR)m_GetDisplay, (APTR)m_GetDisplayShare, (APTR)m_CreateBlobBuffer, (APTR)m_MapBlob, (APTR)m_UnmapBlob,
-    (APTR)m_FlushResourceAsync, (APTR)m_GetFeatures, (APTR)-1};
+    (APTR)m_FlushResourceAsync, (APTR)m_GetFeatures, (APTR)m_SetSessionOwner, (APTR)-1};
 
 static uint32 APICALL lm_Obtain(struct LibraryManagerInterface *Self) { return ++Self->Data.RefCount; }
 static uint32 APICALL lm_Release(struct LibraryManagerInterface *Self) { return --Self->Data.RefCount; }

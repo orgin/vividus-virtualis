@@ -87,6 +87,7 @@ struct VGPUDisplay {
 #define VGPU_WHY_NOTASK 14       /* a task could not be started */
 #define VGPU_WHY_SETUPFAILED 15  /* the host refused the set-up */
 #define VGPU_WHY_GPU2DOFF 16     /* needs the GPU's 2D, which is off */
+#define VGPU_WHY_SLOWHOSTMEM 17  /* 1.29: the host memory reads far slower than RAM (vividus.chip 1.37) */
 
 /* 1.16: the display driver's decisions (vividus.chip 1.12 or newer writes them into
    VGPUDisplayShare.chip; GetFeatures copies them). version 0: no such driver has started. */

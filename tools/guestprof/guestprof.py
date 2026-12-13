@@ -182,6 +182,8 @@ def do_sample(a):
         h, p = a.qmp.rsplit(":", 1)
         mon = QMP(h, int(p))
     elif a.hmp_unix:
+        if not hasattr(socket, "AF_UNIX"):  # Windows' Python: no Unix sockets
+            raise SystemExit("guestprof: --hmp-unix needs Unix sockets, which this Python lacks; use --qmp or --hmp-tcp")
         s = socket.socket(socket.AF_UNIX)
         s.connect(a.hmp_unix)
         mon = HMP(s)

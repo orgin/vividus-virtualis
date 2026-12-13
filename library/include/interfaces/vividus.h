@@ -122,6 +122,13 @@ struct VividusIFace {
     /* 1.16: GetFeatures fills f (f->structSize set by the caller) with what the library and the
        display driver use; VGPU_ERR_NODEVICE (f->device 0) without a usable virtio-gpu. */
     int32 APICALL (*GetFeatures)(struct VividusIFace *Self, struct VGPUFeatures *f);
+
+    /* Since 1.29: the session's owner. OpenSession makes the calling task the owner; when the
+       host's contexts run out, sessions whose owner process has ended (a program that crashed
+       or quit without CloseSession) are closed to free theirs. A library that keeps one session
+       for many programs (a mesa.library) passes owner NULL: the session is the library's and is
+       never closed for it. Check the library's version (1.29) before calling. */
+    void APICALL (*SetSessionOwner)(struct VividusIFace *Self, struct VGPUSession *s, struct Task *owner);
 };
 
 #endif

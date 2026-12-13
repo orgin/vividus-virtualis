@@ -5,9 +5,9 @@ modules.
     mkkick.py IN.zip OUT.zip NAME=FILE [NAME=FILE ...]
 
 Each NAME (e.g. vividus.library) is stored as Kickstart/NAME (replacing a file of that
-name) and gets a "MODULE Kickstart/NAME" line in Kickstart/Kicklayout after the
-pcigraphics.card line (or at the end of the first configuration if there is none), unless
-the Kicklayout lists it already. bboot is case sensitive: the name must match the
+name) and gets a "MODULE Kickstart/NAME" line in every configuration of Kickstart/Kicklayout
+(each LABEL), after its pcigraphics.card line (or at its end if it has none), unless that
+configuration lists it already. bboot is case sensitive: the name must match the
 Kicklayout line exactly.
 
 Adding vividus.chip or vividus.library also removes the same parts under their names before

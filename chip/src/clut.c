@@ -586,10 +586,78 @@ fail:
     }
 }
 
+/* 1.37: a canary for the CLUT context for each newly seen 8-bit screen bitmap. A context the host stopped
+   (any command it rejected) stays stopped for the boot, silently: an 8-bit screen froze until
+   reboot (review 12-13, C M2). The first n pixels of the new scanout are copied into a small
+   texture filled first with other colours, read back and compared with the colours the draw
+   used: the palette copy it drew with (pal) and the screen's bytes as they were sent (snap). A
+   screen whose first bytes changed since is not judged. 1: right; 0: wrong; -1: not judged. */
+static int clutCanary(struct VGC *v, uint32 sc, const uint8 *src, const uint8 *snap, const uint32 *pal, uint32 n) {
+    uint32 cr = 0;
+    struct VGPUResourceParams p;
+    memset(&p, 0, sizeof(p));
+    p.target = PIPE_TEXTURE_2D;
+    p.format = VIRGL_FORMAT_B8G8R8X8_UNORM;
+    p.bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW;
+    p.width = 4;
+    p.height = 1;
+    p.depth = 1;
+    p.arraySize = 1;
+    p.size = 16;
+    if (v->IVGPU->CreateResource(v->session, v->clutCtx, &p, &cr) != VGPU_OK) {
+        return -1; /* no texture: not judged */
+    }
+    uint32 *px = v->IVGPU->MapResource(v->session, cr);
+    uint32 want[4] = {0, 0, 0, 0};
+    for (uint32 i = 0; i < n; i++) {
+        want[i] = pal[snap[i]] & 0xFFFFFF00u; /* B, G, R; X as it comes */
+    }
+    struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
+    put(&s, VCMD(17 /* RESOURCE_COPY_REGION */, 0, 13));
+    put(&s, cr);
+    put(&s, 0);
+    put(&s, 0);
+    put(&s, 0);
+    put(&s, 0);
+    put(&s, sc);
+    put(&s, 0);
+    put(&s, 0);
+    put(&s, 0);
+    put(&s, 0);
+    put(&s, n);
+    put(&s, 1);
+    put(&s, 1);
+    uint64 fence = 0;
+    struct VGPUBox box = {0, 0, 0, n, 1, 1};
+    int ok = px != NULL;
+    if (ok) { /* other colours first: a copy that does not happen must not pass */
+        for (uint32 i = 0; i < 4; i++) {
+            px[i] = ~want[i];
+        }
+        ok = v->IVGPU->TransferToHost(v->session, v->clutCtx, cr, &box, 0, 16, 0, 0) == VGPU_OK;
+    }
+    ok = ok && submit(v, &s, &fence) && v->IVGPU->WaitFence(v->session, fence, 2000) == VGPU_OK &&
+         v->IVGPU->TransferFromHost(v->session, v->clutCtx, cr, &box, 0, 16, 0, 0) == VGPU_OK &&
+         v->IVGPU->Wait(v->session, cr, 2000) == VGPU_OK;
+    int right = ok ? 1 : -1; /* (a check that did not finish proves nothing) */
+    for (uint32 i = 0; ok && i < n; i++) {
+        if (src[i] != snap[i]) { /* drawn on meanwhile: not judged */
+            right = -1;
+            break;
+        }
+        if ((px[i] & 0xFFFFFF00u) != want[i]) {
+            right = 0;
+        }
+    }
+    v->IVGPU->DestroyResource(v->session, cr);
+    return right;
+}
+
 /* A new scanout for the 8-bit screen at src (w x h, bpr bytes a row), drawn on the host from
    the screen's bytes, not yet shown: *scan the scanout, *idx its index texture, *set its object
    set. FALSE: not made (the CPU converts this screen). Flush task. */
-BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 bpr, uint32 *scan, uint32 *idx, uint32 *set) {
+BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint8 *base, uint32 w, uint32 h, uint32 bpr, uint32 *scan, uint32 *idx,
+                     uint32 *set) {
     if (!v->clutOn) {
         return FALSE;
     }
@@ -616,11 +684,37 @@ BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 bpr, 
     struct VGPUBox box = {0, 0, 0, w, h, 1};
     struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
     /* the palette first: the draw names the palette texture it went into (1.33) */
-    int ok = palette(v) == VGPU_OK && v->IVGPU->TransferToHost(v->session, v->clutCtx, ix, &box, 0, bpr, 0, 0) == VGPU_OK;
+    uint8 snap[4];
+    uint32 n = w < 4 ? w : 4;
+    int ok = palette(v) == VGPU_OK;
+    memcpy(snap, src, n); /* 1.37: the bytes as sent (clutCanary) */
+    ok = ok && v->IVGPU->TransferToHost(v->session, v->clutCtx, ix, &box, 0, bpr, 0, 0) == VGPU_OK;
     if (ok) {
         putSet(&s, ns, sc, ix);
         putDraw(v, &s, ns, w, h);
         ok = submit(v, &s, NULL);
+    }
+    /* 1.37: checked for each newly seen screen bitmap, by its base (flips between the last few,
+       panning and drags rebuild without it); after two not judged in a row it counts */
+    uint32 key[3] = {(uint32)base, w, h};
+    int seen = 0;
+    for (int i = 0; i < 3 && !seen; i++) {
+        seen = v->clutSeen[i][0] == key[0] && v->clutSeen[i][1] == key[1] && v->clutSeen[i][2] == key[2];
+    }
+    if (ok && !seen) {
+        int c = clutCanary(v, sc, src, snap, v->clutPalBuf + 256 * v->clutPalCur, n);
+        v->clutTries = c < 0 ? v->clutTries + 1 : 0; /* not judged in a row, whatever the bitmap */
+        if (c == 0) {
+            ok = 0; /* the CPU converts 8-bit screens from now on */
+            v->clutOn = 0;
+            clutOff(v, VGPU_WHY_TESTWRONG, "a new screen's first pixels are wrong (the host stopped the context?)", 0);
+            vgc_ShareInfo(v);
+        } else if (c > 0 || v->clutTries >= 2) {
+            v->clutSeen[v->clutNext][0] = key[0];
+            v->clutSeen[v->clutNext][1] = key[1];
+            v->clutSeen[v->clutNext][2] = key[2];
+            v->clutNext = (v->clutNext + 1) % 3;
+        }
     }
     if (!ok) {
         s.n = 0;

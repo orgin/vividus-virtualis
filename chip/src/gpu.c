@@ -191,12 +191,9 @@ static const char csComp[] =
     "AND TEMP[4], TEMP[4], IMM[0].zzzz\n"
     "USHR TEMP[5], TEMP[3].xxxx, IMM[1]\n"
     "AND TEMP[5], TEMP[5], IMM[0].zzzz\n"
-    /* base: 255, the mask byte, or the source alpha */
+    /* base: 255, the mask byte, or the source alpha; 1.37: the override (mode 1) wins over the
+       mask (mode 2), as in compRef, the CPU path and Celeritas (review 12-13, A L4) */
     "MOV TEMP[6].x, TEMP[4].xxxx\n"
-    "AND TEMP[6].y, CONST[0][1].wwww, IMM[2].xxxx\n"
-    "UIF TEMP[6].yyyy\n"
-    "MOV TEMP[6].x, IMM[0].zzzz\n"
-    "ENDIF\n"
     "AND TEMP[6].y, CONST[0][1].wwww, IMM[2].yyyy\n"
     "UIF TEMP[6].yyyy\n"
     "UMAD TEMP[6].z, TEMP[0].yyyy, CONST[0][1].yyyy, CONST[0][1].xxxx\n"
@@ -207,6 +204,10 @@ static const char csComp[] =
     "SHL TEMP[6].w, TEMP[6].wwww, IMM[3].xxxx\n"
     "USHR TEMP[7].x, TEMP[7].xxxx, TEMP[6].wwww\n"
     "AND TEMP[6].x, TEMP[7].xxxx, IMM[0].zzzz\n"
+    "ENDIF\n"
+    "AND TEMP[6].y, CONST[0][1].wwww, IMM[2].xxxx\n"
+    "UIF TEMP[6].yyyy\n"
+    "MOV TEMP[6].x, IMM[0].zzzz\n"
     "ENDIF\n"
     /* ea = mul(base, A8) in TEMP[6].x */
     "USEQ TEMP[6].y, TEMP[6].xxxx, IMM[0].zzzz\n"
@@ -459,7 +460,7 @@ static void putCopy(struct VGC *v, struct Stream *s, uint32 d0, uint32 dp, uint3
         put(s, s0);
         put(s, sp);
         put(s, wb);
-        put(s, v->memSize - 8);
+        put(s, v->memSize - 4); /* 1.37: the last word a load may read (was - 8; review 12-13, A L2) */
         put(s, (k8 != k4 || k2 != k1) ? 1 : 0);
         put(s, fill);
         put(s, k8);
@@ -558,9 +559,10 @@ static void putComp16(struct Stream *s, uint32 d0, uint32 dp, uint32 s0, uint32 
 
 static int submit(struct VGC *v, struct Stream *s) {
     uint64 fence = 0;
-#ifdef VGC_MAPPEDBARRIER
-    /* not needed: the buffer is coherent and the fence the board waits for means done
-       (the delayed-GPU gfxtest passes without it); it cost nothing measurable either */
+#ifndef VGC_NO_MAPPEDBARRIER
+    /* 1.37: by default (it was a test option). GL asks for it before the fence when the CPU reads
+       shader writes through a persistent mapping, coherent or not: radeonsi ignores it, other host
+       drivers may not (review 12-13, A L3); it cost nothing measurable */
     put(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
     put(s, BARRIER_MAPPED_BUFFER);
 #endif
@@ -951,27 +953,30 @@ static int comp16SelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
 /* the composite kernel against compRef in the scratch area: 64 pixels, four modes */
 static int compSelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
     uint8 *t = v->mem + v->scratchOff + 8192;
-    uint32 *sp = (uint32 *)t, *dp = (uint32 *)(t + 1024), *mk = (uint32 *)(t + 2048);
-    static const uint32 modes[4] = {5, 4, 6, 2}; /* override+ignore, ignore, mask+ignore, mask */
-    static const uint32 a8s[4] = {127, 255, 102, 204};
+    /* 1.37: also mode 0 (source alpha: what vgc_GpuComposite sends most) and 3 (override with a
+       mask: the override wins), review 12-13, A L4 */
+#define NMODES 6
+    uint32 *sp = (uint32 *)t, *dp = (uint32 *)(t + 1024), *mk = (uint32 *)(t + 1024 + NMODES * 256);
+    static const uint32 modes[NMODES] = {5, 4, 6, 2, 0, 3}; /* override+ignore, ignore, mask+ignore, mask, -, override+mask */
+    static const uint32 a8s[NMODES] = {127, 255, 102, 204, 255, 153};
     for (uint32 i = 0; i < 64; i++) {
         sp[i] = (i * 4u) << 24 | (i * 37u & 255) << 16 | (255 - i * 3) << 8 | (i * 91u & 255);
         ((uint8 *)mk)[i] = (uint8)(i * 13 + 5);
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < NMODES; k++) {
             dp[k * 64 + i] = (i * 7u & 255) << 24 | (i * 11u & 255) << 16 | (i * 5u & 255) << 8 | (200 - i);
         }
     }
     dp[3 * 64 + 9] |= 0xFF000000; /* a destination alpha of 255 */
-    for (int k = 0; k < 4; k++) {
-        putComp(s, v->scratchOff + 8192 + 1024 + k * 256, 256, v->scratchOff + 8192, 256, v->scratchOff + 8192 + 2048, 64, 64,
-                1, modes[k], a8s[k]);
+    for (int k = 0; k < NMODES; k++) {
+        putComp(s, v->scratchOff + 8192 + 1024 + k * 256, 256, v->scratchOff + 8192, 256,
+                v->scratchOff + 8192 + 1024 + NMODES * 256, 64, 64, 1, modes[k], a8s[k]);
     }
     if (!submit(v, s) || v->IVGPU->WaitFence(v->session, v->gpuFence, 2000) != VGPU_OK) {
         return 0;
     }
     v->gpuWaited = v->gpuSubmitted;
     *bad = 0;
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < NMODES; k++) {
         for (uint32 i = 0; i < 64; i++) {
             uint32 d = (i * 7u & 255) << 24 | (i * 11u & 255) << 16 | (i * 5u & 255) << 8 | (200 - i);
             if (k == 3 && i == 9) {
@@ -983,6 +988,52 @@ static int compSelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
         }
     }
     return 1;
+#undef NMODES
+}
+
+/* 1.37: a canary for the board's GPU context for each newly seen screen bitmap (flush.c): the
+   board-start copy test again. A context the host stopped (any command it rejected) stays stopped for the boot,
+   silently: every GPU copy, fill and composite a no-op (review 12-13, C M2). On failure the CPU
+   draws from now on. */
+int vgc_GpuCanary(struct VGC *v) { /* 1: done (right, or GPU 2D now off); 0: did not finish */
+    if (!v->gpuOn || v->gpuLock == NULL) {
+        return 1;
+    }
+    struct ExecIFace *IExec = v->IExec;
+    vgc_GpuWait(v); /* (without gpuLock, as everywhere) */
+    IExec->MutexObtain(v->gpuLock);
+    vgc_GpuWaitBoard(v); /* a copy queued meanwhile may use the scratch area (GPUSCROLL builds) */
+    uint8 *t = v->mem + v->scratchOff;
+    for (uint32 i = 0; i < 1024; i++) {
+        t[i] = (uint8)(i * 13 + 7);
+        t[1024 + i] = 0;
+    }
+    struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
+    putCopy(v, &s, v->scratchOff + 1024 + 3, 260, v->scratchOff + 1, 260, 256, 3, 0xC, 0, 0);
+    int ok = submit(v, &s) && v->IVGPU->WaitFence(v->session, v->gpuFence, 2000) == VGPU_OK;
+    v->gpuWaited = v->gpuSubmitted;
+    uint32 bad = 0;
+    for (uint32 r = 0; ok && r < 3; r++) {
+        for (uint32 i = 0; i < 256; i++) {
+            bad += t[1024 + 3 + r * 260 + i] != t[1 + r * 260 + i];
+        }
+    }
+    /* wrong bytes after a done fence: the context is stopped. A fence not done in 2 s: the host is
+       slow, not proven wrong (and its work may still run): GPU 2D stays on */
+    int wrong = ok && bad;
+    if (wrong) {
+        v->gpuOn = v->compOn = v->comp16On = 0;
+        v->gpuWhy = v->compWhy = VGPU_WHY_TESTWRONG;
+        IExec->DebugPrintF("[vividus.chip] GPU 2D off: the check at a new screen was wrong (%ld bytes; the host stopped "
+                           "the context?)\n", bad);
+    } else if (!ok) {
+        IExec->DebugPrintF("[vividus.chip] the GPU check at a new screen did not finish in 2 s (GPU 2D stays on)\n");
+    }
+    IExec->MutexRelease(v->gpuLock);
+    if (wrong) {
+        vgc_ShareInfo(v);
+    }
+    return ok;
 }
 
 /* At board start, after board memory went into the host-visible region: the kernel, board

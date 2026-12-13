@@ -68,7 +68,9 @@ static char *putNum(char *p, uint32 v) {
 /* One screen size with a ModeInfo per depth (8, 16, 32 bits). Timing: CVT reduced blanking at
    60 Hz; the virtio-gpu has no timing, but graphics.library and the refresh tick use it (1.21:
    the tick follows the host screen's rate instead when the EDID gives it, v->hostMilliHz;
-   the modes stay nominal 60 Hz: the monitor file allows 50-75 Hz and lists its modes at 60) */
+   the modes stay nominal 60 Hz: the monitor file allows 50-75 Hz and lists its modes at 60,
+   and a 144/240 Hz timing would be filtered by graphics.library against it. So WaitTOF follows
+   the host screen while the modes say 60 Hz; README.txt says so, review 12-13, C L3) */
 static void addMode(struct BoardInfo *bi, UWORD w, UWORD h, uint32 slot) {
     struct ExecIFace *IExec = g_IExec;
     if (w == 0 || h == 0 || w > 4096 || h > 4096 || slot > 15 || resolutionExists(bi, w, h)) {
@@ -104,6 +106,9 @@ static void addMode(struct BoardInfo *bi, UWORD w, UWORD h, uint32 slot) {
     const UWORD hTotal = w + 160, vTotal = h + 23;
     int made = 0;
     for (unsigned d = 0; d < sizeof(depths) / sizeof(depths[0]); d++) {
+        if (depths[d].depth == 32 && g_vgc && g_vgc->no32) { /* 1.37: the host cannot show them */
+            continue;
+        }
         struct ModeInfo *mi = IExec->AllocVecTags(sizeof(*mi), AVT_Type, MEMF_SHARED, AVT_ClearWithValue, 0, TAG_DONE);
         if (mi == NULL) {
             continue;
@@ -169,7 +174,10 @@ static void readEdid(struct VGC *v, const struct VGPUDisplay *d) {
             uint32 len = b[2];
             if (b[0] == 0x03 && len >= 20 && o + 3 + 20 <= end) {
                 const uint8 *t = b + 3;
-                uint32 clock = (uint32)(t[0] | (t[1] << 8) | (t[2] << 16)) * 10000; /* Hz */
+                /* Hz. DisplayID stores clock / 10 kHz - 1 (Linux adds 1); QEMU's generator writes it
+                   without the - 1, so this reads QEMU's exactly and a real monitor's 0.0015% low
+                   (no visible effect; review 12-13, A L6) */
+                uint32 clock = (uint32)(t[0] | (t[1] << 8) | (t[2] << 16)) * 10000;
                 uint32 hTot = (uint32)(t[4] | (t[5] << 8)) + 1 + (uint32)(t[6] | (t[7] << 8)) + 1;
                 uint32 vTot = (uint32)(t[12] | (t[13] << 8)) + 1 + (uint32)(t[14] | (t[15] << 8)) + 1;
                 if (clock && hTot && vTot) {
@@ -246,6 +254,12 @@ static BOOL openLibrary(struct VGC *v) {
         IExec->DebugPrintF("[vividus.chip] no session (error %ld): no usable virtio-gpu-gl\n", rc);
         return FALSE;
     }
+    /* 1.37, library 1.29: the session is the board's, not the boot process's that opened it (that
+       one ends: the library would take the session for an ended program's when its contexts run
+       out) */
+    if (lib->lib_Version > 1 || lib->lib_Revision >= 29) {
+        v->IVGPU->SetSessionOwner(v->session, NULL);
+    }
     rc = v->IVGPU->CreateContext(v->session, "vividus.chip", &v->ctx);
     if (rc != VGPU_OK) {
         IExec->DebugPrintF("[vividus.chip] no 3D context (error %ld)\n", rc);
@@ -257,6 +271,46 @@ static BOOL openLibrary(struct VGC *v) {
 /* Board memory in the device's host-visible memory: the whole region up to BOARD_SHARED_MAX,
    halved until it maps. The buffer lives as long as the board (the library refuses to drop a
    blob that backs resources, and removes it last after a warm reboot). */
+/* 1.37: the time of reading 1 MB of m against 1 MB of RAM, times 10 (0: not measured). Three
+   rounds, each read once first (it brings both in on the host) and then timed under Forbid;
+   the fastest of each counts (a task switch or a host hiccup in one round must not move
+   board memory to RAM). */
+static uint32 sumWords(const uint32 *p, uint32 n) {
+    uint32 a = 0;
+    for (uint32 i = 0; i < n; i += 8) {
+        a += p[i] ^ p[i + 1] ^ p[i + 2] ^ p[i + 3] ^ p[i + 4] ^ p[i + 5] ^ p[i + 6] ^ p[i + 7];
+    }
+    return a;
+}
+static uint32 readRatio10(struct VGC *v, const uint8 *m) {
+    struct ExecIFace *IExec = v->IExec;
+    const uint32 n = (1024 * 1024) / 4;
+    uint32 *ram = IExec->AllocVecTags(1024 * 1024, AVT_Type, MEMF_SHARED, AVT_ClearWithValue, 0, TAG_DONE);
+    if (ram == NULL) {
+        return 0;
+    }
+    volatile uint32 sink = 0;
+    uint32 tr = ~0u, tm = ~0u;
+    for (int round = 0; round < 3; round++) {
+        sink += sumWords(ram, n) + sumWords((const uint32 *)m, n);
+        IExec->Forbid(); /* (no task switch; interrupts the minimum of three absorbs) */
+        uint32 t0 = vgc_Tb();
+        sink += sumWords(ram, n);
+        uint32 t1 = vgc_Tb();
+        sink += sumWords((const uint32 *)m, n);
+        uint32 t2 = vgc_Tb();
+        IExec->Permit();
+        tr = t1 - t0 < tr ? t1 - t0 : tr;
+        tm = t2 - t1 < tm ? t2 - t1 : tm;
+        if (tr && (uint64)tm > (uint64)tr * 10) {
+            break; /* clearly slow: no more slow rounds at boot */
+        }
+    }
+    (void)sink;
+    IExec->FreeVec(ram);
+    return tr ? (uint32)((uint64)tm * 10 / tr) : 0;
+}
+
 static BOOL sharedMemory(struct VGC *v) {
     struct ExecIFace *IExec = v->IExec;
     struct Library *lib = v->vgpuBase;
@@ -289,6 +343,21 @@ static BOOL sharedMemory(struct VGC *v) {
         uint32 *w = (uint32 *)m;
         for (uint32 i = 0; i < size / 4; i += 8) { /* the host does not clear it */
             w[i] = w[i + 1] = w[i + 2] = w[i + 3] = w[i + 4] = w[i + 5] = w[i + 6] = w[i + 7] = 0;
+        }
+        /* 1.37: how fast the guest CPU reads it. The host driver chooses where the buffer lives
+           (write-combined on Mesa's AMD drivers, unknown on others): uncached, every CPU read of
+           board memory (drawing, compositing, ReadPixelArray) would be far slower than RAM. "RAM
+           speed" was measured on one host only (review 12-13, C M1). More than four times RAM's
+           time: board memory in RAM instead. */
+        uint32 slow = readRatio10(v, m);
+        IExec->DebugPrintF("[vividus.chip] host-visible memory reads in %ld.%ld times RAM's time\n", slow / 10, slow % 10);
+        if (slow > 40) {
+            IExec->DebugPrintF("[vividus.chip] host-visible memory reads %ld.%ld times slower than RAM: board memory in RAM\n",
+                               slow / 10, slow % 10);
+            v->IVGPU->UnmapBlob(v->session, h);
+            v->IVGPU->DestroyResource(v->session, h);
+            v->boardWhy = VGPU_WHY_SLOWHOSTMEM;
+            return FALSE;
         }
         v->mem = m;
         v->memSize = size;
@@ -344,6 +413,22 @@ void vgc_ShareInfo(struct VGC *v) {
 
 /* 1.17: a board start that failed gives back what it had (it kept the library's session,
    holding the device, and its memory) */
+/* 1.37: can the host sample X8R8G8B8 textures (the 32-bit scanout's format)? Bit 4 of the
+   capset's sampler format mask (little-endian words after max_version). Unknown: yes, as before. */
+static int hostHas32(struct VGC *v) {
+#ifdef VGC_TEST_NO32
+    v->IExec->DebugPrintF("[vividus.chip] TEST BUILD no32\n"); /* make_lha.sh refuses this build */
+    return 0; /* test builds: this path on a host that has the format */
+#endif
+    uint8 caps[64];
+    uint32 got = 0;
+    if ((v->IVGPU->GetCaps(v->session, 2, 2, caps, sizeof(caps), &got) != VGPU_OK || got < 8) &&
+        (v->IVGPU->GetCaps(v->session, 1, 1, caps, sizeof(caps), &got) != VGPU_OK || got < 8)) {
+        return 1;
+    }
+    return (__builtin_bswap32(*(uint32 *)(caps + 4)) >> 4) & 1;
+}
+
 static BOOL initFailed(struct VGC *v) {
     struct ExecIFace *IExec = v->IExec;
     if (v->IVGPU) {
@@ -482,6 +567,18 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
     bi->CardFlags = 0;
     bi->RGBFormat = RGBFB_A8R8G8B8;
     bi->Depth = 32;
+    v->no32 = !hostHas32(v);
+    if (v->no32) {
+        /* 1.37: a 32-bit screen is an X8R8G8B8 texture on the host, which GL ES hosts (macOS
+           through ANGLE, any gl=es) cannot make: the Workbench stayed black (review 12-13,
+           C H1). Such hosts get 8- and 16-bit screens only. */
+        IExec->DebugPrintF("[vividus.chip] the host cannot show 32-bit screens (no X8R8G8B8 texture: a GL ES host?): "
+                           "8- and 16-bit screens only\n");
+        bi->RGBFormats &= ~RGBFF_A8R8G8B8;
+        bi->SoftSpriteFlags &= ~RGBFF_A8R8G8B8;
+        bi->RGBFormat = RGBFB_R5G6B5PC;
+        bi->Depth = 16;
+    }
     bi->Mask = 0xFFFFFFFF;
     bi->Border = 0;
     for (int m = 0; m < MAXMODES; m++) {
@@ -489,7 +586,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
         bi->PixelClockCount[m] = 0;
     }
     const int classes[] = {MC_CHUNKY, MC_HICOLOR, MC_TRUEALPHA};
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < (v->no32 ? 2 : 3); c++) { /* 1.37: no 32-bit class on a host without it */
         bi->MaxHorValue[classes[c]] = bi->MaxVerValue[classes[c]] = 4096;
         bi->MaxHorResolution[classes[c]] = bi->MaxVerResolution[classes[c]] = 4096;
         bi->PixelClockCount[classes[c]] = 1;

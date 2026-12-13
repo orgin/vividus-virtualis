@@ -146,6 +146,16 @@ that starts the device gets the defaults; the next process's `OpenSession` reads
 present helper's start no longer holds the library's lock, and its Layer_Info lock is attempted
 under IBase (no window between the screen check and the lock).
 
+**Checks on the host's work (1.29):** the GPU present is checked on the first frame for each board
+blob and session (a small texture of known bytes presented and compared; wrong: GPU presents off
+for the boot, `VGPU_WHY_TESTWRONG` in `GetFeatures`; not finished in 2 s: checked again at the next
+session). `SetSessionOwner` (new): `OpenSession` makes the caller's process the owner; when the
+host's 64 contexts run out, `CreateContext` closes the sessions whose owner process has ended (a
+program that crashed or quit without `CloseSession`). Never closed: sessions marked as a library's
+(`SetSessionOwner(s, NULL)`: vividus.chip's and mesa.library's), the display driver's, sessions used
+from another task than their owner, and plain tasks' (no process id). Left open: a crashed GL
+program's contexts inside mesa.library's shared session stay until reboot.
+
 ## Tests (vividustest)
 
 `vividustest` needs only vividus.library (no mesa.library): it writes its own virgl command

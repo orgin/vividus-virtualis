@@ -29,11 +29,11 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 36
+#define VGC_REVISION 37
 #define VGC_DATE "13.12.2026"
 #define VGC_STR_(x) #x
 #define VGC_STR(x) VGC_STR_(x)
-/* "1.36 (13.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
+/* "1.37 (13.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
 #define VGC_VERSTRING VGC_STR(VGC_VERSION) "." VGC_STR(VGC_REVISION) " (" VGC_DATE ")"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -142,6 +142,11 @@ struct VGC {
     volatile uint32 vblankPhase;
     volatile uint32 vblankCount;
     struct Task *vblankTask;     /* 1.36: makes vblanks while the flush task waits for the host */
+    /* 1.37: the screens (bitmap, size, format) the GPU checks last ran for: each newly seen one
+       is checked; flips between two or three bitmaps, panning and drags are not */
+    uint32 canarySeen[3][4], canaryNext, canaryTries;
+    uint32 clutSeen[3][3], clutNext, clutTries;
+    int no32;                    /* 1.37: the host cannot show 32-bit screens (no X8R8G8B8 texture) */
     volatile uint32 vblankRescues; /* 1.36: vblanks it made */
     uint64 lastVblankUs;
     int irqEnabled;
@@ -251,14 +256,15 @@ extern uint32 g_calls[24];
 #endif
 
 /* -DVGC_OPSTATS (host 2D plan, phase 0): every 2D function's calls by size and their time */
-#ifdef VGC_OPSTATS
-enum { OPS_FILL, OPS_INVERT, OPS_BLIT, OPS_BLITNM, OPS_TEMPLATE, OPS_PATTERN, OPS_LINE, OPS_P2C, OPS_P2D, OPS_COMP,
-       OPS_KINDS };
+/* the time base's low word (1.37: also for the board-memory read check, init.c) */
 static inline uint32 vgc_Tb(void) {
     uint32 t;
     __asm__ volatile("mftb %0" : "=r"(t));
     return t;
 }
+#ifdef VGC_OPSTATS
+enum { OPS_FILL, OPS_INVERT, OPS_BLIT, OPS_BLITNM, OPS_TEMPLATE, OPS_PATTERN, OPS_LINE, OPS_P2C, OPS_P2D, OPS_COMP,
+       OPS_KINDS };
 void vgc_OpStat(int kind, uint32 bytes, uint32 tb0);
 void vgc_OpStatsTick(void);
 #endif
@@ -273,7 +279,8 @@ int vgc_ComposeScanFailed(void);
 void vgc_GpuInit(struct VGC *v);
 /* clut.c (1.31): 8-bit screens converted on the host GPU */
 void vgc_ClutInit(struct VGC *v);
-BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 bpr, uint32 *scan, uint32 *idx, uint32 *set);
+BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint8 *base, uint32 w, uint32 h, uint32 bpr, uint32 *scan, uint32 *idx,
+                     uint32 *set);
 void vgc_ClutForget(struct VGC *v, uint32 idx, uint32 set);
 int32 vgc_ClutUpdate(struct VGC *v, const struct VGPUBox *box);
 /* host2d.c: 2D by the host CPU through Celeritas's accelerator device; FALSE: not done */
@@ -292,6 +299,7 @@ BOOL vgc_H2DComposite(uint8 *dst, uint32 dp, const uint8 *src, uint32 sp, const 
                       uint32 h, uint32 mode, uint32 a8);
 void vgc_ShareInfo(struct VGC *v);
 void vgc_GpuWait(struct VGC *v);
+int vgc_GpuCanary(struct VGC *v);
 void vgc_GpuWaitBoard(struct VGC *v);
 BOOL vgc_GpuCopy(struct VGC *v, const uint8 *src, uint32 sp, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 op);
 BOOL vgc_GpuFill(struct VGC *v, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint32 bpp, uint32 color, uint32 op);

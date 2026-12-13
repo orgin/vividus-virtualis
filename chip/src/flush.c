@@ -236,13 +236,37 @@ static void clutToShadow(struct VGC *v, const uint8 *origin, uint32 bpr, uint32 
 
 /* A new scanout for the screen bitmap at src (w x h, format, bpr). The new one is shown
    before the old one goes. */
-static BOOL buildScanout(struct VGC *v, uint8 *src, uint32 w, uint32 h, uint32 format, uint32 bpr) {
+static BOOL buildScanout(struct VGC *v, uint8 *src, uint8 *base, uint32 w, uint32 h, uint32 format, uint32 bpr) {
     struct ExecIFace *IExec = v->IExec;
+    /* 1.37: the board's GPU context still draws (else the CPU from now on), checked for each newly
+       seen screen bitmap (its base: panning and screen drags move src within it): not at every
+       rebuild (flips between the last few rebuild too). After two checks in a row that did not
+       finish, the bitmap counts as seen. */
+    {
+        uint32 key[4] = {(uint32)base, w, h, format};
+        int seen = 0;
+        for (int i = 0; i < 3 && !seen; i++) {
+            seen = v->canarySeen[i][0] == key[0] && v->canarySeen[i][1] == key[1] && v->canarySeen[i][2] == key[2] &&
+                   v->canarySeen[i][3] == key[3];
+        }
+        if (!seen) {
+            /* (canaryTries: checks in a row that did not finish, whatever the bitmap: flips
+               between two bitmaps on a host whose fences take over 2 s stall only twice) */
+            int done = vgc_GpuCanary(v);
+            v->canaryTries = done ? 0 : v->canaryTries + 1;
+            if (done || v->canaryTries >= 2) {
+                for (int i = 0; i < 4; i++) {
+                    v->canarySeen[v->canaryNext][i] = key[i];
+                }
+                v->canaryNext = (v->canaryNext + 1) % 3;
+            }
+        }
+    }
     if (format == RGBFB_CLUT && v->clutOn && !v->clutCpu) {
         /* 1.31: drawn on the host from the screen's bytes (clut.c); else the CPU's shadow below
            (1.34: also when ENV:Vividus/GpuClut is 0) */
         uint32 sc = 0, idx = 0, set = 0;
-        if (vgc_ClutScanout(v, src, w, h, bpr, &sc, &idx, &set)) {
+        if (vgc_ClutScanout(v, src, base, w, h, bpr, &sc, &idx, &set)) {
             struct VGPUBox box = {0, 0, 0, w, h, 1};
             if (v->IVGPU->SetScanout(v->session, 0, sc, &box) == VGPU_OK) {
                 v->IVGPU->FlushResource(v->session, sc, &box);
@@ -416,7 +440,7 @@ static BOOL scanoutReady(struct VGC *v) {
         IExec->DebugPrintF("[vgcdisp] rebuild: res %ld src %p/%p w %ld/%ld h %ld/%ld fmt %ld/%ld bpr %ld/%ld\n", v->scanRes,
                            v->scanSrc, src, v->scanW, w, v->scanH, h, v->scanFormat, fmt, v->scanBpr, bpr);
 #endif
-        if (!buildScanout(v, src, w, h, fmt, bpr)) {
+        if (!buildScanout(v, src, pan, w, h, fmt, bpr)) {
             return FALSE;
         }
         v->scanRebuild = 0;
