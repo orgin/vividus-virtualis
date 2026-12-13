@@ -33,34 +33,13 @@
  * the same: the chip starts before ENV: can be read, and the setting can change later.
  */
 #include "vgc.h"
+#include <private/virgl_stream.h> /* 1.39: the virgl command stream, shared with the library */
 #include <proto/exec.h>
 
-#define CCMD_CREATE_OBJECT 1
-#define CCMD_BIND_OBJECT 2
-#define CCMD_DESTROY_OBJECT 3
-#define CCMD_SET_VIEWPORT_STATE 4
-#define CCMD_SET_FRAMEBUFFER_STATE 5
-#define CCMD_SET_VERTEX_BUFFERS 6
-#define CCMD_DRAW_VBO 8
-#define CCMD_RESOURCE_INLINE_WRITE 9
-#define CCMD_SET_SAMPLER_VIEWS 10
-#define CCMD_BIND_SAMPLER_STATES 18
-#define CCMD_BIND_SHADER 31
-#define OBJ_BLEND 1
-#define OBJ_RASTERIZER 2
-#define OBJ_DSA 3
-#define OBJ_SHADER 4
-#define OBJ_VE 5
-#define OBJ_SAMPLER_VIEW 6
-#define OBJ_SAMPLER_STATE 7
-#define OBJ_SURFACE 8
-#define SHADER_VERTEX 0
-#define SHADER_FRAGMENT 1
 #define PIPE_BUFFER 0
 #define PRIM_TRIANGLES 4
 #define FMT_R32G32B32A32_FLOAT 31
 #define BIND_VERTEX_BUFFER (1 << 4)
-#define VCMD(cmd, obj, len) (((uint32)(len) << 16) | ((uint32)(obj) << 8) | (uint32)(cmd))
 
 /* object handles in the clut context: fixed state, and per screen a surface (the scanout) and a
    sampler view (its index texture) in one of two sets (a new screen's set is made before the
@@ -114,17 +93,6 @@ static const char fsClut[] = "FRAG\n"
                              "TXF OUT[0], TEMP[0], SAMP[1], 2D\n"
                              "END\n";
 
-struct Stream {
-    uint32 *w;
-    uint32 n, max;
-};
-static void put(struct Stream *s, uint32 v) {
-    if (s->n < s->max) {
-        s->w[s->n] = __builtin_bswap32(v); /* little-endian words */
-    }
-    s->n++;
-}
-
 /* n (< 2^24) as a float's bits, and n / 2 (no floating point in the driver) */
 static uint32 fU(uint32 n) {
     if (n == 0) {
@@ -136,129 +104,113 @@ static uint32 fU(uint32 n) {
 }
 static uint32 fHalf(uint32 n) { return n ? fU(n) - (1u << 23) : 0; }
 
-static void putShader(struct Stream *s, uint32 handle, uint32 type, const char *text, uint32 len) {
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SHADER, 5 + (len + 3) / 4));
-    put(s, handle);
-    put(s, type);
-    put(s, len);
-    put(s, 1024); /* token budget */
-    put(s, 0);    /* no stream output */
-    for (uint32 i = 0; i < len; i += 4) {
-        uint32 v = 0;
-        for (uint32 b = 0; b < 4 && i + b < len; b++) {
-            v |= (uint32)(uint8)text[i + b] << (8 * b);
-        }
-        put(s, v);
-    }
-}
-
 /* the fixed objects: shaders, blending off, depth/stencil off, rasterizer, two vec4 vertex
    attributes, nearest sampling clamped to the edge, the palette textures' views */
-static void putState(struct VGC *v, struct Stream *s) {
-    putShader(s, H_VS, SHADER_VERTEX, vsPass, sizeof(vsPass)); /* with the NUL */
-    putShader(s, H_FS, SHADER_FRAGMENT, fsClut, sizeof(fsClut));
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_BLEND, 11));
-    put(s, H_BLEND);
-    put(s, 0);
-    put(s, 0);
+static void putState(struct VGC *v, struct VStream *s) {
+    vsShader(s, H_VS, SHADER_VERTEX, vsPass, sizeof(vsPass), 1024); /* with the NUL */
+    vsShader(s, H_FS, SHADER_FRAGMENT, fsClut, sizeof(fsClut), 1024);
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_BLEND, 11));
+    vsPut(s, H_BLEND);
+    vsPut(s, 0);
+    vsPut(s, 0);
     for (int i = 0; i < 8; i++) {
-        put(s, 0xFu << 27); /* colour mask: all channels */
+        vsPut(s, 0xFu << 27); /* colour mask: all channels */
     }
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_DSA, 5));
-    put(s, H_DSA);
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_DSA, 5));
+    vsPut(s, H_DSA);
     for (int i = 0; i < 4; i++) {
-        put(s, 0);
+        vsPut(s, 0);
     }
     for (int sc = 0; sc < 2; sc++) { /* 1.38: H_RAST_SC also cuts to the scissor (bit 14) */
-        put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_RASTERIZER, 9));
-        put(s, sc ? H_RAST_SC : H_RAST);
-        put(s, (1u << 1) | (1u << 29) | (sc ? 1u << 14 : 0)); /* depth clip, half-pixel centres; no culling */
-        put(s, F_ONE);                                      /* point size */
-        put(s, 0);
-        put(s, 0);
-        put(s, F_ONE); /* line width */
-        put(s, 0);
-        put(s, 0);
-        put(s, 0);
+        vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_RASTERIZER, 9));
+        vsPut(s, sc ? H_RAST_SC : H_RAST);
+        vsPut(s, (1u << 1) | (1u << 29) | (sc ? 1u << 14 : 0)); /* depth clip, half-pixel centres; no culling */
+        vsPut(s, F_ONE);                                      /* point size */
+        vsPut(s, 0);
+        vsPut(s, 0);
+        vsPut(s, F_ONE); /* line width */
+        vsPut(s, 0);
+        vsPut(s, 0);
+        vsPut(s, 0);
     }
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_VE, 9));
-    put(s, H_VE);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, FMT_R32G32B32A32_FLOAT);
-    put(s, 16);
-    put(s, 0);
-    put(s, 0);
-    put(s, FMT_R32G32B32A32_FLOAT);
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_STATE, 9));
-    put(s, H_SAMP);
-    put(s, 2 | (2 << 3) | (2 << 6) | (2 << 11)); /* clamp to edge, nearest, no mipmaps */
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_VE, 9));
+    vsPut(s, H_VE);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, FMT_R32G32B32A32_FLOAT);
+    vsPut(s, 16);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, FMT_R32G32B32A32_FLOAT);
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_STATE, 9));
+    vsPut(s, H_SAMP);
+    vsPut(s, 2 | (2 << 3) | (2 << 6) | (2 << 11)); /* clamp to edge, nearest, no mipmaps */
     for (int i = 0; i < 7; i++) {
-        put(s, 0);
+        vsPut(s, 0);
     }
     for (uint32 i = 0; i < CLUT_PALS; i++) {
-        put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
-        put(s, H_PALVIEW(i));
-        put(s, v->clutPal[i]);
-        put(s, VIRGL_FORMAT_B8G8R8X8_UNORM | (PIPE_TEXTURE_2D << 24));
-        put(s, 0);
-        put(s, 0);
-        put(s, 0 | (1 << 3) | (2 << 6) | (3 << 9)); /* swizzle r g b a */
+        vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
+        vsPut(s, H_PALVIEW(i));
+        vsPut(s, v->clutPal[i]);
+        vsPut(s, VIRGL_FORMAT_B8G8R8X8_UNORM | (PIPE_TEXTURE_2D << 24));
+        vsPut(s, 0);
+        vsPut(s, 0);
+        vsPut(s, 0 | (1 << 3) | (2 << 6) | (3 << 9)); /* swizzle r g b a */
     }
 }
 
 /* a screen's surface (scanout) and index view in object set set */
-static void putSet(struct Stream *s, uint32 set, uint32 scan, uint32 idx) {
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SURFACE, 5));
-    put(s, H_SURF(set));
-    put(s, scan);
-    put(s, VIRGL_FORMAT_B8G8R8X8_UNORM);
-    put(s, 0);
-    put(s, 0);
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
-    put(s, H_VIEW(set));
-    put(s, idx);
-    put(s, VIRGL_FORMAT_R8_UNORM | (PIPE_TEXTURE_2D << 24));
-    put(s, 0);
-    put(s, 0);
-    put(s, 0 | (1 << 3) | (2 << 6) | (3 << 9));
+static void putSet(struct VStream *s, uint32 set, uint32 scan, uint32 idx) {
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SURFACE, 5));
+    vsPut(s, H_SURF(set));
+    vsPut(s, scan);
+    vsPut(s, VIRGL_FORMAT_B8G8R8X8_UNORM);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
+    vsPut(s, H_VIEW(set));
+    vsPut(s, idx);
+    vsPut(s, VIRGL_FORMAT_R8_UNORM | (PIPE_TEXTURE_2D << 24));
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0 | (1 << 3) | (2 << 6) | (3 << 9));
 }
 
-static void putUnset(struct Stream *s, uint32 set) {
-    put(s, VCMD(CCMD_DESTROY_OBJECT, OBJ_SURFACE, 1)); /* length 1 (2 puts the context in error) */
-    put(s, H_SURF(set));
-    put(s, VCMD(CCMD_DESTROY_OBJECT, OBJ_SAMPLER_VIEW, 1));
-    put(s, H_VIEW(set));
+static void putUnset(struct VStream *s, uint32 set) {
+    vsPut(s, VCMD(CCMD_DESTROY_OBJECT, OBJ_SURFACE, 1)); /* length 1 (2 puts the context in error) */
+    vsPut(s, H_SURF(set));
+    vsPut(s, VCMD(CCMD_DESTROY_OBJECT, OBJ_SAMPLER_VIEW, 1));
+    vsPut(s, H_VIEW(set));
 }
 
 /* the vertex buffer's six vertices for a w x h target (1.33: own function, sent only when
    they change) */
-static void putVertices(struct VGC *v, struct Stream *s, uint32 w, uint32 h) {
+static void putVertices(struct VGC *v, struct VStream *s, uint32 w, uint32 h) {
     uint32 t0 = v->clutFlip ? fU(h) : 0, t1 = v->clutFlip ? 0 : fU(h), fw = fU(w);
     const uint32 vx[6][4] = {{F_MONE, F_ONE, 0, t0}, {F_ONE, F_ONE, fw, t0},   {F_MONE, F_MONE, 0, t1},
                              {F_MONE, F_MONE, 0, t1}, {F_ONE, F_ONE, fw, t0}, {F_ONE, F_MONE, fw, t1}};
-    put(s, VCMD(CCMD_RESOURCE_INLINE_WRITE, 0, 11 + VB_BYTES / 4));
-    put(s, v->clutVb);
-    put(s, 0); /* level */
-    put(s, 0); /* usage */
-    put(s, 0); /* stride */
-    put(s, 0); /* layer stride */
-    put(s, 0); /* x */
-    put(s, 0);
-    put(s, 0);
-    put(s, VB_BYTES); /* w */
-    put(s, 1);
-    put(s, 1);
+    vsPut(s, VCMD(CCMD_RESOURCE_INLINE_WRITE, 0, 11 + VB_BYTES / 4));
+    vsPut(s, v->clutVb);
+    vsPut(s, 0); /* level */
+    vsPut(s, 0); /* usage */
+    vsPut(s, 0); /* stride */
+    vsPut(s, 0); /* layer stride */
+    vsPut(s, 0); /* x */
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, VB_BYTES); /* w */
+    vsPut(s, 1);
+    vsPut(s, 1);
     for (int i = 0; i < 6; i++) {
-        put(s, vx[i][0]);
-        put(s, vx[i][1]);
-        put(s, 0);
-        put(s, F_ONE);
-        put(s, vx[i][2]);
-        put(s, vx[i][3]);
-        put(s, 0);
-        put(s, F_ONE);
+        vsPut(s, vx[i][0]);
+        vsPut(s, vx[i][1]);
+        vsPut(s, 0);
+        vsPut(s, F_ONE);
+        vsPut(s, vx[i][2]);
+        vsPut(s, vx[i][3]);
+        vsPut(s, 0);
+        vsPut(s, F_ONE);
     }
     v->clutVbW = w;
     v->clutVbH = h;
@@ -270,74 +222,74 @@ static void putVertices(struct VGC *v, struct Stream *s, uint32 w, uint32 h) {
    coordinates are pixels, so each fragment gets its own texel's centre. flip: rows the other
    way round (a host whose rows came out upside down in the self-test). */
 /* box (1.38): draw only that part of the screen (the rest of the scanout stays); NULL: all of it */
-static void putDraw(struct VGC *v, struct Stream *s, uint32 set, uint32 w, uint32 h, const struct VGPUBox *box) {
-    put(s, VCMD(CCMD_SET_FRAMEBUFFER_STATE, 0, 3));
-    put(s, 1);
-    put(s, 0);
-    put(s, H_SURF(set));
-    put(s, VCMD(CCMD_BIND_OBJECT, OBJ_BLEND, 1));
-    put(s, H_BLEND);
-    put(s, VCMD(CCMD_BIND_OBJECT, OBJ_DSA, 1));
-    put(s, H_DSA);
-    put(s, VCMD(CCMD_BIND_OBJECT, OBJ_RASTERIZER, 1));
-    put(s, box ? H_RAST_SC : H_RAST);
+static void putDraw(struct VGC *v, struct VStream *s, uint32 set, uint32 w, uint32 h, const struct VGPUBox *box) {
+    vsPut(s, VCMD(CCMD_SET_FRAMEBUFFER_STATE, 0, 3));
+    vsPut(s, 1);
+    vsPut(s, 0);
+    vsPut(s, H_SURF(set));
+    vsPut(s, VCMD(CCMD_BIND_OBJECT, OBJ_BLEND, 1));
+    vsPut(s, H_BLEND);
+    vsPut(s, VCMD(CCMD_BIND_OBJECT, OBJ_DSA, 1));
+    vsPut(s, H_DSA);
+    vsPut(s, VCMD(CCMD_BIND_OBJECT, OBJ_RASTERIZER, 1));
+    vsPut(s, box ? H_RAST_SC : H_RAST);
     if (box) { /* framebuffer rows run as the screen's (the canary's readback relies on it too) */
-        put(s, VCMD(15 /* SET_SCISSOR_STATE */, 0, 3));
-        put(s, 0);
-        put(s, box->x | box->y << 16);
-        put(s, (box->x + box->w) | (box->y + box->h) << 16);
+        vsPut(s, VCMD(15 /* SET_SCISSOR_STATE */, 0, 3));
+        vsPut(s, 0);
+        vsPut(s, box->x | box->y << 16);
+        vsPut(s, (box->x + box->w) | (box->y + box->h) << 16);
     }
-    put(s, VCMD(CCMD_BIND_OBJECT, OBJ_VE, 1));
-    put(s, H_VE);
-    put(s, VCMD(CCMD_BIND_SHADER, 0, 2));
-    put(s, H_VS);
-    put(s, SHADER_VERTEX);
-    put(s, VCMD(CCMD_BIND_SHADER, 0, 2));
-    put(s, H_FS);
-    put(s, SHADER_FRAGMENT);
-    put(s, VCMD(CCMD_SET_VIEWPORT_STATE, 0, 7));
-    put(s, 0);
-    put(s, fHalf(w));
-    put(s, fHalf(h) | 0x80000000u);
-    put(s, F_HALF);
-    put(s, fHalf(w));
-    put(s, fHalf(h));
-    put(s, F_HALF);
-    put(s, VCMD(CCMD_SET_SAMPLER_VIEWS, 0, 4));
-    put(s, SHADER_FRAGMENT);
-    put(s, 0);
-    put(s, H_VIEW(set));
-    put(s, H_PALVIEW(v->clutPalCur));
-    put(s, VCMD(CCMD_BIND_SAMPLER_STATES, 0, 4));
-    put(s, SHADER_FRAGMENT);
-    put(s, 0);
-    put(s, H_SAMP);
-    put(s, H_SAMP);
+    vsPut(s, VCMD(CCMD_BIND_OBJECT, OBJ_VE, 1));
+    vsPut(s, H_VE);
+    vsPut(s, VCMD(CCMD_BIND_SHADER, 0, 2));
+    vsPut(s, H_VS);
+    vsPut(s, SHADER_VERTEX);
+    vsPut(s, VCMD(CCMD_BIND_SHADER, 0, 2));
+    vsPut(s, H_FS);
+    vsPut(s, SHADER_FRAGMENT);
+    vsPut(s, VCMD(CCMD_SET_VIEWPORT_STATE, 0, 7));
+    vsPut(s, 0);
+    vsPut(s, fHalf(w));
+    vsPut(s, fHalf(h) | 0x80000000u);
+    vsPut(s, F_HALF);
+    vsPut(s, fHalf(w));
+    vsPut(s, fHalf(h));
+    vsPut(s, F_HALF);
+    vsPut(s, VCMD(CCMD_SET_SAMPLER_VIEWS, 0, 4));
+    vsPut(s, SHADER_FRAGMENT);
+    vsPut(s, 0);
+    vsPut(s, H_VIEW(set));
+    vsPut(s, H_PALVIEW(v->clutPalCur));
+    vsPut(s, VCMD(CCMD_BIND_SAMPLER_STATES, 0, 4));
+    vsPut(s, SHADER_FRAGMENT);
+    vsPut(s, 0);
+    vsPut(s, H_SAMP);
+    vsPut(s, H_SAMP);
     /* two triangles over the target: top left, top right, bottom left; bottom left, top right,
        bottom right. 1.33: written only when they change (submit forgets them if it fails). */
     if (v->clutVbW != w || v->clutVbH != h || v->clutVbFlip != v->clutFlip) {
         putVertices(v, s, w, h);
     }
-    put(s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
-    put(s, 32);
-    put(s, 0);
-    put(s, v->clutVb);
-    put(s, VCMD(CCMD_DRAW_VBO, 0, 12));
-    put(s, 0); /* start */
-    put(s, 6); /* count */
-    put(s, PRIM_TRIANGLES);
-    put(s, 0); /* not indexed */
-    put(s, 1); /* instances */
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, 5); /* max index */
-    put(s, 0);
+    vsPut(s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
+    vsPut(s, 32);
+    vsPut(s, 0);
+    vsPut(s, v->clutVb);
+    vsPut(s, VCMD(CCMD_DRAW_VBO, 0, 12));
+    vsPut(s, 0); /* start */
+    vsPut(s, 6); /* count */
+    vsPut(s, PRIM_TRIANGLES);
+    vsPut(s, 0); /* not indexed */
+    vsPut(s, 1); /* instances */
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 5); /* max index */
+    vsPut(s, 0);
 }
 
-static int submit(struct VGC *v, struct Stream *s, uint64 *fence) {
+static int submit(struct VGC *v, struct VStream *s, uint64 *fence) {
     uint64 f = 0;
     if (s->n > s->max || v->IVGPU->Submit(v->session, v->clutCtx, s->w, s->n, NULL, 0, &f) != VGPU_OK) {
         v->clutVbW = 0; /* the vertices it may have carried: send them again */
@@ -508,7 +460,7 @@ void vgc_ClutInit(struct VGC *v) {
         }
     }
     ok = ok && v->IVGPU->TransferToHost(v->session, v->clutCtx, tIdxRes, &part, 0, TBPR, 0, 2 * TBPR + 5) == VGPU_OK;
-    struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
+    struct VStream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
     putState(v, &s);
     putSet(&s, 2, tRt, tIdxRes);
     putDraw(v, &s, 2, TW, TH, NULL);
@@ -648,21 +600,21 @@ static int clutCanary(struct VGC *v, uint32 sc, const uint8 *src, const uint8 *s
     for (uint32 i = 0; i < n; i++) {
         want[i] = pal[snap[i]] & 0xFFFFFF00u; /* B, G, R; X as it comes */
     }
-    struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
-    put(&s, VCMD(17 /* RESOURCE_COPY_REGION */, 0, 13));
-    put(&s, cr);
-    put(&s, 0);
-    put(&s, 0);
-    put(&s, 0);
-    put(&s, 0);
-    put(&s, sc);
-    put(&s, 0);
-    put(&s, 0);
-    put(&s, 0);
-    put(&s, 0);
-    put(&s, n);
-    put(&s, 1);
-    put(&s, 1);
+    struct VStream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
+    vsPut(&s, VCMD(17 /* RESOURCE_COPY_REGION */, 0, 13));
+    vsPut(&s, cr);
+    vsPut(&s, 0);
+    vsPut(&s, 0);
+    vsPut(&s, 0);
+    vsPut(&s, 0);
+    vsPut(&s, sc);
+    vsPut(&s, 0);
+    vsPut(&s, 0);
+    vsPut(&s, 0);
+    vsPut(&s, 0);
+    vsPut(&s, n);
+    vsPut(&s, 1);
+    vsPut(&s, 1);
     uint64 fence = 0;
     struct VGPUBox box = {0, 0, 0, n, 1, 1};
     int ok = px != NULL;
@@ -718,7 +670,7 @@ BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint8 *base, uint32 w, uint32 h,
     }
     vgc_GpuWait(v); /* the host reads the screen's bytes */
     struct VGPUBox box = {0, 0, 0, w, h, 1};
-    struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
+    struct VStream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
     /* the palette first: the draw names the palette texture it went into (1.33) */
     uint8 snap[4];
     uint32 n = w < 4 ? w : 4;
@@ -770,7 +722,7 @@ BOOL vgc_ClutScanout(struct VGC *v, uint8 *src, uint8 *base, uint32 w, uint32 h,
 /* the objects and index texture of a screen made by vgc_ClutScanout (the scanout is the
    caller's) */
 void vgc_ClutForget(struct VGC *v, uint32 idx, uint32 set) {
-    struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
+    struct VStream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
     putUnset(&s, set);
     submit(v, &s, NULL);
     v->IVGPU->DestroyResource(v->session, idx);
@@ -792,7 +744,7 @@ int32 vgc_ClutUpdate(struct VGC *v, const struct VGPUBox *box) {
                                       box->y * v->scanBpr + box->x);
     }
     if (rc == VGPU_OK) {
-        struct Stream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
+        struct VStream s = {v->clutCmd, 0, CLUT_CMD_WORDS};
         putDraw(v, &s, v->clutSet, v->scanW, v->scanH, drawBox);
         rc = submit(v, &s, NULL) ? VGPU_OK : VGPU_ERR_NOMEM;
         if (rc == VGPU_OK && drawBox == NULL) {

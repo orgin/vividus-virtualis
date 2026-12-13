@@ -1,0 +1,310 @@
+diff --git a/library/src/vgpu.c b/library/src/vgpu.c
+index ac3ade2..113aeee 100644
+--- a/library/src/vgpu.c
++++ b/library/src/vgpu.c
+@@ -366,11 +366,13 @@ struct VGPUBase {
+     int noReadback;  /* ENV:Vividus/Readback=0 (measurements; 1.11): off-screen presents skip the transfer */
+     /* 1.11: GL frames written by the host GPU into bitmaps in blob board memory (gpuPresent) */
+     int noGpuPresent;   /* ENV:Vividus/GpuPresent=0 (1.12: on by default) */
++    int noScreenPresent; /* ENV:Vividus/ScreenPresent=0 (1.18: on by default; see presentOffscreen) */
++    int screenOnly;      /* ENV:Vividus/ScreenPresent=2: measurement only, the window's bitmap goes stale */
+     int syncGpuPresent; /* ENV:Vividus/GpuPresent=2: wait for each GPU present */
+     uint32 pctx;        /* the library's own context for it (0: none yet; in no session) */
+     uint32 pReady;      /* its shaders and sampler state exist */
+     uint32 pBlob;       /* the blob bound as its shader buffer */
+-    uint32 gpuPresents;
++    uint32 gpuPresents, screenPresents;
+     /* 1.9 (experimental): the device's host-visible memory (QEMU hostmem=, virtio shared memory
+        region 1), where MapBlob maps blob resources; blob: RESOURCE_BLOB negotiated */
+     uint8 *hostmem;
+@@ -1285,6 +1287,8 @@ static void readSessionSettings(void) {
+         base->noReadback = readEnvFlag("Vividus/Readback") == 0;
+         int gp = readEnvFlag("Vividus/GpuPresent");
+         base->noGpuPresent = gp == 0; /* on by default (asynchronous where the driver waits) */
++        base->noScreenPresent = readEnvFlag("Vividus/ScreenPresent") == 0;
++        base->screenOnly = readEnvFlag("Vividus/ScreenPresent") == 2;
+         base->syncGpuPresent = gp == 2;
+     }
+ }
+@@ -3522,16 +3526,23 @@ static int gpuPresentReady(struct Res *blob) {
+     return 1;
+ }
+ 
+-/* Writes box (w x h of it) of frame resource fr into the bitmap rows at 'rows' (pitch bpr) in
+-   blob. The fence to wait for before the bitmap is read (0: not done, use the transfer).
+-   Mutex held. */
+-static uint64 gpuPresent(struct Res *blob, struct Res *fr, const uint8 *rows, uint32 bpr,
+-                         const struct VGPUBox *box, uint32 w, uint32 h, uint32 lpf) {
+-    if (!gpuPresentReady(blob)) {
++/* One rectangle of a GPU present: w x h pixels from (x, y) of the frame (box coordinates)
++   into the bitmap rows at 'rows' (pitch bpr). */
++struct PresentPart {
++    const uint8 *rows;
++    uint32 bpr, x, y, w, h;
++};
++#define PRESENT_PARTS 5
++
++/* Writes the parts of frame resource fr into bitmaps in blob, all in one submit (1.18: the
++   window's off-screen bitmap and the screen around the pointer). The fence to wait for before
++   the bitmaps are read (0: not done, use the transfer). Mutex held. */
++static uint64 gpuPresentParts(struct Res *blob, struct Res *fr, const struct PresentPart *pt, int np, uint32 lpf) {
++    if (!gpuPresentReady(blob) || np < 1 || np > PRESENT_PARTS) {
+         return 0;
+     }
+-    uint32 bw[64];
+-    struct Words s = {bw, 0, 64};
++    uint32 bw[16 + 24 * PRESENT_PARTS];
++    struct Words s = {bw, 0, 16 + 24 * PRESENT_PARTS};
+     if (!fr->pview) {
+         LOG(1, "GPU present: frame %lu: target %lu format %lu bind 0x%lx %lux%lu depth %lu array %lu levels %lu "
+                "samples %lu flags 0x%lx\n", fr->id, fr->p.target, fr->p.format, fr->p.bind, fr->p.width, fr->p.height,
+@@ -3549,7 +3560,6 @@ static uint64 gpuPresent(struct Res *blob, struct Res *fr, const uint8 *rows, ui
+         fr->pview = 1;
+     }
+     int b16 = lpf == PIXF_R5G6B5PC;
+-    uint32 words = b16 ? (2 + 2 * w + 3) / 4 : w;
+     pw(&s, PV_CMD(10 /* SET_SAMPLER_VIEWS */, 0, 3));
+     pw(&s, 5);
+     pw(&s, 0);
+@@ -3557,30 +3567,34 @@ static uint64 gpuPresent(struct Res *blob, struct Res *fr, const uint8 *rows, ui
+     pw(&s, PV_CMD(31 /* BIND_SHADER */, 0, 2));
+     pw(&s, b16 ? PV_SHADER16 : PV_SHADER32);
+     pw(&s, 5);
+-    pw(&s, PV_CMD(12 /* SET_CONSTANT_BUFFER */, 0, 2 + 12));
+-    pw(&s, 5);
+-    pw(&s, 0);
+-    pw(&s, (uint32)(rows - (base->hostmem + blob->mapOffset)));
+-    pw(&s, bpr);
+-    pw(&s, w);
+-    pw(&s, h);
+-    pw(&s, box->x);
+-    pw(&s, box->y);
+-    pw(&s, fr->p.height - 1 - box->y);
+-    pw(&s, 0);
+-    pw(&s, 1);
+-    pw(&s, 0);
+-    pw(&s, 0);
+-    pw(&s, (fr->p.flags & 1 /* VIRGL_RESOURCE_Y_0_TOP */) ? ~0u : 0);
+-    pw(&s, PV_CMD(37 /* LAUNCH_GRID */, 0, 8));
+-    pw(&s, 64);
+-    pw(&s, 1);
+-    pw(&s, 1);
+-    pw(&s, (words + 63) / 64);
+-    pw(&s, h);
+-    pw(&s, 1);
+-    pw(&s, 0);
+-    pw(&s, 0);
++    for (int i = 0; i < np; i++) {
++        const struct PresentPart *p = &pt[i];
++        uint32 words = b16 ? (2 + 2 * p->w + 3) / 4 : p->w;
++        pw(&s, PV_CMD(12 /* SET_CONSTANT_BUFFER */, 0, 2 + 12));
++        pw(&s, 5);
++        pw(&s, 0);
++        pw(&s, (uint32)(p->rows - (base->hostmem + blob->mapOffset)));
++        pw(&s, p->bpr);
++        pw(&s, p->w);
++        pw(&s, p->h);
++        pw(&s, p->x);
++        pw(&s, p->y);
++        pw(&s, fr->p.height - 1 - p->y);
++        pw(&s, 0);
++        pw(&s, 1);
++        pw(&s, 0);
++        pw(&s, 0);
++        pw(&s, (fr->p.flags & 1 /* VIRGL_RESOURCE_Y_0_TOP */) ? ~0u : 0);
++        pw(&s, PV_CMD(37 /* LAUNCH_GRID */, 0, 8));
++        pw(&s, 64);
++        pw(&s, 1);
++        pw(&s, 1);
++        pw(&s, (words + 63) / 64);
++        pw(&s, p->h);
++        pw(&s, 1);
++        pw(&s, 0);
++        pw(&s, 0);
++    }
+     return submitFenced(base->pctx, bw, s.n);
+ }
+ 
+@@ -3632,6 +3646,35 @@ static struct Res *snapshotOf(struct VGPUSession *s, uint32 ctx, struct Res *fr)
+     return submitFenced(ctx, w, c.n) ? sn : NULL;
+ }
+ 
++/* 1.18: a margin around other layers for the shadows the compositor draws beside windows
++   (LAYA_Padding, their size, cannot be read back) */
++#define SHADOW_MARGIN 32
++
++/* 1.18: may a GL frame of layer l at x0,y0-x1,y1 (screen coordinates) go straight into the
++   screen bitmap too? Only if the layer is opaque (Opaqueness: the window's own level and the
++   GUI prefs' one, e.g. for inactive windows) and not shaped, and no other layer, with a shadow
++   margin, lies in front over the rectangle. The layer list is read under the LayerInfo lock,
++   and only if that is free now: the caller holds the layer's lock, and waiting for the
++   LayerInfo lock here could deadlock with a task that holds it and waits for the layer. */
++static int frameUncovered(struct Layer *l, int32 x0, int32 y0, int32 x1, int32 y1) {
++    struct Layer_Info *li = l->LayerInfo;
++    if (li == NULL || l->Opaqueness != 255 || l->ShapeRegion || l->ShapeHook) {
++        return 0;
++    }
++    if (!IExec->AttemptSemaphore(&li->Lock)) {
++        return 0;
++    }
++    int clear = 1;
++    for (struct Layer *f = l->front; f && clear; f = f->front) {
++        if (f->bounds.MaxX + SHADOW_MARGIN >= x0 && f->bounds.MinX - SHADOW_MARGIN <= x1 &&
++            f->bounds.MaxY + SHADOW_MARGIN >= y0 && f->bounds.MinY - SHADOW_MARGIN <= y1) {
++            clear = 0;
++        }
++    }
++    IExec->ReleaseSemaphore(&li->Lock);
++    return clear;
++}
++
+ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
+                             struct RastPort *rp, int32 dx, int32 dy) {
+     struct Layer *l = rp ? rp->Layer : NULL;
+@@ -3678,6 +3721,19 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
+     int rc = DIRECT_NO;
+     uint32 pieces = 0;
+     uint64 gpuFence = 0;
++    /* 1.18: the frame straight into the screen bitmap as well, where nothing lies over it: then
++       the compositor has nothing to copy (it copied every frame with the emulated CPU, ~1.4 ms
++       at 1280x800, and woke for it). Only with the GPU present and the screen on scanout. */
++    APTR sbml = NULL, saddr = NULL;
++    uint32 sbpr = 0, slpf = 0, scW = 0, scH = 0;
++    if (bml && !base->noScreenPresent && !base->noGpuPresent && w > 0 && h > 0 && sx >= 0 && sy >= 0 &&
++        frameUncovered(l, sx, sy, sx + w - 1, sy + h - 1)) {
++        sbml = IGraphics->LockBitMapTags(rp->BitMap, LBM_BaseAddress, &saddr, LBM_BytesPerRow, &sbpr, LBM_PixelFormat,
++                                         &slpf, TAG_DONE);
++    }
++    int toScreen = 0;
++    struct DRect ptrSq = {0, 0, -1, -1}; /* the pointer's square over the frame: left to the compositor */
++    int32 sx0 = 0, sy0 = 0;              /* the scanout's origin in the screen bitmap */
+     if (bml && addr && bpr && lpf == spf && (lpf == PIXF_A8R8G8B8 || lpf == PIXF_R5G6B5PC) && ox >= 0 && oy >= 0 &&
+         w > 0 && h > 0) {
+         uint8 *rows = (uint8 *)addr + (uint32)oy * bpr + (uint32)ox * bpp;
+@@ -3695,8 +3751,59 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
+                                : NULL;
+         int async = blob && !base->syncGpuPresent && base->share.driverWaitsPresents;
+         struct Res *src = blob && virglFormatOf(lpf) == fr->p.format ? (async ? snapshotOf(s, ctx, fr) : fr) : NULL;
+-        if (src && (gpuFence = gpuPresent(blob, src, rows, bpr, box, (uint32)w, (uint32)h, lpf)) != 0) {
++        struct PresentPart parts[PRESENT_PARTS];
++        int np = 0;
++        if (src) {
++            parts[np++] = (struct PresentPart){rows, bpr, box->x, box->y, (uint32)w, (uint32)h};
++        }
++        struct Res *sc = base->scanRes;
++        if (src && sbml && saddr && sbpr && slpf == lpf && sc) {
++            uint8 *sa = saddr;
++            uint32 bmW = IGraphics->GetBitMapAttr(rp->BitMap, BMA_WIDTH), bmH = IGraphics->GetBitMapAttr(rp->BitMap, BMA_HEIGHT);
++            uint8 *srows = sa + (uint32)sy * sbpr + (uint32)sx * bpp;
++            uint32 slen = (uint32)(h - 1) * sbpr + (uint32)w * bpp;
++            if (sc->backing >= sa && sc->backing < sa + sbpr * bmH && sx + w <= (int32)bmW && sy + h <= (int32)bmH &&
++                blobHolding(srows, slen) == blob) {
++                uint32 off = (uint32)(sc->backing - sa);
++                sy0 = (int32)(off / sbpr);
++                sx0 = (int32)((off % sbpr) / bpp);
++                scW = sc->p.width;
++                scH = sc->p.height;
++                struct DRect fr2 = {sx, sy, sx + w - 1, sy + h - 1};
++                const WORD *mr = base->share.pointerRect;
++                if (mr && mr[2] >= mr[0] && mr[3] >= mr[1]) {
++                    ptrSq = (struct DRect){mr[0] + sx0, mr[1] + sy0, mr[2] + sx0, mr[3] + sy0};
++                    if (!clipTo(&ptrSq, &fr2)) {
++                        ptrSq = (struct DRect){0, 0, -1, -1};
++                    }
++                }
++                /* the frame, or the bands around the pointer's square (graphics.library keeps the
++                   pointer over what it draws; the compositor draws that square) */
++                struct DRect band[4];
++                int nb = 0;
++                if (ptrSq.x1 < ptrSq.x0) {
++                    band[nb++] = fr2;
++                } else {
++                    band[nb++] = (struct DRect){fr2.x0, fr2.y0, fr2.x1, ptrSq.y0 - 1};
++                    band[nb++] = (struct DRect){fr2.x0, ptrSq.y1 + 1, fr2.x1, fr2.y1};
++                    band[nb++] = (struct DRect){fr2.x0, ptrSq.y0, ptrSq.x0 - 1, ptrSq.y1};
++                    band[nb++] = (struct DRect){ptrSq.x1 + 1, ptrSq.y0, fr2.x1, ptrSq.y1};
++                }
++                for (int i = 0; i < nb; i++) {
++                    struct DRect *b = &band[i];
++                    if (b->x1 < b->x0 || b->y1 < b->y0) {
++                        continue;
++                    }
++                    parts[np++] = (struct PresentPart){sa + (uint32)b->y0 * sbpr + (uint32)b->x0 * bpp, sbpr,
++                                                       box->x + (uint32)(b->x0 - sx), box->y + (uint32)(b->y0 - sy),
++                                                       (uint32)(b->x1 - b->x0 + 1), (uint32)(b->y1 - b->y0 + 1)};
++                }
++            }
++        }
++        int skip = base->screenOnly && np > 1; /* (measurement only) */
++        if (src && (gpuFence = gpuPresentParts(blob, src, parts + skip, np - skip, lpf)) != 0) {
+             rc = VGPU_OK;
++            toScreen = np > 1;
+             if (async) {
+                 s->lastPresentFence = gpuFence;
+                 IExec->Forbid();
+@@ -3784,20 +3891,44 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
+             rc = VGPU_ERR_TIMEOUT;
+         }
+     }
++    if (sbml) {
++        IGraphics->UnlockBitMap(sbml);
++    }
+     if (bml) {
+         IGraphics->UnlockBitMap(bml);
+     }
++    if (rc == VGPU_OK && toScreen) {
++        /* the frame for the board's next update (scanout coordinates), before presentingDone
++           wakes the board: it waits for the present's fence before it reads */
++        int32 x0 = sx - sx0, y0 = sy - sy0, x1 = sx + w - 1 - sx0, y1 = sy + h - 1 - sy0;
++        x0 = x0 > 0 ? x0 : 0;
++        y0 = y0 > 0 ? y0 : 0;
++        x1 = x1 < (int32)scW - 1 ? x1 : (int32)scW - 1;
++        y1 = y1 < (int32)scH - 1 ? y1 : (int32)scH - 1;
++        shareDirty(x0, y0, x1, y1);
++        if (base->screenPresents++ == 0) {
++            LOG(1, "present: frames also straight into the screen (no compose)\n");
++        }
++    }
+     presentingDone(me);
+     uint64 tHost = usNow();
+-    if (rc == VGPU_OK) {
++    if (rc == VGPU_OK && (!toScreen || ptrSq.x1 >= ptrSq.x0)) {
++        /* the compositor composes the frame, or (1.18) only the pointer's square of it */
+         struct LayerComposeMsg m;
+         m.Action = LCM_DAMAGE;
+         m.LayerInfo = li;
+         m.BackBitMap = NULL;
+-        m.Bounds.MinX = sx;
+-        m.Bounds.MinY = sy;
+-        m.Bounds.MaxX = sx + w - 1;
+-        m.Bounds.MaxY = sy + h - 1;
++        if (toScreen) {
++            m.Bounds.MinX = ptrSq.x0;
++            m.Bounds.MinY = ptrSq.y0;
++            m.Bounds.MaxX = ptrSq.x1;
++            m.Bounds.MaxY = ptrSq.y1;
++        } else {
++            m.Bounds.MinX = sx;
++            m.Bounds.MinY = sy;
++            m.Bounds.MaxX = sx + w - 1;
++            m.Bounds.MaxY = sy + h - 1;
++        }
+         IUtility->CallHookPkt(hook, l, &m);
+     }
+     ILayers->UnlockLayer(l);
+diff --git a/library/src/vividus_rev.h b/library/src/vividus_rev.h
+index 8846bb1..f05db72 100644
+--- a/library/src/vividus_rev.h
++++ b/library/src/vividus_rev.h
+@@ -1,7 +1,7 @@
+ /* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+ #define VERSION 1
+-#define REVISION 17
++#define REVISION 18
+ #define DATE "28.11.2026"
+-#define VERS "vividus.library 1.17"
+-#define VSTRING "vividus.library 1.17 (28.11.2026)\r\n"
+-#define VERSTAG "\0$VER: vividus.library 1.17 (28.11.2026)"
++#define VERS "vividus.library 1.18"
++#define VSTRING "vividus.library 1.18 (28.11.2026)\r\n"
++#define VERSTAG "\0$VER: vividus.library 1.18 (28.11.2026)"

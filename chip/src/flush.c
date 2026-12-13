@@ -6,18 +6,21 @@
  * (1.31): the host draws the scanout from the screen's bytes and the palette (clut.c); where
  * that path's self-test failed, a 32-bit shadow filled through the palette by the CPU.
  *
- * What changed: with GRANTDIRECTACCESS graphics.library draws everything with the CPU (the 2D
- * functions in blit.c are not called without BIF_BLITTER) and only calls WaitBlitter before
- * touching board memory. After a WaitBlitter the whole visible screen is transferred and
- * flushed, in that update and the next; otherwise only rectangles: the soft pointer's when it
- * moved (bi->MouseRect) and those of vividus.library's GL presents (VGPUDisplayShare: their
- * WaitBlitter calls do not count, the library hands over what they changed, and no update
- * runs while a direct present is between its write and its pointer repair). A whole screen
- * once a second anyway. Each tick is the mode's refresh rate.
+ * What changed: the 2D functions in blit.c report the rectangles they drew (BIF_BLITTER); the
+ * soft pointer's rectangles when it moved (bi->MouseRect); the compositor's areas (compose.c);
+ * those of vividus.library's GL presents (VGPUDisplayShare: their WaitBlitter calls do not
+ * count, the library hands over what they changed, and no update runs while a direct present
+ * is between its write and its pointer repair). A WaitBlitter that counts (a program about to
+ * write into board memory itself, as into a locked bitmap) has the whole visible screen shown,
+ * in that update and the next, and the whole screen once a second anyway. 1.39: an update sends
+ * up to four rectangles (addBox) and one flush of the box around them. -DVGC_DIRECTACCESS: the
+ * older regime (GRANTDIRECTACCESS: graphics.library draws everything with the CPU and only calls
+ * WaitBlitter first), whole screens after each WaitBlitter. Each tick is the mode's refresh rate.
  *
- * Updates are paced: after one, none for as long as it took. Each flush costs the host about
- * the same whatever its size (QEMU's egl-headless display reads the whole display back), and
- * the GL work waits behind it in the same queue: updating at every change made Seascape
+ * Updates are paced: after one, none for as long as it took. QEMU's main thread copies each
+ * rectangle into the scanout, a flush may read the display back (stock egl-headless reads it
+ * whole for every flush, Celeritas only the flushed box and only for a VNC client, SDL never),
+ * and the GL work waits behind them in the same queue: updating at every change made Seascape
  * drop from 35 to 9 fps. What changes meanwhile is collected for the next update.
  *
  * The tick is also the vblank: GetVSyncState toggles, WaitVerticalSync waiters wake, and
@@ -546,17 +549,72 @@ static int32 flushAsync(struct VGC *v, const struct VGPUBox *box) {
     return rc;
 }
 
-/* Shows a rectangle of the visible screen (scanout coordinates, clipped): one transfer from
-   the screen bitmap (or the CLUT shadow) and a flush. With library 1.13 the flush is not
-   waited for and one update is in flight at most: FALSE when the previous one has not been
-   shown yet (nothing sent; the caller keeps what changed for the next tick). */
-static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1, int indices) {
-    x0 = x0 > 0 ? x0 : 0;
-    y0 = y0 > 0 ? y0 : 0;
-    x1 = x1 < (int32)v->scanW - 1 ? x1 : (int32)v->scanW - 1;
-    y1 = y1 < (int32)v->scanH - 1 ? y1 : (int32)v->scanH - 1;
-    if (x0 > x1 || y0 > y1) {
+/* One rectangle of an update into the scanout (1.39: from presentBoxes, once per rectangle):
+   8-bit screens drawn by the host: the rectangle's bytes (none for a palette change), the
+   palette when it changed, the draw (vgc_ClutUpdate); else a transfer from the screen bitmap,
+   or from the 32-bit shadow the CPU fills through the palette. */
+static int32 sendBox(struct VGC *v, uint32 x, uint32 y, uint32 w, uint32 h, int indices) {
+    if (v->clutIdx) {
+        struct VGPUBox ib = {x, y, 0, w, h, 1};
+        VGC_COUNT(23);
+        return vgc_ClutUpdate(v, indices ? &ib : NULL);
+    }
+    uint32 stride = v->scanBpr, offset;
+    if (v->scanFormat == RGBFB_CLUT) {
+        clutToShadow(v, v->scanSrc, v->scanBpr, v->scanW, x, y, w, h);
+        stride = v->scanW * 4;
+        offset = y * stride + x * 4;
+    } else {
+        offset = y * stride + x * vgc_Bpp(v->scanFormat);
+    }
+#ifdef VGC_NOUPLOAD
+    /* measurement only (phase 4 estimate): the update without its copy up (the display goes stale) */
+    (void)offset;
+    return VGPU_OK;
+#else
+    struct VGPUBox box = {x, y, 0, w, h, 1};
+    return v->IVGPU->TransferToHost(v->session, v->ctx, v->scanRes, &box, 0, stride, 0, offset);
+#endif
+}
+
+/* Shows rectangles of the visible screen (scanout coordinates, clipped): each into the scanout
+   (sendBox), then one flush of the box around them all (QEMU's display shows a flush's box;
+   review 12-13, D M4: before 1.39 one transfer of that whole box). With library 1.13 the flush
+   is not waited for and one update is in flight at most: FALSE when the previous one has not
+   been shown yet (nothing sent; the caller keeps what changed for the next tick). */
+static BOOL presentBoxes(struct VGC *v, WORD (*boxes)[4], int n, int indices) {
+    WORD c[VGC_BOXES][4];
+    int m = 0;
+    int32 ux0 = 0x7FFF, uy0 = 0x7FFF, ux1 = -1, uy1 = -1;
+    for (int i = 0; i < n && m < VGC_BOXES; i++) {
+        int32 x0 = boxes[i][0] > 0 ? boxes[i][0] : 0;
+        int32 y0 = boxes[i][1] > 0 ? boxes[i][1] : 0;
+        int32 x1 = boxes[i][2] < (int32)v->scanW - 1 ? boxes[i][2] : (int32)v->scanW - 1;
+        int32 y1 = boxes[i][3] < (int32)v->scanH - 1 ? boxes[i][3] : (int32)v->scanH - 1;
+        if (x0 > x1 || y0 > y1) {
+            continue;
+        }
+        c[m][0] = x0, c[m][1] = y0, c[m][2] = x1, c[m][3] = y1;
+        m++;
+        ux0 = x0 < ux0 ? x0 : ux0;
+        uy0 = y0 < uy0 ? y0 : uy0;
+        ux1 = x1 > ux1 ? x1 : ux1;
+        uy1 = y1 > uy1 ? y1 : uy1;
+    }
+    if (m == 0) {
         return TRUE;
+    }
+    if (v->clutIdx && !v->clutScissor) {
+        /* each draw of an 8-bit screen covers it whole where the host's scissor failed the
+           self-test: one rectangle around them all, one draw */
+        c[0][0] = ux0, c[0][1] = uy0, c[0][2] = ux1, c[0][3] = uy1;
+        m = 1;
+    }
+    if (v->clutIdx && v->palettePending) {
+        /* a new palette changes every pixel: vgc_ClutUpdate draws the whole screen, and the flush
+           shows it whole (QEMU's display and its readback show the flushed box only); the
+           indices still go up for the rectangles only */
+        ux0 = 0, uy0 = 0, ux1 = (int32)v->scanW - 1, uy1 = (int32)v->scanH - 1;
     }
     if (v->asyncFlush && v->flushInFlight) {
         if (vgc_UsNow() - v->flushSentUs < 500000) {
@@ -573,69 +631,38 @@ static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1, in
     /* the pause after the update counts from here, as with the waiting flush: the wait for a GL
        present's copy below is part of what the update cost (fewer updates while GL frames come) */
     v->flushSentUs = vgc_UsNow();
-    uint32 x = x0, y = y0, w = x1 - x0 + 1, h = y1 - y0 + 1;
-    uint32 stride = v->scanBpr, offset;
     vgc_GpuWaitBoard(v); /* the host's transfer reads board memory (the screen: no GL present writes it) */
-    if (v->clutIdx) {
-        /* 1.31: an 8-bit screen drawn by the host: the box's bytes (none for a palette change),
-           the palette when it changed, the draw; then the flush as below */
-        struct VGPUBox ib = {x, y, 0, w, h, 1};
-        struct VGPUBox fb = {x, y, 0, w, h, 1};
-#ifdef VGC_TIMING
-        uint64 ta = vgc_UsNow();
-        int32 crc = vgc_ClutUpdate(v, indices ? &ib : NULL);
-        uint64 tb = vgc_UsNow();
-        int32 cfrc = crc == VGPU_OK ? (v->asyncFlush ? flushAsync(v, &fb) : v->IVGPU->FlushResource(v->session, v->scanRes, &fb))
-                                    : crc;
-        g_tTransfer += tb - ta;
-        g_tFlush += vgc_UsNow() - tb;
-        VGC_COUNT(23);
-        if (crc != VGPU_OK || cfrc != VGPU_OK) {
-#else
-        if (vgc_ClutUpdate(v, indices ? &ib : NULL) != VGPU_OK ||
-            (v->asyncFlush ? flushAsync(v, &fb) : v->IVGPU->FlushResource(v->session, v->scanRes, &fb)) != VGPU_OK) {
-#endif
-            v->flushErrors++;
-            if (v->flushErrors < 5) {
-                v->IExec->DebugPrintF("[vividus.chip] present failed\n");
-            }
-            return TRUE;
-        }
-        v->palettePending = 0;
-        v->flushes++;
-        return TRUE;
-    }
-    if (v->scanFormat == RGBFB_CLUT) {
-        clutToShadow(v, v->scanSrc, v->scanBpr, v->scanW, x, y, w, h);
-        stride = v->scanW * 4;
-        offset = y * stride + x * 4;
-    } else {
-        offset = y * stride + x * vgc_Bpp(v->scanFormat);
-    }
-    struct VGPUBox box = {x, y, 0, w, h, 1};
 #ifdef VGC_TIMING
     uint64 ta = vgc_UsNow();
-    int32 trc = v->IVGPU->TransferToHost(v->session, v->ctx, v->scanRes, &box, 0, stride, 0, offset);
-    uint64 tb = vgc_UsNow();
-    int32 frc = trc == VGPU_OK ? (v->asyncFlush ? flushAsync(v, &box) : v->IVGPU->FlushResource(v->session, v->scanRes, &box))
-                               : trc;
-    g_tTransfer += tb - ta;
-    g_tFlush += vgc_UsNow() - tb;
-    if (trc != VGPU_OK || frc != VGPU_OK) {
-#elif defined(VGC_NOUPLOAD)
-    /* measurement only (phase 4 estimate): the update without its copy up (the display goes stale) */
-    if ((v->asyncFlush ? flushAsync(v, &box) : v->IVGPU->FlushResource(v->session, v->scanRes, &box)) != VGPU_OK) {
-#else
-    if (v->IVGPU->TransferToHost(v->session, v->ctx, v->scanRes, &box, 0, stride, 0, offset) != VGPU_OK ||
-        (v->asyncFlush ? flushAsync(v, &box) : v->IVGPU->FlushResource(v->session, v->scanRes, &box)) != VGPU_OK) {
 #endif
+    int32 rc = VGPU_OK;
+    for (int i = 0; i < m && rc == VGPU_OK; i++) {
+        rc = sendBox(v, (uint32)c[i][0], (uint32)c[i][1], (uint32)(c[i][2] - c[i][0] + 1),
+                     (uint32)(c[i][3] - c[i][1] + 1), indices);
+    }
+#ifdef VGC_TIMING
+    uint64 tb = vgc_UsNow();
+    g_tTransfer += tb - ta;
+#endif
+    if (rc == VGPU_OK) {
+        struct VGPUBox fb = {(uint32)ux0, (uint32)uy0, 0, (uint32)(ux1 - ux0 + 1), (uint32)(uy1 - uy0 + 1), 1};
+        rc = v->asyncFlush ? flushAsync(v, &fb) : v->IVGPU->FlushResource(v->session, v->scanRes, &fb);
+    }
+#ifdef VGC_TIMING
+    g_tFlush += vgc_UsNow() - tb;
+#endif
+    if (rc != VGPU_OK) {
         v->flushErrors++;
         if (v->flushErrors < 5) {
             v->IExec->DebugPrintF("[vividus.chip] present failed\n");
         }
         return TRUE;
     }
+    if (v->clutIdx) {
+        v->palettePending = 0;
+    }
     v->flushes++;
+    v->boxesSent += (uint32)m;
 #ifdef VGC_FLUSHSTATS
     {
         uint64 now = vgc_UsNow();
@@ -650,9 +677,15 @@ static BOOL presentBox(struct VGC *v, int32 x0, int32 y0, int32 x1, int32 y1, in
     return TRUE;
 }
 
-/* The whole visible screen. FALSE: deferred (see presentBox). */
+/* the whole visible screen (indices: with the 8-bit screen's bytes; 0: its palette only) */
+static BOOL presentScreen(struct VGC *v, int indices) {
+    WORD all[1][4] = {{0, 0, (WORD)(v->scanW - 1), (WORD)(v->scanH - 1)}};
+    return presentBoxes(v, all, 1, indices);
+}
+
+/* The whole visible screen. FALSE: deferred (see presentBoxes). */
 static BOOL presentFull(struct VGC *v) {
-    return scanoutReady(v) ? presentBox(v, 0, 0, v->scanW - 1, v->scanH - 1, 1) : TRUE;
+    return scanoutReady(v) ? presentScreen(v, 1) : TRUE;
 }
 
 #ifdef VGC_TIMING
@@ -681,9 +714,10 @@ static void timingNote(struct VGC *v, BOOL full, uint64 d) {
                           total, (uint32)((now - since) / 1000), n[1], n[1] ? (uint32)(sum[1] / n[1]) : 0,
                           (uint32)mx[1], n[0], n[0] ? (uint32)(sum[0] / n[0]) : 0, (uint32)mx[0], g_calls[9],
                           g_calls[14], g_calls[16], g_calls[15], g_calls[17], g_calls[18]);
-    v->IExec->DebugPrintF("[vividus.chip]   2D calls: fill %lu inv %lu blit %lu blitnm %lu tmpl %lu pat %lu line %lu p2c %lu p2d %lu; slot50 %lu; host copies %lu\n",
+    v->IExec->DebugPrintF("[vividus.chip]   2D calls: fill %lu inv %lu blit %lu blitnm %lu tmpl %lu pat %lu line %lu p2c %lu p2d %lu; slot50 %lu; "
+                          "rectangles sent %lu (in %lu updates)\n",
                           g_calls[0], g_calls[1], g_calls[2], g_calls[3], g_calls[4], g_calls[5], g_calls[6], g_calls[7],
-                          g_calls[8], g_calls[19], g_calls[20]);
+                          g_calls[8], g_calls[19], v->boxesSent, v->flushes);
     v->IExec->DebugPrintF("[vividus.chip]   per update: transfer call %lu us, flush call %lu us; host answer "
                           "avg %lu max %lu us (%lu); 8-bit host draws %lu, palette uploads %lu\n",
                           (uint32)(g_tTransfer / total), (uint32)(g_tFlush / total),
@@ -732,6 +766,47 @@ static void empty(WORD *a) {
     a[2] = a[3] = -1;
 }
 
+static uint32 boxArea(const WORD *b) { return (uint32)(b[2] - b[0] + 1) * (uint32)(b[3] - b[1] + 1); }
+
+/* 1.39: what the next update shows, as up to VGC_BOXES rectangles (review 12-13, D M4: one box
+   around everything, as before, made a pointer in one corner and a clock in another a near
+   full-screen transfer per tick, copied by QEMU's main thread). A rectangle joins the box whose
+   union with it adds the least area, when that is little (at most a quarter of the two, or 64x64
+   pixels: a box inside another always joins it; touching or crossing ones only when their union
+   adds little, else both are sent) or no slot is free; else it takes a free slot. A joined box is added again: it may now
+   join another. */
+#define BOX_SLACK_MIN (64 * 64)
+static void addBox(struct VGC *v, const WORD *r) {
+    if (r[2] < r[0] || r[3] < r[1]) {
+        return; /* empty */
+    }
+    WORD b[4] = {r[0], r[1], r[2], r[3]};
+    for (;;) {
+        int best = -1;
+        uint32 bestGrow = 0xFFFFFFFF, bestSum = 0;
+        for (int i = 0; i < v->nPending; i++) {
+            WORD u[4] = {v->pending[i][0], v->pending[i][1], v->pending[i][2], v->pending[i][3]};
+            unite(u, b);
+            uint32 sum = boxArea(v->pending[i]) + boxArea(b), ua = boxArea(u);
+            uint32 grow = ua > sum ? ua - sum : 0;
+            if (grow < bestGrow) {
+                bestGrow = grow, bestSum = sum, best = i;
+            }
+        }
+        uint32 slack = bestSum / 4 > BOX_SLACK_MIN ? bestSum / 4 : BOX_SLACK_MIN;
+        if (best < 0 || (bestGrow > slack && v->nPending < VGC_BOXES)) {
+            WORD *p = v->pending[v->nPending++];
+            p[0] = b[0], p[1] = b[1], p[2] = b[2], p[3] = b[3];
+            return;
+        }
+        unite(b, v->pending[best]);
+        v->nPending--;
+        for (int k = 0; k < 4; k++) {
+            v->pending[best][k] = v->pending[v->nPending][k];
+        }
+    }
+}
+
 /* The soft pointer: graphics.library draws it into the screen without calling the driver,
    but keeps its rectangle in bi->MouseRect (display coordinates = scanout coordinates). When
    it moved or changed image, the old and new rectangles go into the next update, and once
@@ -750,7 +825,7 @@ static void pointerTick(struct VGC *v) {
             v->mouseRect[i] = r[i];
         }
         v->mouseImage = img;
-        unite(v->pending, now);
+        addBox(v, now);
         if (!v->mousePending) {
             empty(v->mouseDirty);
         }
@@ -765,7 +840,7 @@ static void pointerTick(struct VGC *v) {
    the CPU goes on drawing). */
 static void afterUpdate(struct VGC *v, BOOL full) {
     if (v->mousePending) {
-        unite(v->pending, v->mouseDirty);
+        addBox(v, v->mouseDirty);
         v->mousePending = 0;
     }
     if (full) {
@@ -773,7 +848,7 @@ static void afterUpdate(struct VGC *v, BOOL full) {
     }
     if (v->ptrRepaint) {
         v->ptrRepaint--;
-        unite(v->pending, v->mouseRect);
+        addBox(v, v->mouseRect);
     }
 }
 
@@ -786,7 +861,7 @@ static void takeDrawn(struct VGC *v) {
     d[0] = d[1] = 0;
     d[2] = d[3] = -1;
     v->IExec->Permit();
-    unite(v->pending, r);
+    addBox(v, r);
 }
 
 /* vividus.library 1.7: the rectangles its GL presents changed */
@@ -798,7 +873,7 @@ static void takeShared(struct VGC *v) {
     d[0] = d[1] = 0;
     d[2] = d[3] = -1;
     v->IExec->Permit();
-    unite(v->pending, r);
+    addBox(v, r);
 }
 
 #ifdef VGC_FLUSHSTATS
@@ -837,7 +912,7 @@ static void flushTask(void) {
     int deferred = 0; /* this tick's update waits for a present to end */
     int afterCompose = 0; /* 1.15: a tick found the compositor writing: the update follows its end */
     v->mouseRect[2] = v->mouseRect[3] = -1;
-    empty(v->pending);
+    v->nPending = 0;
     v->composeDirty[2] = v->composeDirty[3] = -1;
     v->composeAgain[2] = v->composeAgain[3] = -1;
     v->drawDirty[2] = v->drawDirty[3] = -1;
@@ -1025,14 +1100,11 @@ static void flushTask(void) {
         } else {
             continue; /* changes are presented at the next tick */
         }
-        /* With GRANTDIRECTACCESS we never learn what changed, only that the CPU is about to
-           draw (WaitBlitter, state changes): then the whole screen, in this update and the
-           next (drawing that began after WaitBlitter ends within them); else only the
-           pointer's rectangles and those of the library's GL presents. Once a second the
-           whole screen anyway, for anything drawn unannounced.
-           Paced: after an update, none for as long as it took (the host is busy with it: it
-           reads the whole display back for each flush, whatever its size, so updates as fast
-           as the CPU draws would leave nothing for GL; what changed meanwhile is collected). */
+        /* A WaitBlitter that counts (drawSerial; with -DVGC_DIRECTACCESS any drawing) means
+           changes we cannot see: the whole screen, in this update and the next (drawing that
+           began after WaitBlitter ends within them); else the rectangles collected (addBox).
+           Once a second the whole screen anyway, for anything drawn unannounced. Paced: see
+           the header. */
         uint32 ds = v->drawSerial;
         if (ds != v->drawSeen) {
             v->drawSeen = ds;
@@ -1104,7 +1176,12 @@ static void flushTask(void) {
         if (v->shareDirty) {
             takeShared(v);
         }
-        vgc_TakeComposed(v, v->pending);
+        {
+            WORD composed[2][4];
+            vgc_TakeComposed(v, composed);
+            addBox(v, composed[0]);
+            addBox(v, composed[1]);
+        }
         takeDrawn(v);
         pointerTick(v);
         uint64 t0 = vgc_UsNow();
@@ -1125,21 +1202,21 @@ static void flushTask(void) {
                 v->fullPending--;
             }
             v->lastFull = ticks;
-        } else if (v->pending[2] >= v->pending[0]) {
+        } else if (v->nPending > 0) {
             VGC_COUNT(15);
-            if (scanoutReady(v) && !presentBox(v, v->pending[0], v->pending[1], v->pending[2], v->pending[3], 1)) {
+            if (scanoutReady(v) && !presentBoxes(v, v->pending, v->nPending, 1)) {
                 continue;
             }
         } else if (v->palettePending) {
             /* 1.31: only the palette changed (8-bit screen drawn by the host): 1 KB and a draw */
-            if (scanoutReady(v) && v->clutIdx && !presentBox(v, 0, 0, v->scanW - 1, v->scanH - 1, 0)) {
+            if (scanoutReady(v) && v->clutIdx && !presentScreen(v, 0)) {
                 continue;
             }
             v->palettePending = 0;
         } else {
             continue;
         }
-        empty(v->pending);
+        v->nPending = 0;
         afterUpdate(v, full);
         uint64 t1 = vgc_UsNow();
         v->holdUntil = t1 + (t1 - t0);

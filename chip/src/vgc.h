@@ -2,7 +2,8 @@
  * vgc.h -- vividus.chip internals.
  *
  * vividus.chip: AmigaOS 4 display driver (Picasso96 board driver) for QEMU's virtio-gpu.
- * The screen lives in board memory (system RAM); the host reads the visible screen bitmap
+ * The screen lives in board memory: the memory QEMU shares with the guest (blob=true,hostmem=:
+ * a host-visible blob buffer, init.c), else system RAM; the host reads the visible screen bitmap
  * straight from there (a virgl resource whose backing is that memory), so no CPU pass
  * converts pixels: screens are A8R8G8B8 (32-bit), R5G6B5PC (16-bit) or CLUT (8-bit: since 1.31
  * drawn by the host GPU from the screen's bytes and palette, clut.c; where that cannot be used,
@@ -29,11 +30,11 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 38
+#define VGC_REVISION 39
 #define VGC_DATE "13.12.2026"
 #define VGC_STR_(x) #x
 #define VGC_STR(x) VGC_STR_(x)
-/* "1.38 (13.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
+/* "1.39 (13.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
 #define VGC_VERSTRING VGC_STR(VGC_VERSION) "." VGC_STR(VGC_REVISION) " (" VGC_DATE ")"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -62,6 +63,8 @@
 struct Alloc {
     uint32 off, size; /* sorted by off; size 0 = unused slot at the end */
 };
+
+#define VGC_BOXES 4 /* 1.39: rectangles one screen update sends at most (flush.c, addBox) */
 
 struct VGC {
     struct ExecIFace *IExec;
@@ -183,7 +186,9 @@ struct VGC {
     uint32 flushDoneSig;        /* flush task: the library signals an async update shown */
     int flushInFlight;          /* an async update not yet shown */
     uint64 flushSentUs;         /* when it was sent */
-    WORD pending[4];            /* flush task: rectangle to show with the next update (empty: [2] < [0]) */
+    WORD pending[VGC_BOXES][4]; /* flush task: 1.39: rectangles to show with the next update (addBox) */
+    int nPending;               /* how many of them are set */
+    uint32 boxesSent;           /* 1.39: rectangles sent by updates (flushes: the updates) */
     uint64 holdUntil;           /* flush task: no update before this (us): the host's time for the last one, again */
     /* 1.15: ticks made by another wake because timer.device answered late; for VGC_FLUSHSTATS the
        gaps between screen updates */
@@ -199,7 +204,6 @@ struct VGC {
     WORD composeDirty[4];       /* what the compositor wrote since the flush task last looked (scanout coordinates) */
     WORD composeAgain[4];       /* flush task: the last compositor area, shown once more */
     WORD drawDirty[4];          /* what the 2D functions changed on the visible screen (blitter regime) */
-    int noHostCopy;             /* -DVGC_HOSTCOPY: large copies on the CPU too (comparisons) */
     struct Task *volatile composeTask; /* compose.task (its WaitBlitter calls do not count while hooks are wrapped) */
     /* 1.31: 8-bit screens converted on the host GPU (clut.c) */
     int clutOn;                 /* its self-test passed */
@@ -227,7 +231,6 @@ extern struct VGC *g_vgc;
 
 /* init.c */
 BOOL vgc_InitBoard(struct BoardInfo *bi);
-void vgc_Log(const char *fmt, ...);
 
 /* display.c */
 void vgc_SetFunctions(struct BoardInfo *bi);
@@ -248,8 +251,6 @@ BOOL vgc_FreeCardMem(struct BoardInfo *bi, APTR mem);
 void *memcpy(void *d, const void *s, unsigned long n);
 void *memset(void *d, int c, unsigned long n);
 void *memmove(void *d, const void *s, unsigned long n);
-
-#define LOG(...) vgc_Log(__VA_ARGS__)
 
 /* exec's main interface from SysBase at address 4 (hidden from GCC's bounds check) */
 static inline struct ExecIFace *vgc_MainIExec(void) {
@@ -324,6 +325,6 @@ struct TagItem;
 ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, ULONG smrec, ULONG dmrec,
                     const struct TagItem *tags);
 void vgc_ComposeReset(void);
-void vgc_TakeComposed(struct VGC *v, WORD *pending);
+void vgc_TakeComposed(struct VGC *v, WORD out[2][4]);
 
 #endif

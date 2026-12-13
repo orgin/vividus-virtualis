@@ -19,7 +19,8 @@
  *   vividustest asyncclose [n]    n rounds: a window, one asynchronous present, the window closed
  *                              at once (the picture may still be in flight), then PresentFinish
  *
- * Exit code 0 = PASS. Command streams are built little-endian (the host's order) with W().
+ * Exit code 0 = PASS. Command streams are built little-endian (the host's order) with
+ * private/virgl_stream.h's vsPut (shared with the library and the chip); W() for single words.
  */
 #include <exec/types.h>
 #include <exec/execbase.h>
@@ -33,12 +34,14 @@
 #include <proto/intuition.h>
 #include <proto/graphics.h>
 #include <proto/timer.h>
+#include <proto/layers.h>
 #include <devices/timer.h>
 #include <proto/vividus.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <private/virgl_stream.h> /* the virgl command stream, shared with the library and the chip */
 
 struct Library *VividusBase;
 struct VividusIFace *IVividus;
@@ -57,15 +60,6 @@ static uint32 fbits(float f) {
     memcpy(&u, &f, 4);
     return u;
 }
-#define VCMD(cmd, obj, len) (((uint32)(len) << 16) | ((uint32)(obj) << 8) | (uint32)(cmd))
-enum {
-    CCMD_CREATE_OBJECT = 1, CCMD_BIND_OBJECT = 2, CCMD_SET_VIEWPORT_STATE = 4, CCMD_SET_FRAMEBUFFER_STATE = 5,
-    CCMD_SET_VERTEX_BUFFERS = 6, CCMD_CLEAR = 7, CCMD_DRAW_VBO = 8, CCMD_RESOURCE_INLINE_WRITE = 9,
-    CCMD_SET_SAMPLER_VIEWS = 10, CCMD_SET_INDEX_BUFFER = 11, CCMD_BIND_SAMPLER_STATES = 18,
-    CCMD_SET_SUB_CTX = 28, CCMD_CREATE_SUB_CTX = 29, CCMD_BIND_SHADER = 31
-};
-enum { OBJ_BLEND = 1, OBJ_RASTERIZER = 2, OBJ_DSA = 3, OBJ_SHADER = 4, OBJ_VE = 5, OBJ_SAMPLER_VIEW = 6,
-       OBJ_SAMPLER_STATE = 7, OBJ_SURFACE = 8 };
 #define FMT_B8G8R8A8 1
 #define FMT_R32G32B32A32_FLOAT 31
 #define FMT_R8_UNORM 64
@@ -77,116 +71,87 @@ enum { OBJ_BLEND = 1, OBJ_RASTERIZER = 2, OBJ_DSA = 3, OBJ_SHADER = 4, OBJ_VE = 
 #define PIPE_TEXTURE_2D 2
 #define PIPE_TEXTURE_1D_ARRAY 6
 #define PIPE_TEXTURE_2D_ARRAY 7
-#define SHADER_VERTEX 0
-#define SHADER_FRAGMENT 1
 #define PRIM_TRIANGLES 4
 
-struct Stream {
-    uint32 *w;
-    uint32 n, max;
-};
-static void put(struct Stream *s, uint32 v) {
-    if (s->n < s->max) {
-        s->w[s->n] = W(v);
-    }
-    s->n++;
-}
-static void putf(struct Stream *s, float f) { put(s, fbits(f)); }
-static void putText(struct Stream *s, const char *t) {
-    uint32 len = strlen(t) + 1;
-    for (uint32 i = 0; i < len; i += 4) {
-        uint32 v = 0;
-        for (uint32 b = 0; b < 4 && i + b < len; b++) {
-            v |= (uint32)(uint8)t[i + b] << (8 * b);
-        }
-        put(s, v);
-    }
-}
-static void shader(struct Stream *s, uint32 handle, uint32 type, const char *text) {
-    uint32 len = strlen(text) + 1;
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SHADER, 5 + (len + 3) / 4));
-    put(s, handle);
-    put(s, type);
-    put(s, len);
-    put(s, 256);
-    put(s, 0);
-    putText(s, text);
-    put(s, VCMD(CCMD_BIND_SHADER, 0, 2));
-    put(s, handle);
-    put(s, type);
+static void putf(struct VStream *s, float f) { vsPut(s, fbits(f)); }
+static void shader(struct VStream *s, uint32 handle, uint32 type, const char *text) {
+    vsShader(s, handle, type, text, strlen(text) + 1, 256);
+    vsPut(s, VCMD(CCMD_BIND_SHADER, 0, 2));
+    vsPut(s, handle);
+    vsPut(s, type);
 }
 /* sub-context, surface on rt, framebuffer */
-static void begin(struct Stream *s, uint32 rt, uint32 fmt) {
-    put(s, VCMD(CCMD_CREATE_SUB_CTX, 0, 1));
-    put(s, 1);
-    put(s, VCMD(CCMD_SET_SUB_CTX, 0, 1));
-    put(s, 1);
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SURFACE, 5));
-    put(s, 1);
-    put(s, rt);
-    put(s, fmt);
-    put(s, 0);
-    put(s, 0);
-    put(s, VCMD(CCMD_SET_FRAMEBUFFER_STATE, 0, 3));
-    put(s, 1);
-    put(s, 0);
-    put(s, 1);
+static void begin(struct VStream *s, uint32 rt, uint32 fmt) {
+    vsPut(s, VCMD(CCMD_CREATE_SUB_CTX, 0, 1));
+    vsPut(s, 1);
+    vsPut(s, VCMD(CCMD_SET_SUB_CTX, 0, 1));
+    vsPut(s, 1);
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SURFACE, 5));
+    vsPut(s, 1);
+    vsPut(s, rt);
+    vsPut(s, fmt);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, VCMD(CCMD_SET_FRAMEBUFFER_STATE, 0, 3));
+    vsPut(s, 1);
+    vsPut(s, 0);
+    vsPut(s, 1);
 }
-static void clear(struct Stream *s, float r, float g, float b, float a) {
-    put(s, VCMD(CCMD_CLEAR, 0, 8));
-    put(s, 1 << 2);
+static void clear(struct VStream *s, float r, float g, float b, float a) {
+    vsPut(s, VCMD(CCMD_CLEAR, 0, 8));
+    vsPut(s, 1 << 2);
     putf(s, r);
     putf(s, g);
     putf(s, b);
     putf(s, a);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
 }
 /* blend off, dsa off, rasterizer, two-attribute (vec4, vec4) vertex elements, viewport */
-static void pipelineState(struct Stream *s, uint32 w, uint32 h) {
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_BLEND, 11));
-    put(s, 10);
-    put(s, 0);
-    put(s, 0);
+static void pipelineState(struct VStream *s, uint32 w, uint32 h) {
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_BLEND, 11));
+    vsPut(s, 10);
+    vsPut(s, 0);
+    vsPut(s, 0);
     for (int i = 0; i < 8; i++) {
-        put(s, 0xFu << 27);
+        vsPut(s, 0xFu << 27);
     }
-    put(s, VCMD(CCMD_BIND_OBJECT, OBJ_BLEND, 1));
-    put(s, 10);
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_DSA, 5));
-    put(s, 11);
+    vsPut(s, VCMD(CCMD_BIND_OBJECT, OBJ_BLEND, 1));
+    vsPut(s, 10);
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_DSA, 5));
+    vsPut(s, 11);
     for (int i = 0; i < 4; i++) {
-        put(s, 0);
+        vsPut(s, 0);
     }
-    put(s, VCMD(CCMD_BIND_OBJECT, OBJ_DSA, 1));
-    put(s, 11);
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_RASTERIZER, 9));
-    put(s, 12);
-    put(s, (1u << 1) | (1u << 29));
+    vsPut(s, VCMD(CCMD_BIND_OBJECT, OBJ_DSA, 1));
+    vsPut(s, 11);
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_RASTERIZER, 9));
+    vsPut(s, 12);
+    vsPut(s, (1u << 1) | (1u << 29));
     putf(s, 1.0f);
-    put(s, 0);
-    put(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
     putf(s, 1.0f);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, VCMD(CCMD_BIND_OBJECT, OBJ_RASTERIZER, 1));
-    put(s, 12);
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_VE, 9));
-    put(s, 13);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, FMT_R32G32B32A32_FLOAT);
-    put(s, 16);
-    put(s, 0);
-    put(s, 0);
-    put(s, FMT_R32G32B32A32_FLOAT);
-    put(s, VCMD(CCMD_BIND_OBJECT, OBJ_VE, 1));
-    put(s, 13);
-    put(s, VCMD(CCMD_SET_VIEWPORT_STATE, 0, 7));
-    put(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, VCMD(CCMD_BIND_OBJECT, OBJ_RASTERIZER, 1));
+    vsPut(s, 12);
+    vsPut(s, VCMD(CCMD_CREATE_OBJECT, OBJ_VE, 9));
+    vsPut(s, 13);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, FMT_R32G32B32A32_FLOAT);
+    vsPut(s, 16);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, FMT_R32G32B32A32_FLOAT);
+    vsPut(s, VCMD(CCMD_BIND_OBJECT, OBJ_VE, 1));
+    vsPut(s, 13);
+    vsPut(s, VCMD(CCMD_SET_VIEWPORT_STATE, 0, 7));
+    vsPut(s, 0);
     putf(s, w / 2.0f);
     putf(s, -(h / 2.0f));
     putf(s, 0.5f);
@@ -194,19 +159,19 @@ static void pipelineState(struct Stream *s, uint32 w, uint32 h) {
     putf(s, h / 2.0f);
     putf(s, 0.5f);
 }
-static void inlineWrite(struct Stream *s, uint32 res, const void *data, uint32 bytes) {
-    put(s, VCMD(CCMD_RESOURCE_INLINE_WRITE, 0, 11 + (bytes + 3) / 4));
-    put(s, res);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, bytes);
-    put(s, 1);
-    put(s, 1);
+static void inlineWrite(struct VStream *s, uint32 res, const void *data, uint32 bytes) {
+    vsPut(s, VCMD(CCMD_RESOURCE_INLINE_WRITE, 0, 11 + (bytes + 3) / 4));
+    vsPut(s, res);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, bytes);
+    vsPut(s, 1);
+    vsPut(s, 1);
     const uint32 *d = data;
     for (uint32 i = 0; i < (bytes + 3) / 4; i++, s->n++) {
         if (s->n < s->max) {
@@ -214,20 +179,20 @@ static void inlineWrite(struct Stream *s, uint32 res, const void *data, uint32 b
         }
     }
 }
-static void draw(struct Stream *s, uint32 count, int indexed) {
-    put(s, VCMD(CCMD_DRAW_VBO, 0, 12));
-    put(s, 0);
-    put(s, count);
-    put(s, PRIM_TRIANGLES);
-    put(s, indexed);
-    put(s, 1);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, count - 1);
-    put(s, 0);
+static void draw(struct VStream *s, uint32 count, int indexed) {
+    vsPut(s, VCMD(CCMD_DRAW_VBO, 0, 12));
+    vsPut(s, 0);
+    vsPut(s, count);
+    vsPut(s, PRIM_TRIANGLES);
+    vsPut(s, indexed);
+    vsPut(s, 1);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, count - 1);
+    vsPut(s, 0);
 }
 
 static const char *vsPass = "VERT\n"
@@ -271,7 +236,7 @@ static uint32 rtCreate(uint32 w, uint32 h) {
     return check("CreateResource (render target)", IVividus->CreateResource(S, CTX, &p, &handle)) ? handle : 0;
 }
 
-static int submit(struct Stream *s, const uint32 *handles, uint32 nh, uint64 *fence) {
+static int submit(struct VStream *s, const uint32 *handles, uint32 nh, uint64 *fence) {
     if (s->n > s->max) {
         printf("FAIL: stream too long (%lu words)\n", (unsigned long)s->n);
         return 0;
@@ -362,7 +327,7 @@ static int tClear(void) {
     }
     uint8 *px = IVividus->MapResource(S, rt);
     memset(px, 0xAA, 64 * 64 * 4);
-    struct Stream s = {words, 0, 64};
+    struct VStream s = {words, 0, 64};
     begin(&s, rt, FMT_B8G8R8A8);
     clear(&s, 1.0f, 0.4f, 0.2f, 1.0f);
     uint64 fence = 0;
@@ -397,16 +362,16 @@ static void triangleVertices(uint32 *v, float angle) {
     }
 }
 
-static void triangleStream(struct Stream *s, uint32 rt, uint32 vb, uint32 w, uint32 h, int firstFrame) {
+static void triangleStream(struct VStream *s, uint32 rt, uint32 vb, uint32 w, uint32 h, int firstFrame) {
     if (firstFrame) {
         begin(s, rt, FMT_B8G8R8A8);
         pipelineState(s, w, h);
         shader(s, 14, SHADER_VERTEX, vsPass);
         shader(s, 15, SHADER_FRAGMENT, fsColour);
-        put(s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
-        put(s, 32);
-        put(s, 0);
-        put(s, vb);
+        vsPut(s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
+        vsPut(s, 32);
+        vsPut(s, 0);
+        vsPut(s, vb);
     }
     clear(s, 0.15f, 0.15f, 0.2f, 1.0f);
     draw(s, 3, 0);
@@ -429,7 +394,7 @@ static int tTri(void) {
         return 0;
     }
     triangleVertices(verts, 0);
-    struct Stream s = {words, 0, 512};
+    struct VStream s = {words, 0, 512};
     triangleStream(&s, rt, vb, w, h, 1);
     uint32 hs[2] = {rt, vb};
     int ok = uploadBuffer(vb, verts, 96) && submit(&s, hs, 2, NULL) && readBack(rt, w, h);
@@ -472,7 +437,7 @@ static int tStress(int n) {
     uint64 fence = 0;
     int ok = 1;
     for (int i = 0; ok && i < n; i++) {
-        struct Stream s = {words, 0, 64};
+        struct VStream s = {words, 0, 64};
         if (i == 0) {
             begin(&s, rt, FMT_B8G8R8A8);
         }
@@ -539,40 +504,40 @@ static int tTex(uint32 size) {
         ile[i] = __builtin_bswap16(idx[i]);
     }
     ok = ok && uploadBuffer(vb, vq, sizeof(vq)) && uploadBuffer(ib, ile, sizeof(ile));
-    struct Stream s = {words, 0, 600};
+    struct VStream s = {words, 0, 600};
     begin(&s, rt, FMT_B8G8R8A8);
     pipelineState(&s, size, size);
     shader(&s, 14, SHADER_VERTEX, vsPass);
     shader(&s, 16, SHADER_FRAGMENT, fsTexture);
-    put(&s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
-    put(&s, 20);
-    put(&s, tex);
-    put(&s, FMT_B8G8R8A8 | (PIPE_TEXTURE_2D << 24));
-    put(&s, 0);
-    put(&s, 0);
-    put(&s, 0 | (1 << 3) | (2 << 6) | (3 << 9));
-    put(&s, VCMD(CCMD_SET_SAMPLER_VIEWS, 0, 3));
-    put(&s, SHADER_FRAGMENT);
-    put(&s, 0);
-    put(&s, 20);
-    put(&s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_STATE, 9));
-    put(&s, 21);
-    put(&s, 2 | (2 << 3) | (2 << 6) | (2 << 11)); /* clamp to edge, nearest, no mipmaps */
+    vsPut(&s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
+    vsPut(&s, 20);
+    vsPut(&s, tex);
+    vsPut(&s, FMT_B8G8R8A8 | (PIPE_TEXTURE_2D << 24));
+    vsPut(&s, 0);
+    vsPut(&s, 0);
+    vsPut(&s, 0 | (1 << 3) | (2 << 6) | (3 << 9));
+    vsPut(&s, VCMD(CCMD_SET_SAMPLER_VIEWS, 0, 3));
+    vsPut(&s, SHADER_FRAGMENT);
+    vsPut(&s, 0);
+    vsPut(&s, 20);
+    vsPut(&s, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_STATE, 9));
+    vsPut(&s, 21);
+    vsPut(&s, 2 | (2 << 3) | (2 << 6) | (2 << 11)); /* clamp to edge, nearest, no mipmaps */
     for (int i = 0; i < 7; i++) {
-        put(&s, 0);
+        vsPut(&s, 0);
     }
-    put(&s, VCMD(CCMD_BIND_SAMPLER_STATES, 0, 3));
-    put(&s, SHADER_FRAGMENT);
-    put(&s, 0);
-    put(&s, 21);
-    put(&s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
-    put(&s, 32);
-    put(&s, 0);
-    put(&s, vb);
-    put(&s, VCMD(CCMD_SET_INDEX_BUFFER, 0, 3));
-    put(&s, ib);
-    put(&s, 2);
-    put(&s, 0);
+    vsPut(&s, VCMD(CCMD_BIND_SAMPLER_STATES, 0, 3));
+    vsPut(&s, SHADER_FRAGMENT);
+    vsPut(&s, 0);
+    vsPut(&s, 21);
+    vsPut(&s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
+    vsPut(&s, 32);
+    vsPut(&s, 0);
+    vsPut(&s, vb);
+    vsPut(&s, VCMD(CCMD_SET_INDEX_BUFFER, 0, 3));
+    vsPut(&s, ib);
+    vsPut(&s, 2);
+    vsPut(&s, 0);
     clear(&s, 1, 0, 1, 1);
     draw(&s, 6, 1);
     uint32 hs[4] = {rt, vb, ib, tex};
@@ -780,17 +745,17 @@ static int tPresent(int frames) {
     uint32 t0 = ticks();
     int f = 0;
     for (; ok && f < frames; f++) {
-        struct Stream s = {words, 0, 512};
+        struct VStream s = {words, 0, 512};
         triangleVertices(verts, f * 0.05f);
         if (f == 0) {
             begin(&s, rt, fmt);
             pipelineState(&s, w, h);
             shader(&s, 14, SHADER_VERTEX, vsPass);
             shader(&s, 15, SHADER_FRAGMENT, fsColour);
-            put(&s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
-            put(&s, 32);
-            put(&s, 0);
-            put(&s, vb);
+            vsPut(&s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
+            vsPut(&s, 32);
+            vsPut(&s, 0);
+            vsPut(&s, vb);
         }
         inlineWrite(&s, vb, verts, 96);
         clear(&s, 0.15f, 0.15f, 0.2f, 1.0f);
@@ -857,6 +822,32 @@ static uint32 pat32(uint32 x, uint32 y) {
 }
 static uint16 pat16(uint32 x, uint32 y) { return (uint16)(x * 37 + y * 101 + (x ^ y) * 7); }
 
+/* a screen of the Workbench's monitor and size with that depth (32: 24 or 32 planes); NULL
+   (said) when there is none */
+static struct Screen *openDepthScreen(struct Screen *wb, int depth, BOOL compositing, const char *title) {
+    uint32 wbId = IGraphics->GetVPModeID(&wb->ViewPort), id = INVALID_ID, m = INVALID_ID;
+    while ((m = IGraphics->NextDisplayInfo(m)) != INVALID_ID && id == INVALID_ID) {
+        struct DimensionInfo dims;
+        if ((m & MONITOR_ID_MASK) == (wbId & MONITOR_ID_MASK) &&
+            IGraphics->GetDisplayInfoData(NULL, (UBYTE *)&dims, sizeof(dims), DTAG_DIMS, m) &&
+            dims.Nominal.MaxX - dims.Nominal.MinX + 1 == wb->Width &&
+            dims.Nominal.MaxY - dims.Nominal.MinY + 1 == wb->Height &&
+            (dims.MaxDepth == (uint32)depth || (depth == 32 && dims.MaxDepth == 24))) {
+            id = m;
+        }
+    }
+    struct Screen *scr =
+        id == INVALID_ID ? NULL
+                         : IIntuition->OpenScreenTags(NULL, SA_DisplayID, id, SA_Depth, depth, SA_Compositing, compositing,
+                                                      SA_Title, title, SA_ShowTitle, TRUE, SA_Type, CUSTOMSCREEN, TAG_DONE);
+    if (scr == NULL) {
+        printf("FAIL: no %d-bit screen (mode 0x%08lx)\n", depth, (unsigned long)id);
+        return NULL;
+    }
+    IDOS->Delay(25);
+    return scr;
+}
+
 static int tDirectCheck(int depth) {
     if ((IntuitionBase = IExec->OpenLibrary("intuition.library", 50)) == NULL ||
         (IIntuition = (struct IntuitionIFace *)IExec->GetInterface(IntuitionBase, "main", 1, NULL)) == NULL ||
@@ -866,29 +857,12 @@ static int tDirectCheck(int depth) {
     }
     struct Screen *wb = IIntuition->LockPubScreen(NULL), *own = NULL, *scr = wb;
     if (depth == 16 || depth == 32) {
-        /* a mode of the Workbench's monitor and size with that depth (32: 24 or 32 planes) */
-        uint32 wbId = IGraphics->GetVPModeID(&wb->ViewPort), id = INVALID_ID, m = INVALID_ID;
-        while ((m = IGraphics->NextDisplayInfo(m)) != INVALID_ID && id == INVALID_ID) {
-            struct DimensionInfo dims;
-            if ((m & MONITOR_ID_MASK) == (wbId & MONITOR_ID_MASK) &&
-                IGraphics->GetDisplayInfoData(NULL, (UBYTE *)&dims, sizeof(dims), DTAG_DIMS, m) &&
-                dims.Nominal.MaxX - dims.Nominal.MinX + 1 == wb->Width &&
-                dims.Nominal.MaxY - dims.Nominal.MinY + 1 == wb->Height &&
-                (dims.MaxDepth == (uint32)depth || (depth == 32 && dims.MaxDepth == 24))) {
-                id = m;
-            }
-        }
-        own = id == INVALID_ID ? NULL
-                               : IIntuition->OpenScreenTags(NULL, SA_DisplayID, id, SA_Depth, depth, SA_Compositing, FALSE,
-                                                            SA_Title, "vividustest directcheck", SA_ShowTitle, TRUE,
-                                                            SA_Type, CUSTOMSCREEN, TAG_DONE);
+        own = openDepthScreen(wb, depth, FALSE, "vividustest directcheck");
         if (own == NULL) {
-            printf("FAIL: no %d-bit screen (mode 0x%08lx)\n", depth, (unsigned long)id);
             IIntuition->UnlockPubScreen(NULL, wb);
             return 0;
         }
         scr = own;
-        IDOS->Delay(25);
     }
     uint32 pixf = IGraphics->GetBitMapAttr(scr->RastPort.BitMap, BMA_PIXELFORMAT);
     uint32 fmt = pixf == PIXF_R5G6B5PC ? 7 : pixf == PIXF_A8R8G8B8 ? 3 : 0;
@@ -1048,6 +1022,183 @@ static int tDirectCheck(int depth) {
     return ok;
 }
 
+/* ---- offcheck [16|32] (review 12-13, A M1): a known picture presented by the host GPU into a
+   composited window of odd width, read back from the window's own bitmap. At 16 bits, rows less
+   than 2 x width + 4 bytes apart are written in two passes (1.29: where two rows share a word, one
+   dispatch lost pixels); the width is chosen for that, and the PASS line says which way it went.
+   The library's counters are its own for the whole system: run it alone. */
+static int tOffCheck(int depth) {
+    if ((IntuitionBase = IExec->OpenLibrary("intuition.library", 50)) == NULL ||
+        (IIntuition = (struct IntuitionIFace *)IExec->GetInterface(IntuitionBase, "main", 1, NULL)) == NULL ||
+        (GfxBase = IExec->OpenLibrary("graphics.library", 54)) == NULL ||
+        (IGraphics = (struct GraphicsIFace *)IExec->GetInterface(GfxBase, "main", 1, NULL)) == NULL) {
+        return 0;
+    }
+    if (VividusBase->lib_Version == 1 && VividusBase->lib_Revision < 29) {
+        printf("FAIL: needs vividus.library 1.29 (GPU present check, GetFeatures)\n");
+        return 0;
+    }
+    struct Library *layersBase = IExec->OpenLibrary("layers.library", 54);
+    struct LayersIFace *ILayers = layersBase ? (struct LayersIFace *)IExec->GetInterface(layersBase, "main", 1, NULL) : NULL;
+    if (ILayers == NULL) {
+        printf("FAIL: no layers.library 54\n");
+        if (layersBase) {
+            IExec->CloseLibrary(layersBase);
+        }
+        return 0;
+    }
+    depth = depth == 32 ? 32 : 16;
+    struct Screen *wb = IIntuition->LockPubScreen(NULL);
+    struct Screen *scr = openDepthScreen(wb, depth, TRUE, "vividustest offcheck");
+    /* odd; layer bitmaps get rows padded to 32 pixels (seen 12-13: 640 bytes for 301), so 319 at
+       16 bits gives 640 < 2 x 319 + 4: the library writes the rows in two passes */
+    const uint32 w = 319, h = 157;
+    struct Window *win =
+        scr ? IIntuition->OpenWindowTags(NULL, WA_CustomScreen, scr, WA_Left, 201, WA_Top, 101, WA_Width, w,
+                                         WA_Height, h, WA_Borderless, TRUE, WA_SimpleRefresh, TRUE, TAG_DONE)
+            : NULL;
+    uint32 pixf = scr ? IGraphics->GetBitMapAttr(scr->RastPort.BitMap, BMA_PIXELFORMAT) : 0;
+    uint32 fmt = pixf == PIXF_R5G6B5PC ? 7 : pixf == PIXF_A8R8G8B8 ? 3 : 0;
+    uint32 bpp = fmt == 7 ? 2 : 4;
+    int ok = win != NULL && fmt != 0;
+    if (scr && !ok) {
+        printf("FAIL: no window, or screen format %lu (needs R5G6B5PC or A8R8G8B8)\n", (unsigned long)pixf);
+    }
+    if (ok && !(win->WLayer && (win->WLayer->Flags & LAYEROFFSCREEN))) {
+        printf("FAIL: the window is not composited (no off-screen layer)\n");
+        ok = 0;
+    }
+    /* the window's own bitmap, as the library finds it (presentOffscreen) */
+    int twoPass = 0;
+    struct Rectangle ob = {0, 0, -1, -1};
+    struct BitMap *lbm = NULL;
+    if (ok) {
+        ILayers->LockLayer(0, win->WLayer);
+        lbm = ILayers->GetOffScreenLayerBitMap(win->WLayer, NULL, &ob);
+        ILayers->UnlockLayer(win->WLayer);
+        if (lbm == NULL) {
+            printf("FAIL: the window has no off-screen bitmap\n");
+            ok = 0;
+        }
+    }
+    if (ok) {
+        /* (GetBitMapAttr's BMA_BYTESPERROW says 0 for these bitmaps: the lock, as the library) */
+        uint32 bpr = 0;
+        APTR lbase = NULL;
+        APTR lock = IGraphics->LockBitMapTags(lbm, LBM_BaseAddress, &lbase, LBM_BytesPerRow, &bpr, TAG_DONE);
+        if (lock) {
+            IGraphics->UnlockBitMap(lock);
+        } else {
+            printf("FAIL: the window's bitmap cannot be locked\n");
+            ok = 0;
+        }
+        printf("%lu-bit composited screen; window %lux%lu, its bitmap %ldx%ld, %lu bytes a row\n",
+               (unsigned long)(bpp * 8), (unsigned long)w, (unsigned long)h, (long)(ob.MaxX - ob.MinX + 1),
+               (long)(ob.MaxY - ob.MinY + 1), (unsigned long)bpr);
+        twoPass = ok && bpp == 2 && bpr < 2 * w + 4; /* as the library decides (gpuPresentRaw) */
+    }
+    int way[2] = {-1, -1}; /* per flags: 0 right, 1 upside down, -1 wrong */
+    uint8 *got = ok ? IExec->AllocVecTags(w * h * bpp, AVT_Type, MEMF_SHARED, TAG_DONE) : NULL;
+    ok = ok && got;
+    for (uint32 flags = 0; ok && flags <= 1; flags++) {
+        /* the window first black, so that a pixel the present skipped shows */
+        IGraphics->SetRPAttrs(win->RPort, RPTAG_APenColor, 0xFF000000, TAG_DONE);
+        IGraphics->RectFill(win->RPort, 0, 0, w - 1, h - 1);
+        struct VGPUResourceParams p = {PIPE_TEXTURE_2D, fmt, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, w, h, 1, 1, 0, 0,
+                                       flags, w * h * bpp};
+        uint32 rt = 0;
+        ok = check("CreateResource", IVividus->CreateResource(S, CTX, &p, &rt));
+        uint8 *t = ok ? IVividus->MapResource(S, rt) : NULL;
+        ok = ok && t;
+        for (uint32 y = 0; ok && y < h; y++) {
+            for (uint32 x = 0; x < w; x++) {
+                if (bpp == 4) {
+                    ((uint32 *)t)[y * w + x] = pat32(x, y);
+                } else {
+                    uint16 v = pat16(x, y);
+                    t[2 * (y * w + x)] = (uint8)v;
+                    t[2 * (y * w + x) + 1] = (uint8)(v >> 8);
+                }
+            }
+        }
+        struct VGPUBox box = {0, 0, 0, w, h, 1};
+        ok = ok && check("TransferToHost", IVividus->TransferToHost(S, CTX, rt, &box, 0, w * bpp, 0, 0)) &&
+             check("Wait", IVividus->Wait(S, rt, 5000));
+        struct VGPUFeatures f0, f1;
+        memset(&f0, 0, sizeof(f0));
+        memset(&f1, 0, sizeof(f1));
+        f0.structSize = f1.structSize = sizeof(f0);
+        /* the first frame of a session goes through a transfer while the library checks the
+           host's GPU present on it (1.29): one present first, then the checked one */
+        ok = ok && check("PresentToRastPort", IVividus->PresentToRastPort(S, CTX, rt, &box, win->RPort, 0, 0));
+        IVividus->PresentFinish(S);
+        IGraphics->RectFill(win->RPort, 0, 0, w - 1, h - 1);
+        IVividus->GetFeatures(&f0);
+        ok = ok && check("PresentToRastPort", IVividus->PresentToRastPort(S, CTX, rt, &box, win->RPort, 0, 0));
+        IVividus->PresentFinish(S);
+        IVividus->GetFeatures(&f1);
+        if (ok) {
+            IGraphics->ReadPixelArray(win->RPort, 0, 0, got, 0, 0, w * bpp, pixf, w, h);
+        }
+        uint32 bad = 0, badFlip = 0;
+        for (uint32 y = 0; ok && y < h; y++) {
+            for (uint32 x = 0; x < w; x++) {
+                const uint8 *a = got + (y * w + x) * bpp;
+                uint8 want[4], flip[4];
+                if (bpp == 4) {
+                    uint32 v = pat32(x, y), u = pat32(x, h - 1 - y);
+                    memcpy(want, &v, 4);
+                    memcpy(flip, &u, 4);
+                    want[0] = flip[0] = a[0]; /* alpha as the bitmap keeps it */
+                } else {
+                    uint16 v = pat16(x, y), u = pat16(x, h - 1 - y);
+                    want[0] = (uint8)v;
+                    want[1] = (uint8)(v >> 8);
+                    flip[0] = (uint8)u;
+                    flip[1] = (uint8)(u >> 8);
+                }
+                if (memcmp(a, want, bpp) && bad++ < 3 && badFlip == 0) {
+                    printf("  pixel %lu,%lu: got %02x%02x%02x%02x, want %02x%02x%02x%02x\n", (unsigned long)x,
+                           (unsigned long)y, a[0], a[1], bpp == 4 ? a[2] : 0, bpp == 4 ? a[3] : 0, want[0], want[1],
+                           bpp == 4 ? want[2] : 0, bpp == 4 ? want[3] : 0);
+                }
+                badFlip += memcmp(a, flip, bpp) != 0;
+            }
+        }
+        uint32 dGpu = f1.presentsGpu - f0.presentsGpu, dXfer = f1.presentsTransfer - f0.presentsTransfer;
+        printf("flags %lu: %s; picture %s (%lu wrong)\n", (unsigned long)flags,
+               dGpu ? "written by the host GPU" : dXfer ? "by a transfer (no GPU present)" : "another way",
+               bad == 0 ? "right" : badFlip == 0 ? "upside down" : "WRONG", (unsigned long)(bad < badFlip ? bad : badFlip));
+        if (ok && dGpu == 0) {
+            printf("FAIL: not written by the host GPU (needs blob board memory, ENV:Vividus/GpuPresent not 0)\n");
+            ok = 0;
+        }
+        /* an uploaded frame comes out the right way up with either row order (virglrenderer
+           turns a Y_0_TOP texture's rows over going in and coming out; the GPU present matches
+           the transfer) */
+        way[flags] = bad == 0 ? 0 : badFlip == 0 ? 1 : -1;
+        ok = ok && way[flags] == 0;
+        if (rt) {
+            IVividus->DestroyResource(S, rt);
+        }
+    }
+    if (got) {
+        IExec->FreeVec(got);
+    }
+    if (win) {
+        IIntuition->CloseWindow(win);
+    }
+    if (scr) {
+        IIntuition->CloseScreen(scr);
+    }
+    IIntuition->UnlockPubScreen(NULL, wb);
+    IExec->DropInterface((struct Interface *)ILayers);
+    IExec->CloseLibrary(layersBase);
+    printf("%s%s\n", ok ? "PASS: the picture is in the window's bitmap" : "FAIL",
+           ok && bpp == 2 ? (twoPass ? " (rows written in two passes)" : " (one pass: the two-pass case not reached)") : "");
+    return ok;
+}
+
 /* A window closed while its picture may still be in flight: the library must drop the picture
    and carry on (no blit into the closed window, no hang). */
 static int tAsyncClose(int rounds) {
@@ -1066,6 +1217,9 @@ static int tAsyncClose(int rounds) {
     const uint32 w = 320, h = 240;
     struct VGPUResourceParams p = {PIPE_TEXTURE_2D, fmt, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, w, h, 1, 1, 0, 0, 0, 0};
     uint32 rt = 0, words[64];
+    if (fmt == 0) {
+        printf("FAIL: screen format %lu not supported\n", (unsigned long)pixf); /* (as tPresent: rig_tests knows it) */
+    }
     int ok = fmt != 0 && check("CreateResource (colour buffer)", IVividus->CreateResource(S, CTX, &p, &rt));
     int r = 0;
     for (; ok && r < rounds; r++) {
@@ -1077,7 +1231,7 @@ static int tAsyncClose(int rounds) {
             ok = 0;
             break;
         }
-        struct Stream s = {words, 0, 64};
+        struct VStream s = {words, 0, 64};
         begin(&s, rt, fmt);
         clear(&s, (r & 1) ? 0.8f : 0.1f, 0.3f, 0.5f, 1.0f);
         uint32 hs[1] = {rt};
@@ -1167,17 +1321,17 @@ static int tPresentProf(int n) {
                            "whole frame: submit + Present (as \"present\")",
                            "WritePixelArray from main memory (window size)"};
     for (int i = 0; ok && i < n; i++) {
-        struct Stream s = {words, 0, 512};
+        struct VStream s = {words, 0, 512};
         triangleVertices(verts, i * 0.05f);
         if (i == 0) {
             begin(&s, rt0, fmt);
             pipelineState(&s, w, h);
             shader(&s, 14, SHADER_VERTEX, vsPass);
             shader(&s, 15, SHADER_FRAGMENT, fsColour);
-            put(&s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
-            put(&s, 32);
-            put(&s, 0);
-            put(&s, vb);
+            vsPut(&s, VCMD(CCMD_SET_VERTEX_BUFFERS, 0, 3));
+            vsPut(&s, 32);
+            vsPut(&s, 0);
+            vsPut(&s, vb);
         }
         inlineWrite(&s, vb, verts, 96);
         clear(&s, 0.15f, 0.15f, 0.2f, 1.0f);
@@ -1282,43 +1436,43 @@ static uint32 badWords(volatile uint32 *p, uint32 words, uint32 seed) {
     }
     return bad;
 }
-static void copyRegion(struct Stream *st, uint32 dst, uint32 src, uint32 bytes) {
-    put(st, VCMD(17 /* RESOURCE_COPY_REGION */, 0, 13));
-    put(st, dst);
-    put(st, 0);
-    put(st, 0);
-    put(st, 0);
-    put(st, 0);
-    put(st, src);
-    put(st, 0);
-    put(st, 0);
-    put(st, 0);
-    put(st, 0);
-    put(st, bytes);
-    put(st, 1);
-    put(st, 1);
+static void copyRegion(struct VStream *st, uint32 dst, uint32 src, uint32 bytes) {
+    vsPut(st, VCMD(17 /* RESOURCE_COPY_REGION */, 0, 13));
+    vsPut(st, dst);
+    vsPut(st, 0);
+    vsPut(st, 0);
+    vsPut(st, 0);
+    vsPut(st, 0);
+    vsPut(st, src);
+    vsPut(st, 0);
+    vsPut(st, 0);
+    vsPut(st, 0);
+    vsPut(st, 0);
+    vsPut(st, bytes);
+    vsPut(st, 1);
+    vsPut(st, 1);
 }
-static void copyAt(struct Stream *st, uint32 dst, uint32 dx, uint32 src, uint32 sx, uint32 bytes) {
-    put(st, VCMD(17 /* RESOURCE_COPY_REGION */, 0, 13));
-    put(st, dst);
-    put(st, 0);
-    put(st, dx);
-    put(st, 0);
-    put(st, 0);
-    put(st, src);
-    put(st, 0);
-    put(st, sx);
-    put(st, 0);
-    put(st, 0);
-    put(st, bytes);
-    put(st, 1);
-    put(st, 1);
+static void copyAt(struct VStream *st, uint32 dst, uint32 dx, uint32 src, uint32 sx, uint32 bytes) {
+    vsPut(st, VCMD(17 /* RESOURCE_COPY_REGION */, 0, 13));
+    vsPut(st, dst);
+    vsPut(st, 0);
+    vsPut(st, dx);
+    vsPut(st, 0);
+    vsPut(st, 0);
+    vsPut(st, src);
+    vsPut(st, 0);
+    vsPut(st, sx);
+    vsPut(st, 0);
+    vsPut(st, 0);
+    vsPut(st, bytes);
+    vsPut(st, 1);
+    vsPut(st, 1);
 }
 /* Numbers for the shared-memory board design: a GPU round trip, a large copy inside the blob,
    the same copy row by row, and the blob as the backing of a texture (the display path). */
 static int blobTimings(uint32 blob, volatile uint32 *p, uint32 size) {
     static uint32 big[400 * 14 + 16];
-    struct Stream st = {big, 0, sizeof(big) / 4};
+    struct VStream st = {big, 0, sizeof(big) / 4};
     uint64 fence = 0, t0, t1;
     int ok = 1, n;
     t0 = usNow();
@@ -1566,52 +1720,46 @@ static const char *csCopy =
     "ENDIF\n"
     "END\n";
 
-#define CCMD_SET_CONSTANT_BUFFER 12
-#define CCMD_SET_SHADER_BUFFERS 34
-#define CCMD_MEMORY_BARRIER 36
-#define CCMD_LAUNCH_GRID 37
-#define SHADER_COMPUTE 5
-
 /* one rectangle: d0/s0 byte offsets of the first pixel, pitches, width in bytes, rows, op */
 static uint32 gpuBarrier = 3; /* MEMORY_BARRIER after each dispatch (0: none) */
-static void gpuCopyCmd(struct Stream *st, uint32 size, uint32 d0, uint32 dp, uint32 s0, uint32 sp, uint32 wb,
+static void gpuCopyCmd(struct VStream *st, uint32 size, uint32 d0, uint32 dp, uint32 s0, uint32 sp, uint32 wb,
                        uint32 h, uint32 op) {
     uint32 k8 = op & 8 ? ~0u : 0, k4 = op & 4 ? ~0u : 0, k2 = op & 2 ? ~0u : 0, k1 = op & 1 ? ~0u : 0;
     uint32 split = h > 1 && dp - wb < 4; /* rows share edge words: even rows, then odd rows */
     uint32 words = (3 + wb + 3) / 4;
     for (uint32 pass = 0; pass <= split; pass++) {
         uint32 rows = split ? (h + 1 - pass) / 2 : h;
-        put(st, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 16));
-        put(st, SHADER_COMPUTE);
-        put(st, 0);
-        put(st, d0);
-        put(st, dp);
-        put(st, s0);
-        put(st, sp);
-        put(st, wb);
-        put(st, size - 8);
-        put(st, (k8 != k4 || k2 != k1) ? 1 : 0);
-        put(st, 0);
-        put(st, k8);
-        put(st, k4);
-        put(st, k2);
-        put(st, k1);
-        put(st, split ? 2 : 1);
-        put(st, pass);
-        put(st, 0);
-        put(st, 0);
-        put(st, VCMD(CCMD_LAUNCH_GRID, 0, 8));
-        put(st, 64);
-        put(st, 1);
-        put(st, 1);
-        put(st, (words + 63) / 64);
-        put(st, rows);
-        put(st, 1);
-        put(st, 0);
-        put(st, 0);
+        vsPut(st, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 16));
+        vsPut(st, SHADER_COMPUTE);
+        vsPut(st, 0);
+        vsPut(st, d0);
+        vsPut(st, dp);
+        vsPut(st, s0);
+        vsPut(st, sp);
+        vsPut(st, wb);
+        vsPut(st, size - 8);
+        vsPut(st, (k8 != k4 || k2 != k1) ? 1 : 0);
+        vsPut(st, 0);
+        vsPut(st, k8);
+        vsPut(st, k4);
+        vsPut(st, k2);
+        vsPut(st, k1);
+        vsPut(st, split ? 2 : 1);
+        vsPut(st, pass);
+        vsPut(st, 0);
+        vsPut(st, 0);
+        vsPut(st, VCMD(CCMD_LAUNCH_GRID, 0, 8));
+        vsPut(st, 64);
+        vsPut(st, 1);
+        vsPut(st, 1);
+        vsPut(st, (words + 63) / 64);
+        vsPut(st, rows);
+        vsPut(st, 1);
+        vsPut(st, 0);
+        vsPut(st, 0);
         if (gpuBarrier) {
-            put(st, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
-            put(st, gpuBarrier); /* 2 shader buffers, 1 mapped buffers */
+            vsPut(st, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
+            vsPut(st, gpuBarrier); /* 2 shader buffers, 1 mapped buffers */
         }
     }
 }
@@ -1645,19 +1793,19 @@ static int tGpuCopy(uint32 cases) {
     uint8 *p = IVividus->MapBlob(S, blob, &info);
     uint8 *ref = IExec->AllocVecTags(size, AVT_Type, MEMF_SHARED, TAG_DONE);
     static uint32 w[16384];
-    struct Stream st = {w, 0, 16384};
+    struct VStream st = {w, 0, 16384};
     uint64 fence = 0, t0, t1;
     int ok = p && ref;
     if (ok) {
         uint32 at = st.n;
         shader(&st, 1, SHADER_COMPUTE, csCopy);
         st.w[at + 4] = W(1024); /* the token budget (shader() writes 256) */
-        put(&st, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
-        put(&st, SHADER_COMPUTE);
-        put(&st, 0);
-        put(&st, 0);
-        put(&st, size);
-        put(&st, blob);
+        vsPut(&st, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
+        vsPut(&st, SHADER_COMPUTE);
+        vsPut(&st, 0);
+        vsPut(&st, 0);
+        vsPut(&st, size);
+        vsPut(&st, blob);
         ok = submit(&st, &blob, 1, &fence) && check("WaitFence", IVividus->WaitFence(S, fence, 5000));
     }
     /* random rectangles: sources in the first half, destinations in the second */
@@ -1779,8 +1927,8 @@ static int tGpuCopy(uint32 cases) {
             for (int n = 0; n < 10; n++) {
                 gpuCopyCmd(&st, size, size / 2, wb, 0, wb, wb, h, 0xC);
             }
-            put(&st, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
-            put(&st, 1);
+            vsPut(&st, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
+            vsPut(&st, 1);
             t0 = usNow();
             ok = ok && submit(&st, &blob, 1, &fence) && check("WaitFence", IVividus->WaitFence(S, fence, 5000));
             t1 = usNow();
@@ -1824,7 +1972,7 @@ static int tGpuBind(uint32 mb) {
     }
     uint8 *p = IVividus->MapBlob(S, blob, &info);
     static uint32 w[4096];
-    struct Stream st = {w, 0, 4096};
+    struct VStream st = {w, 0, 4096};
     uint64 fence = 0;
     uint32 at = st.n;
     shader(&st, 1, SHADER_COMPUTE, csCopy);
@@ -1834,12 +1982,12 @@ static int tGpuBind(uint32 mb) {
         int n = 0;
         for (; n < 50; n++) {
             if (pass > 0 || n == 0) { /* pass 0: bound once; pass 1: rebound per dispatch; pass 2: 64 KB window */
-                put(&st, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
-                put(&st, SHADER_COMPUTE);
-                put(&st, 0);
-                put(&st, 0);
-                put(&st, pass == 2 ? 65536 : size);
-                put(&st, blob);
+                vsPut(&st, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
+                vsPut(&st, SHADER_COMPUTE);
+                vsPut(&st, 0);
+                vsPut(&st, 0);
+                vsPut(&st, pass == 2 ? 65536 : size);
+                vsPut(&st, blob);
             }
             gpuCopyCmd(&st, pass == 2 ? 65536 : size, 4096, 64, 0, 64, 64, 1, 0xC);
             if (!submit(&st, &blob, 1, &fence) || !check("WaitFence", IVividus->WaitFence(S, fence, 5000))) {
@@ -1867,7 +2015,7 @@ static int tGpuSwitch(void) {
     }
     IVividus->MapBlob(S, blob, &info);
     static uint32 w[4096];
-    struct Stream st = {w, 0, 4096};
+    struct VStream st = {w, 0, 4096};
     uint64 fence = 0;
     /* the same shader and buffer in both contexts (a blob is attached to the context that made it:
        the second gets its own small buffer) */
@@ -1881,12 +2029,12 @@ static int tGpuSwitch(void) {
         uint32 at = st.n;
         shader(&st, 1, SHADER_COMPUTE, csCopy);
         st.w[at + 4] = W(1024);
-        put(&st, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
-        put(&st, SHADER_COMPUTE);
-        put(&st, 0);
-        put(&st, 0);
-        put(&st, c ? 65536 : size);
-        put(&st, c ? nb : blob);
+        vsPut(&st, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
+        vsPut(&st, SHADER_COMPUTE);
+        vsPut(&st, 0);
+        vsPut(&st, 0);
+        vsPut(&st, c ? 65536 : size);
+        vsPut(&st, c ? nb : blob);
         uint32 h = c ? nb : blob;
         if (!check("Submit", IVividus->Submit(S, c ? ctx2 : CTX, st.w, st.n, &h, 1, &fence)) ||
             !check("WaitFence", IVividus->WaitFence(S, fence, 5000))) {
@@ -2038,33 +2186,33 @@ static const char *csPresent16 =
     "ENDIF\n"
     "END\n";
 
-static void presentCmd(struct Stream *st, uint32 d0, uint32 dp, uint32 w, uint32 h, uint32 sx, uint32 sy,
+static void presentCmd(struct VStream *st, uint32 d0, uint32 dp, uint32 w, uint32 h, uint32 sx, uint32 sy,
                        uint32 flip, uint32 texH, uint32 bpp, uint32 lim) {
     uint32 words = bpp == 4 ? w : (2 + 2 * w + 3) / 4;
-    put(st, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 12));
-    put(st, SHADER_COMPUTE);
-    put(st, 0);
-    put(st, d0);
-    put(st, dp);
-    put(st, w);
-    put(st, h);
-    put(st, sx);
-    put(st, sy);
-    put(st, texH - 1 - sy); /* flipped: texel row texH - 1 - sy - y */
-    put(st, 0);
-    put(st, 1);
-    put(st, 0);
-    put(st, lim);
-    put(st, flip ? ~0u : 0);
-    put(st, VCMD(CCMD_LAUNCH_GRID, 0, 8));
-    put(st, 64);
-    put(st, 1);
-    put(st, 1);
-    put(st, (words + 63) / 64);
-    put(st, h);
-    put(st, 1);
-    put(st, 0);
-    put(st, 0);
+    vsPut(st, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 12));
+    vsPut(st, SHADER_COMPUTE);
+    vsPut(st, 0);
+    vsPut(st, d0);
+    vsPut(st, dp);
+    vsPut(st, w);
+    vsPut(st, h);
+    vsPut(st, sx);
+    vsPut(st, sy);
+    vsPut(st, texH - 1 - sy); /* flipped: texel row texH - 1 - sy - y */
+    vsPut(st, 0);
+    vsPut(st, 1);
+    vsPut(st, 0);
+    vsPut(st, lim);
+    vsPut(st, flip ? ~0u : 0);
+    vsPut(st, VCMD(CCMD_LAUNCH_GRID, 0, 8));
+    vsPut(st, 64);
+    vsPut(st, 1);
+    vsPut(st, 1);
+    vsPut(st, (words + 63) / 64);
+    vsPut(st, h);
+    vsPut(st, 1);
+    vsPut(st, 0);
+    vsPut(st, 0);
 }
 
 static int tGpuPresent(void) {
@@ -2075,11 +2223,12 @@ static int tGpuPresent(void) {
     }
     uint8 *p = IVividus->MapBlob(S, blob, &info);
     static uint32 w[4096];
-    struct Stream st = {w, 0, 4096};
+    struct VStream st = {w, 0, 4096};
     uint64 fence = 0;
     int ok = p != NULL;
     static const uint32 fmts[2] = {3 /* A8R8G8B8_UNORM */, 7 /* B5G6R5_UNORM */};
     const uint32 TW = 300, TH = 200;
+    uint32 wrong = 0; /* bytes off where the kernel must match: rows flipped for a Y_0_TOP frame only */
     for (int f = 0; ok && f < 4; f++) { /* f & 1: format; f & 2: created with VIRGL_RESOURCE_Y_0_TOP */
         uint32 fmt = fmts[f & 1], bpp = (f & 1) == 0 ? 4 : 2;
         /* the "frame": a texture with its own backing, filled with a pattern and uploaded */
@@ -2117,33 +2266,33 @@ static int tGpuPresent(void) {
             uint32 at = st.n;
             shader(&st, sh + flip * 10, SHADER_COMPUTE, (f & 1) == 0 ? csPresent32 : csPresent16);
             st.w[at + 4] = W(1024);
-            put(&st, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
-            put(&st, view + flip * 10);
-            put(&st, tex);
-            put(&st, fmt | (PIPE_TEXTURE_2D << 24));
-            put(&st, 0);
-            put(&st, 0);
-            put(&st, 0 | (1 << 3) | (2 << 6) | (3 << 9));
-            put(&st, VCMD(CCMD_SET_SAMPLER_VIEWS, 0, 3));
-            put(&st, SHADER_COMPUTE);
-            put(&st, 0);
-            put(&st, view + flip * 10);
-            put(&st, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_STATE, 9));
-            put(&st, samp + flip * 10);
-            put(&st, 2 | (2 << 3) | (2 << 6) | (2 << 11));
+            vsPut(&st, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6));
+            vsPut(&st, view + flip * 10);
+            vsPut(&st, tex);
+            vsPut(&st, fmt | (PIPE_TEXTURE_2D << 24));
+            vsPut(&st, 0);
+            vsPut(&st, 0);
+            vsPut(&st, 0 | (1 << 3) | (2 << 6) | (3 << 9));
+            vsPut(&st, VCMD(CCMD_SET_SAMPLER_VIEWS, 0, 3));
+            vsPut(&st, SHADER_COMPUTE);
+            vsPut(&st, 0);
+            vsPut(&st, view + flip * 10);
+            vsPut(&st, VCMD(CCMD_CREATE_OBJECT, OBJ_SAMPLER_STATE, 9));
+            vsPut(&st, samp + flip * 10);
+            vsPut(&st, 2 | (2 << 3) | (2 << 6) | (2 << 11));
             for (int i = 0; i < 7; i++) {
-                put(&st, 0);
+                vsPut(&st, 0);
             }
-            put(&st, VCMD(CCMD_BIND_SAMPLER_STATES, 0, 3));
-            put(&st, SHADER_COMPUTE);
-            put(&st, 0);
-            put(&st, samp + flip * 10);
-            put(&st, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
-            put(&st, SHADER_COMPUTE);
-            put(&st, 0);
-            put(&st, 0);
-            put(&st, size);
-            put(&st, blob);
+            vsPut(&st, VCMD(CCMD_BIND_SAMPLER_STATES, 0, 3));
+            vsPut(&st, SHADER_COMPUTE);
+            vsPut(&st, 0);
+            vsPut(&st, samp + flip * 10);
+            vsPut(&st, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
+            vsPut(&st, SHADER_COMPUTE);
+            vsPut(&st, 0);
+            vsPut(&st, 0);
+            vsPut(&st, size);
+            vsPut(&st, blob);
             presentCmd(&st, oy * dp + ox * bpp, dp, bw, bh, sx, sy, flip, TH, bpp, size - 8);
             uint32 hs[2] = {blob, tex};
             ok = submit(&st, hs, 2, &fence) && check("WaitFence", IVividus->WaitFence(S, fence, 5000));
@@ -2163,12 +2312,17 @@ static int tGpuPresent(void) {
                        (unsigned long)(firstBad % dp), p[firstBad], ref[firstBad]);
             }
             printf("\n");
+            if (flip == ((f & 2) ? 1 : 0)) {
+                wrong += bad;
+            }
         }
         IExec->FreeVec(ref);
         IVividus->DestroyResource(S, tex);
     }
     IVividus->UnmapBlob(S, blob);
     IVividus->DestroyResource(S, blob);
+    ok = ok && wrong == 0;
+    printf("%s\n", ok ? "PASS: the kernel writes what the transfer gives (flipped for Y_0_TOP frames only)" : "FAIL");
     return ok;
 }
 
@@ -2206,7 +2360,7 @@ static int tBlob(uint32 mb) {
     /* CPU -> GPU: the blob (pattern 1) copied by the GPU into a normal buffer, read back */
     nb = vbCreate(size);
     uint32 w[64];
-    struct Stream st = {w, 0, 64};
+    struct VStream st = {w, 0, 64};
     copyRegion(&st, nb, blob, size);
     uint32 hs[2] = {blob, nb};
     uint64 fence = 0;
@@ -2352,6 +2506,8 @@ int main(int argc, char **argv) {
             ok = tAsyncClose(arg > 0 ? arg : 30);
         } else if (strcmp(cmd, "blob") == 0) {
             ok = tBlob(argc > 2 ? atoi(argv[2]) : 4);
+        } else if (strcmp(cmd, "offcheck") == 0) {
+            ok = tOffCheck(arg);
         } else if (strcmp(cmd, "directcheck") == 0) {
             ok = tDirectCheck(arg);
         } else if (strcmp(cmd, "gpupresent") == 0) {
@@ -2365,7 +2521,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(cmd, "presentprof") == 0) {
             ok = tPresentProf(arg > 0 ? arg : 100);
         } else {
-            printf("usage: vividustest status|caps|clear|tri|bad|stress [n]|tex [size]|leak|hold|present [frames]|directcheck [16|32]|presentprof [n [w h]]|presentasync [frames]|asyncclose [n]|blob [MB]|gpucopy [n]|expunge\n");
+            printf("usage: vividustest status|caps|clear|tri|bad|stress [n]|tex [size]|leak|hold|present [frames]|directcheck [16|32]|offcheck [16|32]|presentprof [n [w h]]|presentasync [frames]|asyncclose [n]|blob [MB]|gpucopy [n]|expunge\n");
             ok = 0;
         }
     }

@@ -359,41 +359,23 @@ void vgc_ComposeScan(struct VGC *v) {
     v->composeWrapped = shown;
 }
 
-/* the rectangle the compositor wrote since the last call, into pending */
-void vgc_TakeComposed(struct VGC *v, WORD *pending) {
-    WORD r[4];
-    /* last time's area once more: compose.task may still have been writing it then */
+/* the rectangles the compositor wrote since the last call: out[0] last time's area once more
+   (compose.task may still have been writing it then), out[1] the new one; empty: [2] < [0] */
+void vgc_TakeComposed(struct VGC *v, WORD out[2][4]) {
     WORD *a = v->composeAgain;
-    if (a[2] >= a[0]) {
-        if (pending[2] < pending[0]) {
-            pending[0] = a[0], pending[1] = a[1], pending[2] = a[2], pending[3] = a[3];
-        } else {
-            pending[0] = a[0] < pending[0] ? a[0] : pending[0];
-            pending[1] = a[1] < pending[1] ? a[1] : pending[1];
-            pending[2] = a[2] > pending[2] ? a[2] : pending[2];
-            pending[3] = a[3] > pending[3] ? a[3] : pending[3];
-        }
-        a[0] = a[1] = 0;
-        a[2] = a[3] = -1;
-    }
+    out[0][0] = a[0], out[0][1] = a[1], out[0][2] = a[2], out[0][3] = a[3];
+    a[0] = a[1] = 0;
+    a[2] = a[3] = -1;
     v->IExec->Forbid();
     WORD *d = v->composeDirty;
+    WORD *r = out[1];
     r[0] = d[0], r[1] = d[1], r[2] = d[2], r[3] = d[3];
     d[0] = d[1] = 0;
     d[2] = d[3] = -1;
     v->IExec->Permit();
-    if (r[2] < r[0]) {
-        return;
+    if (r[2] >= r[0]) {
+        a[0] = r[0], a[1] = r[1], a[2] = r[2], a[3] = r[3];
     }
-    a[0] = r[0], a[1] = r[1], a[2] = r[2], a[3] = r[3];
-    if (pending[2] < pending[0]) {
-        pending[0] = r[0], pending[1] = r[1], pending[2] = r[2], pending[3] = r[3];
-        return;
-    }
-    pending[0] = r[0] < pending[0] ? r[0] : pending[0];
-    pending[1] = r[1] < pending[1] ? r[1] : pending[1];
-    pending[2] = r[2] > pending[2] ? r[2] : pending[2];
-    pending[3] = r[3] > pending[3] ? r[3] : pending[3];
 }
 
 /* the scan task: one scan at its start, then one per signal (vgc_ComposeScanLater) */

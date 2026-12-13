@@ -12,13 +12,17 @@ STRIP = ppc-amigaos-strip --strip-all -R .comment
 CFLAGS = $(EXTRA) -O2 -Wall -Wextra -Wno-unused-parameter -fno-builtin -nostdlib -nostartfiles \
 	-Iinclude -I../library/include
 SRC = src/lib.c src/board.c src/init.c src/display.c src/flush.c src/blit.c src/compose.c src/gpu.c src/composite.c src/host2d.c src/clut.c
-HDR = src/vgc.h include/vgcboard.h include/celeritas_accel.h ../library/include/interfaces/vividus.h ../library/include/libraries/vividus.h
+HDR = src/vgc.h include/vgcboard.h include/celeritas_accel.h ../library/include/interfaces/vividus.h ../library/include/libraries/vividus.h ../library/include/private/virgl_stream.h
 
 in-docker: build/vividus.chip
 
 build/vividus.chip: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) -o $@.debug $(SRC) -lgcc
 	$(STRIP) -o $@ $@.debug
+
+# a test build into OUT (tools/build_variants.sh, inside the image): make variant EXTRA=-D... OUT=...
+variant:
+	$(CC) $(CFLAGS) -o $(OUT) $(SRC) -lgcc
 
 clean:
 	rm -rf build

@@ -9,10 +9,15 @@ virtio-gpu DRM interface that Mesa's Linux winsys uses.
 
 - `include/libraries/vividus.h`: constants, error codes, structures.
 - `include/interfaces/vividus.h`, `include/proto/vividus.h`: the interface.
-- `src/vgpu.c`: the library (no C library, built with `-nostdlib`).
+- `src/vgpu.c`: the library (no C library, built with `-nostdlib`); 1.31: its topics in
+  `src/vgpu_*.c`, included by `vgpu.c` in order (one translation unit: everything stays static;
+  `vgpu.c`'s head comment lists them).
+- `include/private/virgl_stream.h`: the virgl command stream as Vividus's own code builds it
+  (the library's GPU present, vividus.chip, vividustest); not part of the interface.
 - `tests/vividustest.c`: the test program.
 - `make`: builds `build/vividus.library` and `build/vividustest` in walkero's os4-gcc15 Docker
-  image (needs `sudo docker`).
+  image (needs `sudo docker`). `make variant EXTRA=-D... OUT=...` (inside the image) is a test
+  build; `tools/build_variants.sh` builds every test switch of the library and the chip.
 - `LICENSE`: the library and its SDK headers are MIT.
 
 ## Methods
@@ -76,13 +81,17 @@ blocks whose physical addresses are known, so a command costs no allocation and 
 Up to 32 small (4 KB) and 8 large (64 KB) entries are kept; larger requests are allocated and
 mapped for DMA one by one.
 
-**Nudge:** QEMU before 11.0 signals fences only when it polls virglrenderer,
-after each queue notify or every 10 ms. While a task waits, the library notifies the queue every
+**Nudge:** QEMU signals fences only when it polls virglrenderer, after each queue notify or every
+10 ms, unless virglrenderer reports them itself: QEMU 11 with virglrenderer 1.1.2 or later, and only
+with an EGL display (egl-headless, or SDL/GTK on EGL; review 12-13, D L9). Windows and macOS hosts
+usually poll. While a task waits, the library notifies the queue every
 `ENV:Vividus/NudgeUs` microseconds (default 1000, 1.20: 100 to 100000), so fences are noticed sooner.
 1.20: the first notify only after one such step without an answer (each notify stops the guest
 CPU while QEMU runs the commands before it; with QEMU 11 nearly every wait ends within the step).
-`ENV:Vividus/Nudge` = 0 turns it off (1.18: also when set after the boot, for the next session). QEMU 11
-signals fences from its own thread and ignores the empty notify.
+`ENV:Vividus/Nudge` = 0 turns it off (1.18: also when set after the boot, for the next session). Where
+QEMU signals fences from its own thread it ignores the empty notify: measured on such a host (Linux,
+egl-headless) 22-70 nudges a second at about 12 us each, and on or off made no difference
+(docs/gl_profile.md), so the nudge stays on for the hosts that poll.
 
 **Notifies (1.18):** under TCG each guest access to a device register takes QEMU's big lock,
 which QEMU's main thread holds while it runs the device's commands, so a queue notify made

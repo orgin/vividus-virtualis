@@ -1,4 +1,4 @@
-probe/probe
+docs/attic/probe/probe
 library/build/
 dist/
 chip/build/
@@ -22,3 +22,4 @@ tools/timertest/timertest
 tools/private/iconlike/iconlike
 tools/guestprof/pcname
 __pycache__/
+tools/scrdump/scrdump

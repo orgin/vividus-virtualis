@@ -28,10 +28,6 @@ static const struct {
     UBYTE depth;
 } depths[] = {{MC_CHUNKY, 8}, {MC_HICOLOR, 16}, {MC_TRUEALPHA, 32}};
 
-void vgc_Log(const char *fmt, ...) {
-    (void)fmt; /* LOG() is a macro over DebugPrintF; this keeps the prototype */
-}
-
 static BOOL resolutionExists(struct BoardInfo *bi, UWORD w, UWORD h) {
     struct ExecIFace *IExec = g_IExec;
     for (struct Node *n = IExec->GetHead((struct List *)&bi->ResolutionsList); n; n = IExec->GetSucc(n)) {

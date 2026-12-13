@@ -10,17 +10,18 @@ virgl (3D on the host's GPU). The parts:
   monitor `DEVS:Monitors/Vividus`): the virtio-gpu as AmigaOS's only graphics card.
 - `tools/vividusprobe/`: **vividusprobe**, a Shell command that lists what the drivers use on a
   system and why where something is off (for test reports).
-- `probe/`: the first probe of the device, `tools/`: test programs and helpers (`mkkick.py`
-  adds vividus.chip to a Kickstart).
+- `tools/`: test programs and helpers (`mkkick.py` adds vividus.chip to a Kickstart).
+- `docs/attic/`: code kept for reference only, among it `probe/`, the first probe of the device.
 
 vividus.chip and vividus.library work without any mesa.library: the Workbench and 2D on the
 virtio-gpu. vividus.library is also what a virgl driver in Mesa needs for OpenGL on the host's
 GPU, but no released mesa.library uses it: kas1e's `mesa.library` has no virgl driver and is not
 compatible with Vividus.
 
-## The probe (`probe/probe.c`)
+## The probe (`docs/attic/probe/probe.c`)
 
-The first test of the device, in five stages:
+The first test of the device, in five stages (kept for reference: the drivers grew out of it,
+and it is no longer tested):
 
 1. Find and map the device: find PCI 1af4:1050, fix the 64-bit BAR whose upper half
    AmigaOS leaves at `0xffffffff`, read the virtio registers. Pass: VIRGL + VERSION_1.
@@ -79,7 +80,7 @@ Rules that follow, for the probe and the driver:
   (and `blob=true,hostmem=256M` for the shared board memory) and a display with OpenGL, for
   example `-display sdl,gl=on`. QEMU must be built with virgl: `qemu-system-ppc -device help`
   lists `virtio-gpu-gl-pci`.
-- Build: `./build.sh` (needs `sudo docker`), then copy `probe/probe` to the guest and run
+- The probe: `./build.sh` (needs `sudo docker`) builds it; copy `docs/attic/probe/probe` to the guest and run
   `probe`, `probe fix`, `probe read`, `probe cmd`, `probe draw`, `probe show [seconds]` or
   `probe up` (sets the device up and leaves it running, for the reboot test) or
   `probe tri [seconds]`.

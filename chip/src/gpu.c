@@ -20,6 +20,7 @@
  * the CPU; since 1.28 the area is 64 KB without it).
  */
 #include "vgc.h"
+#include <private/virgl_stream.h> /* 1.39: the virgl command stream, shared with the library */
 #include <proto/exec.h>
 
 extern struct ExecIFace *g_IExec;
@@ -28,18 +29,9 @@ uint64 g_gpuWaitUs[4]; /* time in vgc_GpuWait: flush task, compose.task, present
 uint32 g_gpuWaitN[4];
 #endif
 
-#define CCMD_CREATE_OBJECT 1
-#define CCMD_SET_CONSTANT_BUFFER 12
-#define CCMD_BIND_SHADER 31
-#define CCMD_SET_SHADER_BUFFERS 34
-#define CCMD_MEMORY_BARRIER 36
-#define CCMD_LAUNCH_GRID 37
-#define OBJ_SHADER 4
-#define SHADER_COMPUTE 5
 #define BARRIER_SHADER_BUFFER 2
 #define BARRIER_MAPPED_BUFFER 1
 #define COPY_SHADER 0x7001 /* object handle in the board's context */
-#define VCMD(cmd, obj, len) (((uint32)(len) << 16) | ((uint32)(obj) << 8) | (uint32)(cmd))
 /* 1.28: the scratch area at the top of board memory holds only the start-up self-tests (the copy
    test at 0, compSelfTest at +8192, comp16SelfTest at +16384: under 24 KB) since GPU scrolls went
    back to the CPU in 1.24; 64 KB leaves bitmaps 16 MB more before they spill into RAM. The old
@@ -398,50 +390,23 @@ static uint32 compRef(uint32 s, uint32 d, uint32 m, uint32 a8, uint32 mode) {
     return oa << 24 | r;
 }
 
-/* the command stream: little-endian words (the library copies them as they are) */
-struct Stream {
-    uint32 *w;
-    uint32 n, max;
-};
-static void put(struct Stream *s, uint32 v) {
-    if (s->n < s->max) {
-        s->w[s->n] = __builtin_bswap32(v);
-    }
-    s->n++;
-}
 
 #define COMP_SHADER 0x7002
 #define COMP16_SHADER 0x7003
-static void putShaderText(struct Stream *s, uint32 handle, const char *text, uint32 len, uint32 tokens) {
-    put(s, VCMD(CCMD_CREATE_OBJECT, OBJ_SHADER, 5 + (len + 3) / 4));
-    put(s, handle);
-    put(s, SHADER_COMPUTE);
-    put(s, len);
-    put(s, tokens); /* token budget */
-    put(s, 0);    /* compute: shared memory */
-    for (uint32 i = 0; i < len; i += 4) {
-        uint32 v = 0;
-        for (uint32 b = 0; b < 4 && i + b < len; b++) {
-            v |= (uint32)(uint8)text[i + b] << (8 * b);
-        }
-        put(s, v);
-    }
+static void bindShader(struct VStream *s, uint32 handle) {
+    vsPut(s, VCMD(CCMD_BIND_SHADER, 0, 2));
+    vsPut(s, handle);
+    vsPut(s, SHADER_COMPUTE);
 }
 
-static void bindShader(struct Stream *s, uint32 handle) {
-    put(s, VCMD(CCMD_BIND_SHADER, 0, 2));
-    put(s, handle);
-    put(s, SHADER_COMPUTE);
-}
-
-static void putShader(struct Stream *s) {
-    putShaderText(s, COPY_SHADER, csCopy, sizeof(csCopy), 1024); /* with the NUL */
-    putShaderText(s, COMP_SHADER, csComp, sizeof(csComp), 1024);
-    putShaderText(s, COMP16_SHADER, csComp16, sizeof(csComp16), 8192); /* 1.26: twice the pixel code */
+static void putShader(struct VStream *s) {
+    vsShader(s, COPY_SHADER, SHADER_COMPUTE, csCopy, sizeof(csCopy), 1024); /* with the NUL */
+    vsShader(s, COMP_SHADER, SHADER_COMPUTE, csComp, sizeof(csComp), 1024);
+    vsShader(s, COMP16_SHADER, SHADER_COMPUTE, csComp16, sizeof(csComp16), 8192); /* 1.26: twice the pixel code */
 }
 
 /* one rectangle, offsets in board memory; a barrier after each dispatch */
-static void putCopy(struct VGC *v, struct Stream *s, uint32 d0, uint32 dp, uint32 s0, uint32 sp, uint32 wb, uint32 h,
+static void putCopy(struct VGC *v, struct VStream *s, uint32 d0, uint32 dp, uint32 s0, uint32 sp, uint32 wb, uint32 h,
                     uint32 op, uint32 fill, uint32 pattern) {
     uint32 k8 = op & 8 ? ~0u : 0, k4 = op & 4 ? ~0u : 0, k2 = op & 2 ? ~0u : 0, k1 = op & 1 ? ~0u : 0;
     uint32 split = h > 1 && dp - wb < 4; /* rows share edge words: even rows, then odd rows */
@@ -452,73 +417,73 @@ static void putCopy(struct VGC *v, struct Stream *s, uint32 d0, uint32 dp, uint3
         if (rows == 0) {
             continue;
         }
-        put(s, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 16));
-        put(s, SHADER_COMPUTE);
-        put(s, 0);
-        put(s, d0);
-        put(s, dp);
-        put(s, s0);
-        put(s, sp);
-        put(s, wb);
-        put(s, v->memSize - 4); /* 1.37: the last word a load may read (was - 8; review 12-13, A L2) */
-        put(s, (k8 != k4 || k2 != k1) ? 1 : 0);
-        put(s, fill);
-        put(s, k8);
-        put(s, k4);
-        put(s, k2);
-        put(s, k1);
-        put(s, split ? 2 : 1);
-        put(s, pass);
-        put(s, pattern);
-        put(s, 0);
-        put(s, VCMD(CCMD_LAUNCH_GRID, 0, 8));
-        put(s, 64);
-        put(s, 1);
-        put(s, 1);
-        put(s, (words + 63) / 64);
-        put(s, rows);
-        put(s, 1);
-        put(s, 0);
-        put(s, 0);
-        put(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
-        put(s, BARRIER_SHADER_BUFFER);
+        vsPut(s, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 16));
+        vsPut(s, SHADER_COMPUTE);
+        vsPut(s, 0);
+        vsPut(s, d0);
+        vsPut(s, dp);
+        vsPut(s, s0);
+        vsPut(s, sp);
+        vsPut(s, wb);
+        vsPut(s, v->memSize - 4); /* 1.37: the last word a load may read (was - 8; review 12-13, A L2) */
+        vsPut(s, (k8 != k4 || k2 != k1) ? 1 : 0);
+        vsPut(s, fill);
+        vsPut(s, k8);
+        vsPut(s, k4);
+        vsPut(s, k2);
+        vsPut(s, k1);
+        vsPut(s, split ? 2 : 1);
+        vsPut(s, pass);
+        vsPut(s, pattern);
+        vsPut(s, 0);
+        vsPut(s, VCMD(CCMD_LAUNCH_GRID, 0, 8));
+        vsPut(s, 64);
+        vsPut(s, 1);
+        vsPut(s, 1);
+        vsPut(s, (words + 63) / 64);
+        vsPut(s, rows);
+        vsPut(s, 1);
+        vsPut(s, 0);
+        vsPut(s, 0);
+        vsPut(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
+        vsPut(s, BARRIER_SHADER_BUFFER);
     }
 }
 
 /* one composite rectangle: w x h pixels; offsets in board memory */
-static void putComp(struct Stream *s, uint32 d0, uint32 dp, uint32 s0, uint32 sp, uint32 m0, uint32 mp, uint32 w, uint32 h,
+static void putComp(struct VStream *s, uint32 d0, uint32 dp, uint32 s0, uint32 sp, uint32 m0, uint32 mp, uint32 w, uint32 h,
                     uint32 mode, uint32 a8) {
     bindShader(s, COMP_SHADER);
-    put(s, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 12));
-    put(s, SHADER_COMPUTE);
-    put(s, 0);
-    put(s, d0);
-    put(s, dp);
-    put(s, s0);
-    put(s, sp);
-    put(s, m0);
-    put(s, mp);
-    put(s, w);
-    put(s, mode);
-    put(s, a8);
-    put(s, 0);
-    put(s, 0);
-    put(s, 0);
-    put(s, VCMD(CCMD_LAUNCH_GRID, 0, 8));
-    put(s, 64);
-    put(s, 1);
-    put(s, 1);
-    put(s, (w + 63) / 64);
-    put(s, h);
-    put(s, 1);
-    put(s, 0);
-    put(s, 0);
-    put(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
-    put(s, BARRIER_SHADER_BUFFER);
+    vsPut(s, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 12));
+    vsPut(s, SHADER_COMPUTE);
+    vsPut(s, 0);
+    vsPut(s, d0);
+    vsPut(s, dp);
+    vsPut(s, s0);
+    vsPut(s, sp);
+    vsPut(s, m0);
+    vsPut(s, mp);
+    vsPut(s, w);
+    vsPut(s, mode);
+    vsPut(s, a8);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, VCMD(CCMD_LAUNCH_GRID, 0, 8));
+    vsPut(s, 64);
+    vsPut(s, 1);
+    vsPut(s, 1);
+    vsPut(s, (w + 63) / 64);
+    vsPut(s, h);
+    vsPut(s, 1);
+    vsPut(s, 0);
+    vsPut(s, 0);
+    vsPut(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
+    vsPut(s, BARRIER_SHADER_BUFFER);
 }
 
 /* 1.26: one 16-bit composite rectangle: w x h pixels, offsets in board memory (even) */
-static void putComp16(struct Stream *s, uint32 d0, uint32 dp, uint32 s0, uint32 sp, uint32 m0, uint32 mp, uint32 w,
+static void putComp16(struct VStream *s, uint32 d0, uint32 dp, uint32 s0, uint32 sp, uint32 m0, uint32 mp, uint32 w,
                       uint32 h, uint32 mode, uint32 a8) {
     uint32 split = h > 1 && dp - 2 * w < 4; /* rows share edge words: even rows, then odd rows */
     uint32 words = (2 + 2 * w + 3) / 4;
@@ -528,43 +493,43 @@ static void putComp16(struct Stream *s, uint32 d0, uint32 dp, uint32 s0, uint32 
         if (rows == 0) {
             continue;
         }
-        put(s, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 12));
-        put(s, SHADER_COMPUTE);
-        put(s, 0);
-        put(s, d0);
-        put(s, dp);
-        put(s, s0);
-        put(s, sp);
-        put(s, m0);
-        put(s, mp);
-        put(s, w);
-        put(s, mode);
-        put(s, a8);
-        put(s, split ? 2 : 1);
-        put(s, pass);
-        put(s, 0);
-        put(s, VCMD(CCMD_LAUNCH_GRID, 0, 8));
-        put(s, 64);
-        put(s, 1);
-        put(s, 1);
-        put(s, (words + 63) / 64);
-        put(s, rows);
-        put(s, 1);
-        put(s, 0);
-        put(s, 0);
-        put(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
-        put(s, BARRIER_SHADER_BUFFER);
+        vsPut(s, VCMD(CCMD_SET_CONSTANT_BUFFER, 0, 2 + 12));
+        vsPut(s, SHADER_COMPUTE);
+        vsPut(s, 0);
+        vsPut(s, d0);
+        vsPut(s, dp);
+        vsPut(s, s0);
+        vsPut(s, sp);
+        vsPut(s, m0);
+        vsPut(s, mp);
+        vsPut(s, w);
+        vsPut(s, mode);
+        vsPut(s, a8);
+        vsPut(s, split ? 2 : 1);
+        vsPut(s, pass);
+        vsPut(s, 0);
+        vsPut(s, VCMD(CCMD_LAUNCH_GRID, 0, 8));
+        vsPut(s, 64);
+        vsPut(s, 1);
+        vsPut(s, 1);
+        vsPut(s, (words + 63) / 64);
+        vsPut(s, rows);
+        vsPut(s, 1);
+        vsPut(s, 0);
+        vsPut(s, 0);
+        vsPut(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
+        vsPut(s, BARRIER_SHADER_BUFFER);
     }
 }
 
-static int submit(struct VGC *v, struct Stream *s) {
+static int submit(struct VGC *v, struct VStream *s) {
     uint64 fence = 0;
 #ifndef VGC_NO_MAPPEDBARRIER
     /* 1.37: by default (it was a test option). GL asks for it before the fence when the CPU reads
        shader writes through a persistent mapping, coherent or not: radeonsi ignores it, other host
        drivers may not (review 12-13, A L3); it cost nothing measurable */
-    put(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
-    put(s, BARRIER_MAPPED_BUFFER);
+    vsPut(s, VCMD(CCMD_MEMORY_BARRIER, 0, 1));
+    vsPut(s, BARRIER_MAPPED_BUFFER);
 #endif
     if (s->n > s->max || v->IVGPU->Submit(v->session, v->ctx, s->w, s->n, &v->memBlob, 1, &fence) != VGPU_OK) {
         return 0;
@@ -729,7 +694,7 @@ BOOL vgc_GpuCopy(struct VGC *v, const uint8 *src, uint32 sp, uint8 *dst, uint32 
     struct ExecIFace *IExec = v->IExec;
     presentWait(v); /* 1.17: a GL frame presented into either bitmap (another context) first, as for composites */
     IExec->MutexObtain(v->gpuLock);
-    struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
+    struct VStream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
 #ifdef VGC_GPUDELAY
     /* debug: keep the GPU busy first (scratch onto itself, VGC_GPUDELAY times 8 MB), so that
        a CPU access that does not wait reads stale pixels */
@@ -776,7 +741,7 @@ BOOL vgc_GpuFill(struct VGC *v, uint8 *dst, uint32 dp, uint32 wb, uint32 h, uint
     struct ExecIFace *IExec = v->IExec;
     presentWait(v); /* 1.17: a GL frame presented into the bitmap first (its writes would come after) */
     IExec->MutexObtain(v->gpuLock);
-    struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
+    struct VStream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
     putCopy(v, &s, d0, dp, d0, dp, wb, h, op, 1, pattern);
     BOOL ok = submit(v, &s);
     IExec->MutexRelease(v->gpuLock);
@@ -834,7 +799,7 @@ BOOL vgc_GpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, ui
     struct ExecIFace *IExec = v->IExec;
     presentWait(v); /* a GL frame presented into the source (another context) first */
     IExec->MutexObtain(v->gpuLock);
-    struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
+    struct VStream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
 #ifdef VGC_GPUDELAY
     for (int i = 0; i < VGC_GPUDELAY; i++) {
         putCopy(v, &s, v->scratchOff + v->scratchSize / 2, 4096, v->scratchOff, 4096, 4096, v->scratchSize / 8192, 0xC,
@@ -885,7 +850,7 @@ BOOL vgc_GpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src, 
     struct ExecIFace *IExec = v->IExec;
     presentWait(v); /* a GL frame presented into the source (another context) first */
     IExec->MutexObtain(v->gpuLock);
-    struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
+    struct VStream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
     putComp16(&s, (uint32)(dst - lo), dp, (uint32)(src - lo), sp, m0, mp, w, h, mode, a8);
     BOOL ok = submit(v, &s);
     IExec->MutexRelease(v->gpuLock);
@@ -903,7 +868,7 @@ static uint16 c16Src(uint32 i) { return (uint16)(i * 2654435761u >> 7); }
 static uint16 c16Dst(uint32 k, uint32 i) { return (uint16)((i + k * 977u) * 40503u >> 3); }
 static uint8 c16Msk(uint32 i) { return (uint8)(i * 13 + 5 + (i % 7 == 0 ? 250 : 0)); }
 
-static int comp16SelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
+static int comp16SelfTest(struct VGC *v, struct VStream *s, uint32 *bad) {
     static const struct {
         uint32 soff, doff, w, h, dp, mode, a8;
     } c[5] = {
@@ -959,7 +924,7 @@ static int comp16SelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
 }
 
 /* the composite kernel against compRef in the scratch area: 64 pixels, four modes */
-static int compSelfTest(struct VGC *v, struct Stream *s, uint32 *bad) {
+static int compSelfTest(struct VGC *v, struct VStream *s, uint32 *bad) {
     uint8 *t = v->mem + v->scratchOff + 8192;
     /* 1.37: also mode 0 (source alpha: what vgc_GpuComposite sends most) and 3 (override with a
        mask: the override wins), review 12-13, A L4 */
@@ -1016,7 +981,7 @@ int vgc_GpuCanary(struct VGC *v) { /* 1: done (right, or GPU 2D now off); 0: did
         t[i] = (uint8)(i * 13 + 7);
         t[1024 + i] = 0;
     }
-    struct Stream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
+    struct VStream s = {v->gpuCmd, 0, GPU_CMD_WORDS};
     putCopy(v, &s, v->scratchOff + 1024 + 3, 260, v->scratchOff + 1, 260, 256, 3, 0xC, 0, 0);
     int ok = submit(v, &s) && v->IVGPU->WaitFence(v->session, v->gpuFence, 2000) == VGPU_OK;
     v->gpuWaited = v->gpuSubmitted;
@@ -1082,14 +1047,14 @@ void vgc_GpuInit(struct VGC *v) {
     memset(&st1, 0, sizeof(st1));
     st0.structSize = st1.structSize = sizeof(st0);
     v->IVGPU->GetStatus(&st0);
-    struct Stream s = {init, 0, initMax};
+    struct VStream s = {init, 0, initMax};
     putShader(&s);
-    put(&s, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
-    put(&s, SHADER_COMPUTE);
-    put(&s, 0);
-    put(&s, 0);
-    put(&s, v->memSize);
-    put(&s, v->memBlob);
+    vsPut(&s, VCMD(CCMD_SET_SHADER_BUFFERS, 0, 5));
+    vsPut(&s, SHADER_COMPUTE);
+    vsPut(&s, 0);
+    vsPut(&s, 0);
+    vsPut(&s, v->memSize);
+    vsPut(&s, v->memBlob);
     /* self-test in the scratch area: 64 x 4 bytes copied with an odd shift, op 0xC */
     uint8 *t = v->mem + v->scratchOff;
     for (uint32 i = 0; i < 1024; i++) {
@@ -1121,7 +1086,7 @@ void vgc_GpuInit(struct VGC *v) {
     v->compMin = VGC_COMPMIN;
     v->gpuOn = 1;
     uint32 cbad = 0;
-    struct Stream c = {v->gpuCmd, 0, GPU_CMD_WORDS};
+    struct VStream c = {v->gpuCmd, 0, GPU_CMD_WORDS};
     IExec->MutexObtain(v->gpuLock);
     int cok = compSelfTest(v, &c, &cbad);
     IExec->MutexRelease(v->gpuLock);
@@ -1136,7 +1101,7 @@ void vgc_GpuInit(struct VGC *v) {
     /* 1.26: the 16-bit kernel, tested on its own (16-bit composites stay on the CPU without it) */
     if (v->compOn) {
         uint32 bad16 = 0;
-        struct Stream c16 = {v->gpuCmd, 0, GPU_CMD_WORDS};
+        struct VStream c16 = {v->gpuCmd, 0, GPU_CMD_WORDS};
         IExec->MutexObtain(v->gpuLock);
         int ok16 = comp16SelfTest(v, &c16, &bad16);
         IExec->MutexRelease(v->gpuLock);
