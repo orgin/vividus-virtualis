@@ -18,6 +18,9 @@ graphics card whose drawing is done by the host computer's graphics card.
     yet: kas1e's `mesa.library` has no virgl driver and is not compatible with Vividus.
   - Without one, vividus.chip and vividus.library give you the Workbench and 2D on the
     virtio-gpu.
+  - **vividus-mesa** (https://github.com/orgin/vividus-mesa) has the Mesa side: the virgl
+    winsys for AmigaOS, fixes for Mesa's virgl driver on big-endian CPUs, and a test
+    `mesa.library` that runs GL programs built for kas1e's.
   - `library/README.md` documents the interface.
 
 Status: work in progress. Tested with QEMU's AmigaOne machine (`-machine amigaone`). AmigaOS 4.1
