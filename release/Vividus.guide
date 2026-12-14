@@ -1,11 +1,11 @@
 @database Vividus.guide
-@$VER: Vividus.guide 1.0 (14.12.2026)
+@$VER: Vividus.guide 1.1 (14.12.2026)
 @author "the Vividus virtualis authors"
 @(c) "MIT licence"
 
 @node Main "Vividus"
 
-                              @{b}Vividus 1.0@{ub}
+                              @{b}Vividus 1.1@{ub}
 
    Drivers for AmigaOS 4 running in QEMU, on QEMU's virtio-gpu with
    virgl: the virtual graphics card whose drawing is done by the host
@@ -407,6 +407,12 @@ OpenGL (Mesa's virgl driver): github.com/orgin/vividus-mesa
 @node History "History"
 
 @{b}History@{ub}
+
+1.1 (14.12.2026)
+  vividus.library 1.33: a block of memory the library looks up is
+  released again also when it lies in more than one piece (1.32 left
+  it reserved for the hardware).
+  vividustest 1.0: it now has a version string.
 
 1.0 (14.12.2026)
   The first public release: vividus.library 1.32, vividus.chip 1.39,
