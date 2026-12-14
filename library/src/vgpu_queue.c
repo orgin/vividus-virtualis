@@ -685,11 +685,17 @@ static void reap(void) {
     }
 }
 
-/* Physical address of a block in one piece (0 when StartDMA gives more than one piece): for
-   locked blocks that never move, and (1.32) to look up where a window bitmap's rows are now. */
+/* Physical address of a block in one piece (0 when StartDMA fails or gives more than one piece):
+   for locked blocks that never move, and (1.32) to look up where a window bitmap's rows are now.
+   1.33: a block in more than one piece gets its EndDMA too (every StartDMA that answers must
+   have one; 1.32 returned without it and left the block under DMA). */
 static uint32 physOf(void *p, uint32 len, uint32 flags) {
     struct DMAEntry e[1];
-    if (IExec->StartDMA(p, len, flags) != 1) {
+    uint32 n = IExec->StartDMA(p, len, flags);
+    if (n != 1) {
+        if (n) {
+            IExec->EndDMA(p, len, flags);
+        }
         return 0;
     }
     IExec->GetDMAList(p, len, flags, e);

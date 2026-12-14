@@ -163,6 +163,10 @@ lock and the library's mutex, and Intuition then hung. Without blob this hit eve
 program. 1.32 takes the address from `StartDMA`/`GetDMAList` on the rows' first byte, which
 works in user mode; an address it can't find keeps the mapping.
 
+**1.33:** the look-up of a block's physical address (pooled request buffers, the present bitmap, a
+window bitmap's rows) ends its `StartDMA` with `EndDMA` also when the block lies in more than one
+piece; 1.32 left such a block under DMA.
+
 **Checks on the host's work (1.29):** the GPU present is checked on the first frame for each board
 blob and session (a small texture of known bytes presented and compared; wrong: GPU presents off
 for the boot, `VGPU_WHY_TESTWRONG` in `GetFeatures`; not finished in 2 s: checked again at the next

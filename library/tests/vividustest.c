@@ -43,6 +43,8 @@
 #include <math.h>
 #include <private/virgl_stream.h> /* the virgl command stream, shared with the library and the chip */
 
+static const char verstag[] __attribute__((used)) = "\0$VER: vividustest 1.0 (14.12.2026)\0";
+
 struct Library *VividusBase;
 struct VividusIFace *IVividus;
 struct Library *IntuitionBase, *GfxBase;
