@@ -54,7 +54,6 @@ static struct DOSIFace *IDOS;
 static struct PCIIFace *IPCI;
 static struct GraphicsIFace *IGraphics;
 static struct TimerIFace *ITimer;
-static struct MMUIFace *IMMU; /* 1.28: exec's MMU interface (physical addresses, presentOffscreen) */
 static struct IntuitionIFace *IIntuition;
 static struct LayersIFace *ILayers;
 static struct Library *IntuitionBase, *LayersBase;
@@ -396,6 +395,7 @@ struct VGPUBase {
     uint32 presentersDropped;  /* 1.28: slots of presents that never ended */
     int settingsSkipped;       /* 1.28: readSettings was called from a plain task: read again later */
     int dmaMovedTold;          /* 1.28: presentOffscreen found a bitmap's pages moved (logged once) */
+    int dmaPhysTold;           /* 1.32: presentOffscreen found no physical address for the rows (logged once) */
     int backedFullTold;        /* 1.28: the window of ids for host-memory resources was full (logged once) */
     uint32 damageGapUs, damageGapSet; /* 1.22: ENV:Vividus/ComposeHz (damageGap) */
     uint32 cpuFamily; /* 1.19: GCIT_Family, for the time base (usNow) */
@@ -695,8 +695,6 @@ static void closeLibs(void) {
     IntuitionBase = NULL;
     if (ITimer) IExec->DropInterface((struct Interface *)ITimer);
     ITimer = NULL;
-    if (IMMU) IExec->DropInterface((struct Interface *)IMMU);
-    IMMU = NULL;
     if (IGraphics) IExec->DropInterface((struct Interface *)IGraphics);
     if (GfxBase) IExec->CloseLibrary(GfxBase);
     if (IPCI) IExec->DropInterface((struct Interface *)IPCI);
@@ -772,7 +770,6 @@ static struct Library *libInit(struct Library *lib, BPTR seglist, struct ExecIFa
     IPCI = NULL;
     IGraphics = NULL;
     ITimer = NULL;
-    IMMU = NULL;
     IIntuition = NULL;
     ILayers = NULL;
     IntuitionBase = LayersBase = DOSBase = ExpansionBase = GfxBase = NULL;

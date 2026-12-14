@@ -100,9 +100,6 @@ static struct Library *openIfThere(CONST_STRPTR name, uint32 version) {
 static void readSettings(void);
 
 static void lateLibs(void) {
-    if (IMMU == NULL) { /* 1.28: exec's own interface, there from the start */
-        IMMU = (struct MMUIFace *)IExec->GetInterface((struct Library *)IExec->Data.LibBase, "mmu", 1, NULL);
-    }
     if (ITimer == NULL) {
         /* timer.device is resident and never expunged: its interface for GetUpTime, without
            an I/O request */
@@ -688,8 +685,8 @@ static void reap(void) {
     }
 }
 
-/* A request of len bytes and a response of respLen bytes. */
-/* Physical address of a locked, contiguous block (it never moves). */
+/* Physical address of a block in one piece (0 when StartDMA gives more than one piece): for
+   locked blocks that never move, and (1.32) to look up where a window bitmap's rows are now. */
 static uint32 physOf(void *p, uint32 len, uint32 flags) {
     struct DMAEntry e[1];
     if (IExec->StartDMA(p, len, flags) != 1) {
@@ -747,6 +744,7 @@ static void poolFreeAll(void) {
     }
 }
 
+/* A request of len bytes and a response of respLen bytes. */
 static struct Req *newReq(uint32 len, uint32 respLen) {
     if (respLen <= POOL_RESP && len <= POOL_LARGE) {
         struct Req *p = poolGet(len <= POOL_SMALL ? 1 : 2);

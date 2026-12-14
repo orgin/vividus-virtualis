@@ -155,6 +155,15 @@ that starts the device gets the defaults; the next process's `OpenSession` reads
 present helper's start no longer holds the library's lock, and its Layer_Info lock is attempted
 under IBase (no window between the screen check and the lock).
 
+**A crash in 1.28-1.31, fixed in 1.32:** 1.28 also checks, at each present into a window's
+off-screen bitmap, that the bitmap's rows still lie on the pages its kept DMA list names (a window
+closed and opened again can reuse the addresses with other pages). 1.28-1.31 asked exec's MMU
+interface (`GetPhysicalAddress`), which needs supervisor mode; the GL program's task runs in user
+mode, so from its second present on it died with a privilege violation while it held the layer
+lock and the library's mutex, and Intuition then hung. Without blob this hit every windowed GL
+program. 1.32 takes the address from `StartDMA`/`GetDMAList` on the rows' first byte, which
+works in user mode; an address it can't find keeps the mapping.
+
 **Checks on the host's work (1.29):** the GPU present is checked on the first frame for each board
 blob and session (a small texture of known bytes presented and compared; wrong: GPU presents off
 for the boot, `VGPU_WHY_TESTWRONG` in `GetFeatures`; not finished in 2 s: checked again at the next

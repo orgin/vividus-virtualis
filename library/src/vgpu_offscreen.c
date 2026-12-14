@@ -98,12 +98,26 @@ static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, co
             /* 1.28: the same bitmap and rows can be a new bitmap at the same addresses (a window
                closed and opened again): for one in RAM its pages may be others, and the host
                wrote the frame into freed memory. The rows' first page must still be the list's
-               (review 12-13, B L1); a moved bitmap is dropped without EndDMA, as above */
-            if (s->offN && IMMU && (uint32)IMMU->GetPhysicalAddress(rows) != (uint32)s->offList[0].PhysicalAddress) {
-                s->offN = 0;
-                if (!base->dmaMovedTold) {
-                    base->dmaMovedTold = 1;
-                    LOG(0, "offscreen present: a window bitmap's pages moved (new mapping)\n");
+               (review 12-13, B L1); a moved bitmap is dropped without EndDMA, as above.
+               1.32: the rows' physical address comes from StartDMA on their first byte (physOf,
+               user mode). 1.28-1.31 asked exec's MMU interface, whose GetPhysicalAddress needs
+               supervisor mode: from the second present on, the GL program's task died here with
+               a privilege violation while it held the layer lock and the library's mutex
+               (nightly 12-14). An address that can't be found keeps the mapping (and leaves this
+               check off, as before 1.28). */
+            if (s->offN) {
+                uint32 ph = physOf(rows, 1, DMAF_ReadFromRAM);
+                if (ph == 0) {
+                    if (!base->dmaPhysTold) {
+                        base->dmaPhysTold = 1;
+                        LOG(0, "offscreen present: the rows' physical address was not found (mapping kept)\n");
+                    }
+                } else if (ph != (uint32)s->offList[0].PhysicalAddress) {
+                    s->offN = 0;
+                    if (!base->dmaMovedTold) {
+                        base->dmaMovedTold = 1;
+                        LOG(0, "offscreen present: a window bitmap's pages moved (new mapping)\n");
+                    }
                 }
             }
             if (s->offN == 0) {
