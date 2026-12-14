@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 #define VERSION 1
 #define REVISION 32
 #define DATE "14.12.2026"

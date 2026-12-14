@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * composite.c -- slot 50 (graphics.library's CompositeTags on a BIF_BLITTER board) on the host
  * GPU.
@@ -11,8 +12,8 @@
  *   - SrcAlphaOverride + IgnoreDestAlpha (a constant alpha, no mask),
  *   - IgnoreDestAlpha with the source's alpha or an 8-bit mask, times SrcAlpha,
  *   - no flags with a mask (times SrcAlpha), or with the source's alpha and no SrcAlpha.
- * Their results equal graphics.library's own bit for bit (tools/comptest). 1.23: the same kinds
- * with R5G6B5PC onto R5G6B5PC (16-bit screens) on the CPU (cpuComposite16; tools/comptest16);
+ * Their results equal graphics.library's own bit for bit (tests/comptest). 1.23: the same kinds
+ * with R5G6B5PC onto R5G6B5PC (16-bit screens) on the CPU (cpuComposite16; tests/comptest16);
  * 1.26: on the GPU too (vgc_GpuComposite16), with the CPU as the fallback.
  * Everything else
  * (scaling, colours, destination alpha or masks, other operators, bitmaps in RAM, overlapping
@@ -171,7 +172,7 @@ static BOOL cpuComposite(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *src,
 /* 1.23: the same kinds on 16-bit screens (R5G6B5PC onto R5G6B5PC, little-endian 16-bit words).
    graphics.library widens each pixel to 8 bits a channel by bit replication, blends with the
    32-bit arithmetic above and narrows back by truncation: equal to its software for every pixel
-   of tools/comptest/comptest16 (opaque copies, masks, constant alphas). A 16-bit source has no
+   of tests/comptest/comptest16 (opaque copies, masks, constant alphas). A 16-bit source has no
    alpha: mode 4 without a mask is the constant alpha a8, as with SrcAlphaOverride. Before 1.23
    these went to graphics.library's own software blend (an inactive translucent GL window on a
    16-bit screen: ~15 fps where 32 bits give ~40 without blob). */
@@ -238,8 +239,8 @@ static BOOL cpuComposite16(struct VGC *v, uint8 *dst, uint32 dp, const uint8 *sr
    the Workbench's window frames and title bars, a 128-pixel theme strip stretched to the window's
    width or height, translucent (SrcAlpha), during fades and for inactive windows (~13 million
    pixels in graphics.library's software in a minute of drawer and menu use). Its sampling, found
-   with tools/scaleprobe (nearest pixel, no filtering) and checked against its software with
-   tools/comptest: on an axis with scale 1.0 the source pixel is SrcX + i as unscaled; else, with
+   with tests/scaleprobe (nearest pixel, no filtering) and checked against its software with
+   tests/comptest: on an axis with scale 1.0 the source pixel is SrcX + i as unscaled; else, with
    invC = ceil(2^32 / scale) and invF = floor(2^32 / scale) and the destination's first covered
    pixel c (OffsetX, or where DestX / the bitmap clip it), the source origin is
    ((SrcX + c - OffsetX) * invC) >> 16 (SrcX counts in destination pixels), then pixel i after c
@@ -336,7 +337,7 @@ ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, 
         return COMPERR_SoftwareFallback; /* kinds whose arithmetic was not matched */
     }
     /* 1.27: SrcAlpha as graphics.library's software turns it into its 8-bit factor, measured with
-       tools/scaleprobe ea (the factor for every source alpha 0-255, 46 alphas): a8 = (alpha - 1) >> 8
+       tests/scaleprobe ea (the factor for every source alpha 0-255, 46 alphas): a8 = (alpha - 1) >> 8
        (0x4000 gives 63, 0xE666 230, 0x4040 64; 1.0 gives 255). Up to 1.26 the board rounded
        alpha * 255 / 65536 and was a step off in a channel for many alphas (not for the Workbench's
        0x7F7F, 0xBFBF, 0x7373, 0x9090). And when a8 is a power of two (1, 2, 4 ... 128), a factor

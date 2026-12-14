@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * vgc.h -- vividus.chip internals.
  *

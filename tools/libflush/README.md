@@ -9,3 +9,5 @@ Build (newlib on purpose: an expunge that closes clib4 would do clib4's clean-up
 program):
 
     ppc-amigaos-gcc -mcrt=newlib -O2 -Wall -o libflush libflush.c
+
+(`tools/libflush/build.sh` runs it in the Docker image.)

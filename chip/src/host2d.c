@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * host2d.c -- the board's 2D functions done by the host CPU, when QEMU is Celeritas with its
  * accelerator device (-device celeritas-accel, version 2: include/celeritas_accel.h).

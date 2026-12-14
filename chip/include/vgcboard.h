@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * vgcboard.h -- the parts of AmigaOS 4's Picasso96 board driver interface that
  * vividus.chip uses. The OS4 SDK does not publish this interface (graphics/board.h only

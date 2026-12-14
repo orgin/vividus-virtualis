@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * gpu.c -- the board's 2D work on the host GPU.
  *
@@ -145,7 +146,7 @@ static const char csCopy[] =
 
 /* Slot 50 (CompositeTags, Src_Over_Dest) on ARGB32, one thread per destination pixel, with
    graphics.library's own integer arithmetic (found by comparing with its software results,
-   tools/comptest): mul(x, y) = y when x is 255, x when y is 255, else (x * y) >> 8;
+   tests/comptest): mul(x, y) = y when x is 255, x when y is 255, else (x * y) >> 8;
    ea = mul(base, A8) with base 255 (SrcAlphaOverride), the mask byte, or the source alpha;
    ea 255: the source's colour; else per channel (s * ea >> 8) + (d' * (255 - ea) >> 8), d' = d
    with IgnoreDestAlpha or a destination alpha of 255, else (d * da) >> 8; the alpha written:

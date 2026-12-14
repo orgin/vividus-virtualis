@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 #ifndef PROTO_VIVIDUS_H
 #define PROTO_VIVIDUS_H
 #include <libraries/vividus.h>

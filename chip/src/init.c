@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * init.c -- HardwareInit: vividus.library session, the host's display, board memory,
  * BoardInfo and the screen modes.
@@ -613,7 +614,7 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
    windows into the back buffer, the back buffer onto the screen) all run through here. */
 static void copyUp(uint32 *dw, const uint32 *sw, unsigned long words) {
     /* 1.4: in doubles: lfd/stfd move 8 bytes as they are, and under emulation the cost is per
-       instruction: 2-3x faster in board memory, 1.1-1.3x in RAM (tools/copybench). The
+       instruction: 2-3x faster in board memory, 1.1-1.3x in RAM (tests/copybench). The
        compositor's copies (a GL window into the back buffer, that onto the screen) were 37% of
        the guest's samples during Seascape. Each block is loaded before it is stored, so a
        forward copy over an overlap (memmove with d < s) stays right. */

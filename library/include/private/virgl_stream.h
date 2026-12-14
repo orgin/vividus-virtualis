@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 /*
  * virgl_stream.h -- the virgl command stream as Vividus's own code builds it: vividus.library's
  * GPU present, vividus.chip's GPU 2D and 8-bit drawing, vividustest. Command and object numbers

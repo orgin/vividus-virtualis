@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 /* vgpu_objects.c -- part of vividus.library, included by vgpu.c (see there): host objects: resources, backings, contexts, blobs in use. */
 
 /* ---- objects ----------------------------------------------------------------------------- */

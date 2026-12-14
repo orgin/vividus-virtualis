@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 /* vgpu_queue.c -- part of vividus.library, included by vgpu.c (see there): memory, the used ring (interrupts) and requests: descriptor chains, waits, batches. */
 
 /* ---- memory ------------------------------------------------------------------------------ */

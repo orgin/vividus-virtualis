@@ -1,6 +1,6 @@
 # clutvid
 
-Measures and checks 8-bit (CLUT) screens on vividus.chip (work-list item 11; vividus.chip 1.31
+Measures and checks 8-bit (CLUT) screens on vividus.chip (since 1.31 it
 draws them on the host GPU). A Shell command for the guest:
 
     clutvid W H FPS SECS     8-bit frames (WriteChunkyPixels, 1 byte a pixel) into a W x H window
@@ -21,4 +21,4 @@ between them.
 and compare it with `stillcheck.py IMAGE 1` (or `2`), which prints the pixels that differ (the
 mouse pointer's, if it is over the screen).
 
-Build: `tools/clutvid/build.sh` (newlib, walkero's os4-gcc15 Docker image).
+Build: `tests/build.sh clutvid` (newlib, walkero's os4-gcc15 Docker image).

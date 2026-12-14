@@ -30,9 +30,9 @@ entered, module, function (or 256-byte block), function with its caller (LR), ta
 ## Notes
 
 - **QMP over TCP:** give QEMU's `-qmp` option `nodelay=on`. Without it every stop waits for
-  TCP's delayed acknowledgement (about 40 ms instead of 1-2 ms). guestprof warns if the stops are
-  that slow.
-- **Disturbance:** each stop takes about 1-2 ms on average (5-10% of the time at 50 a second). The PowerPC time
+  TCP's delayed acknowledgement, many times longer than the stop itself. guestprof warns if the
+  stops are that slow.
+- **Disturbance:** each stop pauses the guest for a moment, so a high sample rate slows it down. The PowerPC time
   base stands still while the machine is stopped, so the guest's own timing sees little of it.
 - **Exceptions:** a sample taken just as the CPU entered an exception vector (a system call, an
   interrupt) is counted for SRR0, the code the CPU came from.
@@ -42,4 +42,4 @@ entered, module, function (or 256-byte block), function with its caller (LR), ta
   when it ends, and follows only pointers that can be AmigaOS RAM (below 0x80000000). A monitor
   read through a page table that is not set up can crash QEMU itself.
 
-Build `pcname`: `tools/guestprof/build.sh` (newlib, walkero's os4-gcc15 Docker image).
+Build `pcname`: `tests/build.sh guestprof` (newlib, walkero's os4-gcc15 Docker image).

@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * display.c -- the BoardInfo functions for display state: mode (SetGC), the screen bitmap
  * shown (SetPanning), display on/off, palette, pixel clocks, vblank and DPMS. They only

@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * clut.c -- 8-bit (CLUT) screens converted on the host GPU (1.31).
  *

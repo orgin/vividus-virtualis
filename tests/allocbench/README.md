@@ -7,3 +7,5 @@ Sizes 16-96 bytes, freed at once (`pairs`) or in batches of 1000 in shuffled ord
 
     ppc-amigaos-g++ -mcrt=clib4 -athread=native -O2 -o allocbench allocbench.cpp -lpthread
     allocbench [rounds]
+
+(`tests/build.sh allocbench` runs the build in the Docker image.)

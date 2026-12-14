@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 /* vgpu_gpupresent.c -- part of vividus.library, included by vgpu.c (see there): GPU presents (1.11): GL frames into blob board memory by the host GPU, snapshots. */
 
 /* ---- 1.11: GL frames into blob board memory by the host GPU ----

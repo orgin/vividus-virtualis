@@ -227,7 +227,7 @@ void cand_invertW(u8 *p, u32 bpr, u32 n, u32 h) {
 void cand_fill8(u8 *p, u32 w, u32 c) {
     if (0) {
     } else if (w >= 96) {
-        /* 1.29: four pixels per word, in doubles (tools/copybench2: a 640x400 fill 265 -> 93 us
+        /* 1.29: four pixels per word, in doubles (tests/copybench2: a 640x400 fill 265 -> 93 us
            under QEMU, 1100x16 18 -> 5.7 us); byte stores are as fast up to ~70 bytes, so
            narrower rows stay bytes */
         c = (c & 0xFF) * 0x01010101u;

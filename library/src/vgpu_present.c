@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 /* vgpu_present.c -- part of vividus.library, included by vgpu.c (see there): presents (1.5 path): the present bitmap, the transfer into it, presenting tasks, the display share, the helper task. */
 
 /* virgl format with the same bytes as an AmigaOS pixel format (see the probe, stage 4) */

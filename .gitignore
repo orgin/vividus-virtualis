@@ -1,25 +1,16 @@
-docs/attic/probe/probe
-library/build/
-dist/
-chip/build/
-tools/*/gfx2d
-tools/listmodes/listmodes
-tools/allocbench/allocbench
-tools/libflush/libflush
-tools/vividusprobe/vividusprobe
-tools/lockbm/lockbm
-tools/readpix/readpix
-tools/nocomp/nocomp
-tools/gfxtest/gfxtest
-tools/copybench/copybench
-tools/comptest/comptest
+# build output
 /build/
-install/local.env
-tools/tbcheck/tbcheck
-tools/toftest/toftest
-tools/gapcheck/gapcheck
-tools/timertest/timertest
+dist/
+library/build/
+chip/build/
+tools/vividusprobe/vividusprobe
+tools/libflush/libflush
 tools/private/iconlike/iconlike
-tools/guestprof/pcname
+docs/attic/probe/probe
+# tests/: each program builds into its own folder, under a name without a dot (gfxtest,
+# comptest16, pcname, ...), so everything there without a dot in its name is build output
+tests/*/*
+!tests/*/*.*
+tests/*/*.o
+install/local.env
 __pycache__/
-tools/scrdump/scrdump

@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * flush.c -- the flush task: shows the screen bitmap graphics.library drew on the host.
  *

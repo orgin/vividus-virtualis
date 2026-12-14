@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT
 """Lists or replaces the tool types of a classic AmigaOS icon (.info), keeping everything else
 (the images, an appended IFF icon) byte for byte.
 

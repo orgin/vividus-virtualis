@@ -5,7 +5,7 @@
      copybench2 [ROUNDS]   prints per shape and variant: us per operation, MB/s, and whether the
                            result equals the chip's (bytes compared over the whole buffer)
      copybench2 ROUNDS T   BlitTemplate only (the chip's per-pixel loop against a byte-wise one)
-   Build: build2.sh.
+   Build: tests/build.sh copybench.
 
    Results 2026-12-04 (host guest, stock QEMU 11.0.1, blob; chip 1.28), RAM and board memory alike:
    - Copies: the chip's memmove (doubles, 8 per iteration) runs at 3.3-3.5 GB/s on every scroll

@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 /* vgpu_methods.c -- part of vividus.library, included by vgpu.c (see there): the interface methods: sessions, contexts, resources, scanout, flush, blob buffers, Submit, transfers, waits. */
 
 /* ---- methods ----------------------------------------------------------------------------- */

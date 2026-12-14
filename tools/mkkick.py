@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT
 """Makes a Kickstart zip for the guest (bboot -initrd) from another one, adding files as
 modules.
 

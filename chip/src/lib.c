@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * lib.c -- the vividus.chip library: its resident (started on demand by board.c's
  * InitBoard hook) and its "main" interface, whose first method is HardwareInit

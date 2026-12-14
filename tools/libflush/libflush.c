@@ -1,3 +1,4 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /* libflush: unload libraries nobody has open.
  *
  *   libflush                 ask Exec to free memory (what Avail FLUSH should do) and list

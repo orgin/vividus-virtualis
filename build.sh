@@ -1,9 +1,12 @@
 #!/bin/sh
-# Builds the first probe (docs/attic/probe, kept for reference) for AmigaOS 4 (newlib) in walkero's os4-gcc15 Docker image.
+# Builds vividus.library and vividustest (library/build/), vividus.chip (chip/build/),
+# vividusprobe and libflush (in their folders under tools/) for AmigaOS 4, in walkero's
+# os4-gcc15 Docker image (needs sudo docker; OS4_IMAGE picks another image). The test
+# programs: tests/build.sh.
 set -e
-here=$(cd "$(dirname "$0")" && pwd)
+cd "$(dirname "$0")"
 image=${OS4_IMAGE:-walkero/amigagccondocker:os4-gcc15-3.7.0}
-sudo docker run --rm -u "$(id -u):$(id -g)" -v "$here:/src" "$image" sh -c '
-    export PATH=/opt/ppc-amigaos/bin:$PATH
-    cd /src/docs/attic/probe && ppc-amigaos-gcc -mcrt=newlib -O2 -Wall -Wextra -o probe probe.c' < /dev/null
-ls -la "$here/docs/attic/probe/probe"
+make -C library DOCKER_IMAGE="$image"
+make -C chip DOCKER_IMAGE="$image"
+tools/vividusprobe/build.sh
+tools/libflush/build.sh

@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 /* vgpu_offscreen.c -- part of vividus.library, included by vgpu.c (see there): the off-screen present and the PresentToRastPort calls. */
 
 static int presentOffscreen(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,

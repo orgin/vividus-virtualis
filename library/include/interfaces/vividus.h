@@ -1,4 +1,4 @@
-/* Copyright 2026 the vividus.library authors. SPDX-License-Identifier: MIT (see library/LICENSE) */
+/* Copyright 2026 the vividus.library authors (see library/LICENSE). SPDX-License-Identifier: MIT */
 #ifndef INTERFACES_VIVIDUS_H
 #define INTERFACES_VIVIDUS_H
 /* vividus.library "main" interface, version 1. */

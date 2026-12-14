@@ -1,6 +1,6 @@
 /* tbcheck: the CPU's time base against timer.device's GetUpTime over two seconds, with the speed
  * exec gives for it (GCIT_TimeBaseSpeed): what vividus.library 1.17's clock relies on.
- * Built with newlib (build.sh). Shell only. */
+ * Built with newlib (tests/build.sh tbcheck). Shell only. */
 #include <exec/types.h>
 #include <exec/exectags.h>
 #include <devices/timer.h>

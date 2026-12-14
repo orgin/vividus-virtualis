@@ -1,9 +1,10 @@
+/* Copyright 2026 the Vividus virtualis authors (see LICENSE). SPDX-License-Identifier: MIT */
 /*
  * blit.c -- board memory (AllocCardMem/FreeCardMem) and the 2D drawing functions, all on the
  * CPU over board memory. Colours arrive already in the destination's pixel format. In the
  * blitter regime (the default) graphics.library draws through them: each reports the
  * rectangle it changed on the visible screen (damage()) for the flush task's next update.
- * All of them draw exactly what graphics.library's own code draws: tools/gfxtest record /
+ * All of them draw exactly what graphics.library's own code draws: tests/gfxtest record /
  * compare, at 8, 16 and 32 bits.
  *
  * Contracts worth knowing:
@@ -180,7 +181,7 @@ static void fillRow(uint8 *p, uint32 w, uint32 bpp, uint32 c) {
             *q++ = (uint16)c;
         }
     } else if (bpp == 1 && w >= 96) {
-        /* 1.29: four pixels per word, in doubles (tools/copybench2: a 640x400 fill 265 -> 93 us
+        /* 1.29: four pixels per word, in doubles (tests/copybench2: a 640x400 fill 265 -> 93 us
            under QEMU, 1100x16 18 -> 5.7 us); byte stores are as fast up to ~70 bytes, so
            narrower rows stay bytes */
         c = (c & 0xFF) * 0x01010101u;
@@ -350,7 +351,7 @@ static void BlitRectNoMaskComplete(struct BoardInfo *bi, struct RenderInfoChip *
 
 /* 1.29: BlitTemplate's rows eight pixels per template byte (bpp a constant in each caller):
    JAM2 without branches, JAM1 and COMPLEMENT skip empty bytes. Under QEMU the per-pixel loop
-   took 13-17 ns a pixel, this 7-10 (tools/copybench2, same bytes at 8/16/32 bits in every mode
+   took 13-17 ns a pixel, this 7-10 (tests/copybench2, same bytes at 8/16/32 bits in every mode
    and bit offset); text on 8-bit screens is drawn here (a Shell listing: 5% of the time). A
    source byte is read only when it holds a pixel of the row, as the per-pixel loop did. */
 static inline void templateRows(uint8 *row, uint32 bpr, const uint8 *src, int32 sbpr, uint32 xoff, uint32 dm,
@@ -494,7 +495,7 @@ static void DrawLine(struct BoardInfo *bi, struct RenderInfoChip *ri, APTR lp, U
         damage(base, bpr, hbox[0], hbox[1], hbox[2] - hbox[0] + 1, hbox[3] - hbox[1] + 1, bpp);
         return;
     }
-    /* As graphics.library draws lines itself (checked pixel by pixel, tools/gfxtest lines):
+    /* As graphics.library draws lines itself (checked pixel by pixel, tests/gfxtest lines):
        Length + 1 pixels (the end point too), the minor step at err >= 0 (ties round up),
        and the pattern from bit PatternShift down (the RastPort's linpatcnt, 15 at a new
        pattern: most significant bit first). */
