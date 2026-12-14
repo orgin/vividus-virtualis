@@ -1,0 +1,415 @@
+@database Vividus.guide
+@$VER: Vividus.guide 1.0 (14.12.2026)
+@author "the Vividus virtualis authors"
+@(c) "MIT licence"
+
+@node Main "Vividus"
+
+                              @{b}Vividus 1.0@{ub}
+
+   Drivers for AmigaOS 4 running in QEMU, on QEMU's virtio-gpu with
+   virgl: the virtual graphics card whose drawing is done by the host
+   computer's graphics card.
+
+   @{" What it is             " link About}
+   @{" What you need          " link Requirements}
+   @{" Installing             " link Install}
+   @{" The Kickstart          " link Kickstart}
+   @{" QEMU's options         " link QEMU}
+   @{" The monitor            " link Monitor}
+   @{" Screen modes           " link ScreenModes}
+   @{" Checking it            " link Check}
+   @{" Settings               " link Settings}
+   @{" Known limits           " link Limits}
+   @{" When something is off  " link Trouble}
+   @{" Removing Vividus       " link Remove}
+   @{" Licence and source     " link Licence}
+   @{" History                " link History}
+
+@endnode
+
+@node About "What it is"
+
+@{b}What it is@{ub}
+
+Vividus has two drivers:
+
+  @{b}vividus.chip@{ub}    makes the virtio-gpu AmigaOS's graphics card (a
+                  Picasso96 board driver, board "Vividus"). One QEMU
+                  window, screens in 8, 16 and 32 bits from 640x480 up
+                  to 3840x2160, and the Workbench's window compositing.
+
+  @{b}vividus.library@{ub} is the virtio-gpu driver underneath: sessions,
+                  contexts, resources, command submits, transfers,
+                  presents and shared memory. vividus.chip uses it, and
+                  so does a mesa.library with Mesa's virgl driver for
+                  OpenGL on the host's graphics card.
+
+What the host's graphics card does:
+
+  - 8-bit screens are converted to the screen's colours there.
+  - With QEMU's shared-memory option (@{" QEMU's options " link QEMU}), the
+    board's memory is shared with the host. The host's graphics card
+    then also does large fills, copies and scrolls, and blends the
+    Workbench's window effects. Without it, the AmigaOS CPU does that
+    work.
+  - On Celeritas (a QEMU build with an accelerator device,
+    github.com/orgin/Celeritas), the host's CPU does the board's 2D
+    drawing.
+
+OpenGL is not part of this archive: it needs a mesa.library with Mesa's
+virgl driver. Vividus-Mesa.lha (github.com/orgin/vividus-mesa) has one.
+No other released mesa.library has a virgl driver: kas1e's mesa.library
+is not compatible with Vividus.
+
+The Shell tools in C/:
+
+  vividusprobe   lists what the drivers use on this system and, where
+                 something is off, why. Send its output with every report.
+  vividustest    tests vividus.library and the virtio-gpu.
+  libflush       unloads libraries nobody has open (Avail FLUSH unloads
+                 nothing on QEMU's AmigaOne).
+
+@endnode
+
+@node Requirements "What you need"
+
+@{b}What you need@{ub}
+
+  - AmigaOS 4.1 Final Edition in QEMU. Vividus is tested with QEMU's
+    AmigaOne machine (-machine amigaone). AmigaOS 4.1 also runs on
+    QEMU's Pegasos II and Sam460ex; Vividus has not been tried there.
+
+  - A QEMU built with virgl (virglrenderer) and OpenGL. On the host:
+
+      qemu-system-ppc -device help
+
+    must list "virtio-gpu-gl-pci". QEMU 11 with virglrenderer 1.1.2 or
+    newer is recommended: with an EGL display (egl-headless, or SDL on
+    EGL) it reports the host's finished work at once. Other setups look
+    for it about every 10 ms.
+
+  - A QEMU display with OpenGL: -display sdl,gl=on, or -display
+    egl-headless and a VNC viewer.
+
+@{b}Per host system@{ub}
+
+  Linux     Everything works, including the shared-memory option.
+            Many distributions' QEMU packages have virgl. QEMU's
+            documentation asks for Linux 6.13 or newer for the shared
+            memory.
+
+  Windows   Works with a QEMU build that has a working virtio-gpu-gl
+            (many Windows builds have none). The shared-memory option
+            works with some builds; if it does not with yours, leave it
+            out.
+
+  macOS     Little tested. The usual QEMU builds have no virgl. Builds
+            with virgl offer Apple's OpenGL 4.1 or ANGLE (OpenGL ES):
+            use Apple's OpenGL, on which OpenGL programs have run.
+            vividus.chip has not been tried there yet. On OpenGL ES the
+            host cannot show 32-bit screens. Leave out the shared-memory
+            option.
+
+@endnode
+
+@node Install "Installing"
+
+@{b}Installing@{ub}
+
+Double-click Install. It offers "Install" and "Remove".
+
+Install:
+  - copies vividus.library to LIBS: (a newer one there is kept);
+  - copies vividusprobe, vividustest and libflush to C:;
+  - makes the drawers ENVARC:Vividus and ENV:Vividus for the
+    @{" settings " link Settings};
+  - asks whether to install the @{" Vividus monitor " link Monitor}, which
+    vividus.chip needs.
+
+Then, on the host (unpack Vividus.lha there too):
+  1. @{" put vividus.chip and vividus.library into the Kickstart " link Kickstart};
+  2. @{" change QEMU's options " link QEMU};
+  3. boot, and choose a Vividus @{" screen mode " link ScreenModes}.
+
+The Kickstart's vividus.library is in memory from the boot on, so the
+copy in LIBS: matters only on a system without vividus.chip, for example
+one that keeps the sm501 as its display and uses the virtio-gpu for
+OpenGL only.
+
+@endnode
+
+@node Kickstart "The Kickstart"
+
+@{b}The Kickstart@{ub}
+
+QEMU boots AmigaOS from the Kickstart.zip given to -initrd. vividus.chip
+and vividus.library go into a copy of it, on the host. Unpack Vividus.lha
+on the host as well (lha x Vividus.lha, or with 7-Zip or lhasa), or copy
+the archive's Kickstart and Host drawers there. Then, with Python 3:
+
+  python3 mkkick.py Kickstart.zip Kickstart-vividus.zip \\
+      vividus.library=vividus.library vividus.chip=vividus.chip
+
+(with the paths to the two files in this archive's Kickstart drawer).
+mkkick.py stores the files as Kickstart/<name> in the new zip and adds a
+"MODULE Kickstart/<name>" line for each, after the line of
+pcigraphics.card in its Kicklayout. Your Kickstart.zip stays as it is.
+
+By hand: put the two files into the Kickstart folder of a copy of your
+Kickstart.zip, and add these lines after the pcigraphics.card line of
+Kickstart/Kicklayout (in each LABEL section that has one):
+
+  MODULE Kickstart/vividus.chip
+  MODULE Kickstart/vividus.library
+
+@endnode
+
+@node QEMU "QEMU's options"
+
+@{b}QEMU's options@{ub}
+
+For vividus.chip: remove "-device sm501", add the virtio-gpu, a display
+with OpenGL and the new Kickstart. An AmigaOne command line:
+
+  qemu-system-ppc -machine amigaone -cpu g3 -m 2048 -vga none \\
+    -device virtio-gpu-gl-pci -display sdl,gl=on \\
+    -kernel bboot -initrd Kickstart-vividus.zip \\
+    -drive media=disk,format=raw,file=amiga_system.img ...
+
+  -vga none
+      The AmigaOne machine adds a VGA card of its own otherwise, and it
+      would be the first screen.
+
+  -device virtio-gpu-gl-pci
+      The virtio-gpu with 3D (virgl). Plain virtio-gpu-pci has no 3D and
+      does not work here.
+
+  -display sdl,gl=on
+      QEMU's window, with OpenGL on the host's graphics card.
+
+Instead of a window, QEMU can run without one and show AmigaOS by VNC:
+
+  -display egl-headless -vnc 127.0.0.1:10
+
+and a VNC viewer on port 5910. On Linux,
+-display egl-headless,rendernode=/dev/dri/renderD128 picks the host's
+graphics card when there is more than one.
+
+@{b}Shared memory@{ub} (Linux hosts; see @{" What you need " link Requirements}):
+
+  -device virtio-gpu-gl-pci,blob=true,hostmem=256M
+
+The board's memory then lies in up to 256 MB of host memory. The host's
+graphics card draws large fills, copies and scrolls, blends the
+Workbench's window effects, and writes OpenGL frames into their windows.
+Without the options, or when QEMU cannot offer that memory, the board
+uses AmigaOS's RAM and the CPU.
+
+@{b}OpenGL only, with the sm501 as the display@{ub}
+
+Without vividus.chip, the sm501 stays the AmigaOS display and the
+virtio-gpu only renders OpenGL (with Vividus-Mesa). Put the virtio-gpu
+before the sm501, at a fixed PCI slot:
+
+  -display sdl,gl=on -device virtio-gpu-gl-pci,addr=0x0F -device sm501
+
+QEMU then opens two windows: a black one for the virtio-gpu (minimise
+it) and the AmigaOS one. virgl needs that first window for its OpenGL
+contexts.
+
+@endnode
+
+@node Monitor "The monitor"
+
+@{b}The monitor@{ub}
+
+vividus.chip needs the monitor DEVS:Monitors/Vividus: a copy of any
+monitor driver (they are all the same program) with the tool types of
+Monitors/Vividus.info in this archive:
+
+  BOARDTYPE=Vividus, the sync ranges, and one MODE line per screen size.
+
+Install makes it from a monitor driver it finds (SiliconMotion 502 or
+Radeon, in DEVS:Monitors or SYS:Storage/Monitors). By hand: copy such a
+driver to DEVS:Monitors/Vividus and Monitors/Vividus.info to
+DEVS:Monitors/Vividus.info.
+
+New screen sizes go at the end of the MODE lines: the screen modes you
+saved keep their IDs. When DEVS:Monitors/Vividus.info exists already,
+Install asks before it replaces the tool types, so your own MODE lines
+are not lost by accident.
+
+@endnode
+
+@node ScreenModes "Screen modes"
+
+@{b}Screen modes@{ub}
+
+In Prefs/ScreenMode, choose a Vividus mode:
+
+  RGB16PC (16-bit)   the fastest for OpenGL
+  ARGB32 (32-bit)    the best colours
+  CLUT (8-bit)       for programs that need it
+
+The sm501's modes do not exist on this board: until you choose, AmigaOS
+takes a default one.
+
+Each screen is shown at the refresh rate the host display reports (60 Hz
+when QEMU passes none), with the vertical blank for WaitTOF.
+
+@endnode
+
+@node Check "Checking it"
+
+@{b}Checking it@{ub}
+
+In a Shell:
+
+  vividusprobe            what the drivers use, one line per part, and
+                          why where something is off
+  vividustest caps        the capability sets and the host's GLSL level
+  vividustest tri         a triangle drawn on the host and checked
+                          pixel by pixel; ends with PASSED
+  vividustest status      the device, sessions, objects and host errors
+
+The drivers also log to the debug buffer: DumpDebugBuffer shows the
+lines that start with [vividus.chip] and [vividus.library], for example
+which board memory, 2D and compositing paths they took.
+
+For a report, send vividusprobe's output, those lines, and what QEMU
+printed: github.com/orgin/vividus-virtualis/issues
+
+@endnode
+
+@node Settings "Settings"
+
+@{b}Settings@{ub}
+
+Environment variables in ENV:Vividus/. Set one for good with
+
+  SetEnv SAVE Vividus/<name> <value>
+
+To remove one: first Delete ENVARC:Vividus/<name>, then UnSetEnv
+Vividus/<name> (in that order: while a saved copy exists, UnSetEnv does
+not remove it). Most are read when a program opens vividus.library, so
+they count for programs started afterwards; the safe way is a reboot.
+
+  GpuClut      0: the AmigaOS CPU converts 8-bit screens instead of the
+               host's graphics card. Takes effect at once. On some
+               hosts' graphics drivers the CPU is the cheaper way.
+  Debug        1 or 2: log to the debug buffer (2 also a timing summary
+               every 100 OpenGL frames).
+  Poll         1: wait for the device by polling instead of interrupts.
+  Nudge        0: do not notify QEMU while waiting for the host.
+  NudgeUs      the interval of those notifies in microseconds (default
+               1000).
+  SyncPresent  1: OpenGL frames wait for the host (for comparisons).
+  GpuDirect    1: with shared memory, the host's graphics card writes a
+               full-screen program's frames into the screen itself. Off
+               by default.
+
+@endnode
+
+@node Limits "Known limits"
+
+@{b}Known limits@{ub}
+
+  - Only one virtio-gpu is used.
+  - Without the shared-memory option, the AmigaOS CPU draws all 2D and
+    the window effects, at 16 and 32 bits alike: slower than with it.
+  - On hosts with OpenGL ES only (ANGLE, gl=es), there are no 32-bit
+    screens: vividus.chip offers 8- and 16-bit ones. A saved 32-bit
+    mode falls back to 640x480.
+  - A virtio-gpu reset can hang QEMU (seen from QEMU 10.2 up to at least
+    11.2-rc1). The drivers avoid it: a warm reboot leaves the device
+    running, and they take it over and clean up what the earlier
+    session left on the host.
+
+@endnode
+
+@node Trouble "When something is off"
+
+@{b}When something is off@{ub}
+
+QEMU prints "Unable to create OpenGL context" or "virgl could not be
+initialized"
+  QEMU has no window with OpenGL for virgl. Use -display sdl,gl=on with
+  the virtio-gpu as the first graphics card (-vga none), or
+  -display egl-headless.
+
+No Vividus screen modes
+  vividus.chip is not in the Kickstart, or DEVS:Monitors/Vividus is
+  missing: vividusprobe says which.
+
+A black or frozen screen after a warm reboot
+  Send vividusprobe's output and the DumpDebugBuffer lines (see
+  @{" Checking it " link Check}).
+
+Everything slow, or 2D drawn by the CPU
+  vividusprobe says which paths are in use and why. Without the
+  shared-memory option the CPU draws the 2D.
+
+@endnode
+
+@node Remove "Removing Vividus"
+
+@{b}Removing Vividus@{ub}
+
+  1. If Vividus-Mesa's mesa.library is installed, run Vividus-Mesa's
+     Install first and choose "Go back".
+  2. On the host, boot QEMU with your earlier Kickstart.zip and options
+     again (the sm501 back, no virtio-gpu if you like).
+  3. Double-click Install and choose "Remove". It deletes
+     LIBS:vividus.library, C:vividusprobe, C:vividustest, C:libflush and
+     DEVS:Monitors/Vividus, and asks about the saved settings.
+
+While vividus.chip runs, Remove leaves DEVS:Monitors/Vividus in place:
+without it, the next boot would find no screen mode for the board.
+
+@endnode
+
+@node Licence "Licence and source"
+
+@{b}Licence and source@{ub}
+
+Vividus is MIT-licensed:
+
+  Copyright 2026 the Vividus virtualis authors
+
+  Permission is hereby granted, free of charge, to any person obtaining
+  a copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including
+  without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to
+  the following conditions:
+
+  The above copyright notice and this permission notice shall be
+  included in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+  CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+The same text is in the file LICENSE. vividus.library's files name "the
+vividus.library authors": the same people.
+
+Source: github.com/orgin/vividus-virtualis
+OpenGL (Mesa's virgl driver): github.com/orgin/vividus-mesa
+
+@endnode
+
+@node History "History"
+
+@{b}History@{ub}
+
+1.0 (14.12.2026)
+  The first public release: vividus.library 1.32, vividus.chip 1.39,
+  vividusprobe 1.6.
+
+@endnode

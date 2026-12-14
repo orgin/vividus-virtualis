@@ -1,0 +1,185 @@
+; Install script for Vividus (AmigaOS 4 Installation Utility): vividus.library, the Shell
+; tools and the Vividus monitor, for QEMU's virtio-gpu with virgl. Vividus.guide has the rest.
+
+(set #app "Vividus")
+(set @app-name "Vividus")
+(set @default-dest "LIBS:")
+
+(if (= @user-level 0) (user 1))
+
+(set #libver (getversion "Libs/vividus.library")) ; the one in this archive (version << 16 | revision)
+(set #nomon 0)       ; 1: the monitor was wanted but no driver to copy was found
+
+(set #mode
+  (askchoice
+    (prompt "Vividus: drivers for QEMU's virtio-gpu with virgl\n\n"
+            "Install: vividus.library to LIBS:, the Shell tools vividusprobe, "
+            "vividustest and libflush to C:, and the Vividus monitor for "
+            "vividus.chip.\n\n"
+            "Remove: take them away again.\n\n"
+            "vividus.chip itself goes into the Kickstart, on the host, and QEMU "
+            "needs new options: Vividus.guide says how.")
+    (help @askchoice-help)
+    (choices "Install" "Remove")
+    (default 0)))
+
+; ---------------------------------------------------------------- remove
+(if (= #mode 1)
+  (
+    ; Vividus-Mesa's mesa.library (1.90 to 1.x) needs vividus.library: go back with its Install first
+    (set #m 0)
+    (if (exists "LIBS:mesa.library") (set #m (getversion "LIBS:mesa.library")))
+    (if (and (>= #m 65626) (< #m 131072))
+      (if (= 0 (askbool
+            (prompt "Vividus-Mesa's mesa.library is installed, and it needs "
+                    "vividus.library. Run Vividus-Mesa's Install first and choose "
+                    "\"Go back\".\n\n"
+                    "Remove Vividus anyway?")
+            (help @askbool-help)
+            (choices "Remove anyway" "Stop")
+            (default 0)))
+        (exit (quiet))
+      )
+    )
+    (if (exists "LIBS:vividus.library") (delete "LIBS:vividus.library" (optional "force")))
+    (if (exists "C:vividusprobe") (delete "C:vividusprobe" (optional "force")))
+    (if (exists "C:vividustest") (delete "C:vividustest" (optional "force")))
+    (if (exists "C:libflush") (delete "C:libflush" (optional "force")))
+    ; the monitor: not while vividus.chip runs, or the next boot finds no screen mode for it
+    (set #mon 0) ; 0: there was none, 1: removed, 2: kept (vividus.chip runs)
+    (if (exists "DEVS:Monitors/Vividus")
+      (if (> (getversion "vividus.chip" (resident)) 0)
+        (
+          (set #mon 2)
+          (message "vividus.chip is running, so DEVS:Monitors/Vividus stays: without "
+                   "it, the next boot would find no screen mode for the board. Boot "
+                   "once without vividus.chip (Vividus.guide, \"Removing Vividus\"), "
+                   "then run Remove again.")
+        )
+        (
+          (set #mon 1)
+          (delete "DEVS:Monitors/Vividus" (optional "force"))
+          (if (exists "DEVS:Monitors/Vividus.info") (delete "DEVS:Monitors/Vividus.info" (optional "force")))
+        )
+      )
+    )
+    (if (exists "ENVARC:Vividus")
+      (if (askbool
+            (prompt "Remove Vividus's saved settings too (ENVARC:Vividus)?")
+            (help @askbool-help)
+            (default 1))
+        (
+          (run "C:Delete >NIL: ENVARC:Vividus ALL QUIET FORCE")
+          (run "C:Delete >NIL: ENV:Vividus ALL QUIET FORCE")
+        )
+      )
+    )
+    (exit (if (= #mon 1)
+            "Vividus is removed from LIBS:, C: and DEVS:Monitors.\n\n"
+            (if (= #mon 2)
+              "Vividus is removed from LIBS: and C:. DEVS:Monitors/Vividus stays while vividus.chip runs.\n\n"
+              "Vividus is removed from LIBS: and C:.\n\n"))
+          "If vividus.chip and vividus.library are in your Kickstart, go back to "
+          "your earlier Kickstart.zip and QEMU options on the host "
+          "(Vividus.guide, \"Removing Vividus\")."
+          (quiet))
+  )
+)
+
+; ---------------------------------------------------------------- install
+; a newer vividus.library in LIBS: is kept (copylib compares the versions)
+(copylib
+  (prompt "Copying vividus.library to LIBS:")
+  (help @copylib-help)
+  (source "Libs/vividus.library")
+  (dest "LIBS:")
+  (confirm "expert"))
+
+(copyfiles
+  (prompt "Copying vividusprobe, vividustest and libflush to C:")
+  (help @copyfiles-help)
+  (source "C")
+  (dest "C:")
+  (all)
+  (confirm "expert"))
+
+; the drawer for vividus.library's settings (Vividus.guide, "Settings"): without it, a
+; SetEnv into it could fail. ENVARC: keeps it, ENV: has it until the next boot.
+(if (= (exists "ENVARC:Vividus") 0) (makedir "ENVARC:Vividus"))
+(if (= (exists "ENV:Vividus") 0) (makedir "ENV:Vividus"))
+
+; the monitor for vividus.chip: a copy of a monitor driver of this system (they are all the
+; same program) with the Vividus tool types
+(if (askbool
+      (prompt "Install the Vividus monitor?\n\n"
+              "vividus.chip needs it: it makes the virtio-gpu AmigaOS's graphics "
+              "card, with the screen modes in this monitor's tool types. Without "
+              "vividus.chip in the Kickstart it does nothing.")
+      (help @askbool-help)
+      (default 1))
+  (
+    (set #mon "")
+    (set #found 0)
+    (if (exists "DEVS:Monitors/SiliconMotion 502") ((set #mon "DEVS:Monitors/SiliconMotion 502") (set #found 1)))
+    (if (and (= #found 0) (exists "DEVS:Monitors/Radeon")) ((set #mon "DEVS:Monitors/Radeon") (set #found 1)))
+    (if (and (= #found 0) (exists "SYS:Storage/Monitors/SiliconMotion 502"))
+      ((set #mon "SYS:Storage/Monitors/SiliconMotion 502") (set #found 1)))
+    (if (and (= #found 0) (exists "SYS:Storage/Monitors/Radeon")) ((set #mon "SYS:Storage/Monitors/Radeon") (set #found 1)))
+    (if (and (= #found 0) (exists "DEVS:Monitors/Vividus")) ((set #mon "") (set #found 2)))
+    (if (= #found 0)
+      (
+        (set #nomon 1)
+        (message "No monitor driver found to copy (DEVS:Monitors or SYS:Storage/Monitors). "
+                 "Vividus.guide (\"The monitor\") says how to make DEVS:Monitors/Vividus by hand.")
+      )
+    )
+    (if (= #found 1)
+      (copyfiles
+        (prompt "Copying " #mon " as DEVS:Monitors/Vividus")
+        (help @copyfiles-help)
+        (source #mon)
+        (dest "DEVS:Monitors")
+        (newname "Vividus"))
+    )
+    ; the tool types: an existing DEVS:Monitors/Vividus.info may hold your own MODE lines
+    (if (> #found 0)
+      (
+        (set #replace 1)
+        (if (exists "DEVS:Monitors/Vividus.info")
+          (set #replace
+            (askbool
+              (prompt "DEVS:Monitors/Vividus.info exists already. Replace its tool "
+                      "types with this version's?\n\n"
+                      "Your own changes to them (screen modes you added, for "
+                      "example) would be lost.")
+              (help @askbool-help)
+              (choices "Replace them" "Keep mine")
+              (default 0))))
+        (if (= #replace 1)
+          (copyfiles
+            (prompt "Copying the Vividus monitor's tool types")
+            (help @copyfiles-help)
+            (source "Monitors/Vividus.info")
+            (dest "DEVS:Monitors"))
+        )
+      )
+    )
+  )
+)
+
+(set #nomonmsg "")
+(if (= #nomon 1)
+  (set #nomonmsg "The Vividus monitor is not installed: see Vividus.guide, \"The monitor\".\n\n"))
+(exit "Installed.\n\n"
+      #nomonmsg
+      "Next, on the host: put vividus.chip and vividus.library into your "
+      "Kickstart with Host/mkkick.py, and change QEMU's options "
+      "(Vividus.guide, \"The Kickstart\" and \"QEMU's options\").\n\n"
+      "Then check it in a Shell: vividusprobe"
+      (if (and (> (getversion "vividus.library" (resident)) 0)
+               (<> (getversion "vividus.library" (resident)) #libver))
+        (cat "\n\nAnother vividus.library is in memory. If it comes from your Kickstart, "
+             "put this archive's Kickstart/vividus.library into the Kickstart (Vividus.guide, "
+             "\"The Kickstart\"); otherwise reboot to use this one.")
+        "")
+      (quiet))
