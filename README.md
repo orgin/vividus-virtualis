@@ -78,8 +78,37 @@ through `sudo`.
    memory with the host (QEMU's documentation asks for Linux 6.13 or newer).
 5. **Screen mode.** In Prefs/ScreenMode, choose a Vividus mode. RGB16PC (16-bit) is the fastest
    for GL, and ARGB32 (32-bit) gives the best colours.
+6. **Compositing.** For window shadows and see-through windows, turn on compositing in
+   Prefs/GUI: see [Turning on compositing](#turning-on-compositing).
 
 `vividusprobe` lists what the drivers use on your system and, where something is off, why.
+
+## Turning on compositing
+
+vividus.chip supports the Workbench's window compositing: soft shadows under windows, and
+see-through inactive and dragged windows. AmigaOS only uses it when compositing is turned on in
+its GUI preferences. Without it, `vividusprobe` says
+`Window effects: None (this screen is not composited)`. To turn it on:
+
+1. Make sure the Workbench uses a 16- or 32-bit Vividus screen mode (step 5 above): 8-bit screens
+   have no window effects.
+2. Open the **System** disk, then its **Prefs** drawer, and double-click **GUI** (or type
+   `SYS:Prefs/GUI` in a Shell). The **GUI preferences** window opens.
+3. In the **Subsystem** list on the left, click **Effects**.
+4. At the top of the page, under **Compositing effects**, tick **Enable**.
+5. Click **Save**. (**Use** turns it on only until the next reboot; **Save** keeps it.)
+
+| On the Effects page | What to do |
+|---|---|
+| Enable | Tick it. Everything else on the page is greyed out until it is ticked. |
+| Optimize for, Synchronize with vertical refresh | Leave them as they are. |
+| Window transparency, Window drop shadows, Screen title bar drop shadow | Leave them as they are; change them later if you like. |
+
+It works at once: no reboot or Workbench restart is needed. Windows get soft drop shadows, and
+inactive and dragged windows become see-through as far as the **Window transparency** sliders
+say. `vividusprobe` then ends its `Workbench card:` line with `composited`, and its
+`Window effects:` line says what blends the effects (the host's graphics card, the host CPU on
+Celeritas, or the AmigaOS CPU).
 
 ## On Celeritas
 

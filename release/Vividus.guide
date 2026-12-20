@@ -18,6 +18,7 @@
    @{" QEMU's options         " link QEMU}
    @{" The monitor            " link Monitor}
    @{" Screen modes           " link ScreenModes}
+   @{" Turning on compositing " link Compositing}
    @{" Checking it            " link Check}
    @{" Settings               " link Settings}
    @{" Known limits           " link Limits}
@@ -280,6 +281,54 @@ takes a default one.
 Each screen is shown at the refresh rate the host display reports (60 Hz
 when QEMU passes none), with the vertical blank for WaitTOF.
 
+For window shadows and see-through windows, also turn on compositing:
+see @{" Turning on compositing " link Compositing}.
+
+@endnode
+
+@node Compositing "Turning on compositing"
+
+@{b}Turning on compositing@{ub}
+
+vividus.chip supports the Workbench's window compositing: soft shadows
+under windows, and see-through inactive and dragged windows. AmigaOS
+only uses it when compositing is turned on in its GUI preferences.
+Without it, vividusprobe says
+
+  Window effects:      None (this screen is not composited)
+
+To turn it on:
+
+  1. Make sure the Workbench uses a 16- or 32-bit Vividus screen mode
+     (@{" Screen modes " link ScreenModes}): 8-bit screens have no window effects.
+  2. Open the System disk, then its Prefs drawer, and double-click GUI
+     (or type SYS:Prefs/GUI in a Shell). The "GUI preferences" window
+     opens.
+  3. In the "Subsystem" list on the left, click "Effects".
+  4. At the top of the page, under "Compositing effects", tick
+     "Enable".
+  5. Click "Save". ("Use" turns it on only until the next reboot;
+     "Save" keeps it.)
+
+On the Effects page:
+
+  Enable                     tick it; everything else on the page is
+                             greyed out until it is ticked
+  Optimize for,              leave them as they are
+  Synchronize with vertical
+  refresh
+  Window transparency,       leave them as they are; change them later
+  Window drop shadows,       if you like
+  Screen title bar drop
+  shadow
+
+It works at once: no reboot or Workbench restart is needed. Windows get
+soft drop shadows, and inactive and dragged windows become see-through
+as far as the "Window transparency" sliders say. vividusprobe then ends
+its "Workbench card:" line with "composited", and its "Window effects:"
+line says what blends the effects (the host's graphics card, the host
+CPU on Celeritas, or the AmigaOS CPU).
+
 @endnode
 
 @node Check "Checking it"
@@ -363,6 +412,10 @@ initialized"
 No Vividus screen modes
   vividus.chip is not in the Kickstart, or DEVS:Monitors/Vividus is
   missing: vividusprobe says which.
+
+No window shadows or see-through windows
+  Compositing is off, or the screen has 8 bits: see
+  @{" Turning on compositing " link Compositing}.
 
 A black or frozen screen after a warm reboot
   Send vividusprobe's output and the DumpDebugBuffer lines (see
