@@ -81,6 +81,30 @@ through `sudo`.
 
 `vividusprobe` lists what the drivers use on your system and, where something is off, why.
 
+## On Celeritas
+
+[Celeritas](https://github.com/orgin/Celeritas) is a QEMU build for AmigaOS 4 with devices of its
+own. Vividus installs there as above: add the two drivers to the Kickstart you boot Celeritas
+with. Celeritas adds:
+
+- **Host 2D.** With its accelerator device next to the virtio-gpu, the host CPU draws the
+  board's 2D: fills, copies, text, patterns, lines and the Workbench's window effects, exactly as
+  the AmigaOS CPU draws them (the smallest ones stay on the AmigaOS CPU, which is as fast for
+  them).
+
+      -device virtio-gpu-gl-pci -device celeritas-accel
+
+  vividus.chip finds the device by itself: nothing needs to be installed or set in AmigaOS.
+  `vividusprobe` then says "Via host CPU (Celeritas host 2D)". With shared memory
+  (`blob=true`), the host's graphics card still blends the window effects of 16-bit screens, and
+  large ones while OpenGL frames are shown.
+- **The monitor's refresh rate.** Celeritas's SDL display passes the refresh rate of the monitor
+  its window is on, and vividus.chip shows screens at that rate (standard QEMU's SDL display
+  passes none: 60 Hz). With egl-headless or VNC, give it in mHz:
+  `-device virtio-gpu-gl-pci,refresh_rate=144000`.
+- Its other virtio-gpu changes (faster notifications from AmigaOS, less read back with
+  egl-headless) are listed in Celeritas's README.
+
 ## Repository
 
 - `library/`: vividus.library (`src/`), its SDK headers (`include/`), its test program

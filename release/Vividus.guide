@@ -55,7 +55,7 @@ What the host's graphics card does:
     work.
   - On Celeritas (a QEMU build with an accelerator device,
     github.com/orgin/Celeritas), the host's CPU does the board's 2D
-    drawing.
+    drawing (@{" QEMU's options " link QEMU}).
 
 OpenGL is not part of this archive: it needs a mesa.library with Mesa's
 virgl driver. Vividus-Mesa.lha (github.com/orgin/vividus-mesa) has one.
@@ -217,6 +217,28 @@ before the sm501, at a fixed PCI slot:
 QEMU then opens two windows: a black one for the virtio-gpu (minimise
 it) and the AmigaOS one. virgl needs that first window for its OpenGL
 contexts.
+
+@{b}On Celeritas@{ub} (github.com/orgin/Celeritas, a QEMU build for AmigaOS 4)
+
+Add the drivers to the Kickstart you boot Celeritas with, and its
+accelerator device next to the virtio-gpu:
+
+  -device virtio-gpu-gl-pci -device celeritas-accel
+
+The host's CPU then draws the board's 2D: fills, copies, text,
+patterns, lines and the Workbench's window effects, exactly as the
+AmigaOS CPU draws them (the smallest ones stay on the AmigaOS CPU,
+which is as fast for them). Nothing needs to be installed or set in
+AmigaOS. vividusprobe says "Via host CPU (Celeritas host 2D)". With
+shared memory, the host's graphics card still blends the window
+effects of 16-bit screens, and large ones while OpenGL frames are
+shown.
+
+Celeritas's SDL display also passes the refresh rate of the monitor
+its window is on (standard QEMU's SDL display passes none: 60 Hz).
+With egl-headless or VNC, give it in mHz:
+
+  -device virtio-gpu-gl-pci,refresh_rate=144000
 
 @endnode
 
