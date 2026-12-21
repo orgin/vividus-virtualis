@@ -1,11 +1,11 @@
 @database Vividus.guide
-@$VER: Vividus.guide 1.1 (14.12.2026)
+@$VER: Vividus.guide 1.2 (21.12.2026)
 @author "the Vividus virtualis authors"
 @(c) "MIT licence"
 
 @node Main "Vividus"
 
-                              @{b}Vividus 1.1@{ub}
+                              @{b}Vividus 1.2@{ub}
 
    Drivers for AmigaOS 4 running in QEMU, on QEMU's virtio-gpu with
    virgl: the virtual graphics card whose drawing is done by the host
@@ -127,6 +127,9 @@ Install:
     @{" settings " link Settings};
   - asks whether to install the @{" Vividus monitor " link Monitor}, which
     vividus.chip needs.
+
+With "Log File" chosen in the Installer, the log goes to
+SYS:Vividus-install.log (set by the Install icon's LOGFILE tool type).
 
 Then, on the host (unpack Vividus.lha there too):
   1. @{" put vividus.chip and vividus.library into the Kickstart " link Kickstart};
@@ -482,6 +485,12 @@ OpenGL (Mesa's virgl driver): github.com/orgin/vividus-mesa
 @node History "History"
 
 @{b}History@{ub}
+
+1.2 (21.12.2026)
+  The guide: how to use Vividus on Celeritas, and how to turn on
+  compositing. The installer's log goes to SYS:Vividus-install.log
+  instead of SYS:Libs. vividus.library 1.33 and vividus.chip 1.39 are
+  unchanged. Tested on QEMU 11.2.
 
 1.1 (14.12.2026)
   vividus.library 1.33: a block of memory the library looks up is
