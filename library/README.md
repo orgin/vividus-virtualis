@@ -46,6 +46,12 @@ the session that created them.
 | `PresentFinish(s)` | (AmigaOS only, 1.3) | Waits until the session's last asynchronous present has been shown (or dropped), 1.18 also its damage call; 1.20: at most 10 seconds. `CloseSession` (without a limit) and the synchronous present do this too. |
 | `GetFeatures(&features)` | (AmigaOS only, 1.16) | What this system uses and, where something is off, why (`VGPU_WHY_*`): EDID, blob, RING_RESET, interrupts, the present paths and their settings, the GL presents since start-up by the way they went, and the display driver's decisions (vividus.chip 1.12 or newer: board memory, GPU 2D, GPU compositing, screen updates; 1.21 with vividus.chip 1.19: `host2D` and its requests done and refused when the host CPU draws the board's 2D, on Celeritas with its accelerator device). 1.24: `presentsDirectGpu`, the presents into the screen the host GPU wrote. 1.25: `clutGpu`/`clutGpuWhy`, whether vividus.chip (1.31) draws 8-bit screens on the host GPU or converts them with the CPU. Changes nothing. Callers built for 1.16-1.24 (the smaller `structSize`) still work. `VGPU_ERR_NODEVICE` (`device` 0) without a running virtio-gpu. `tools/vividusprobe` prints it. |
 
+`include/interfaces/vividus.h` also documents the methods that are not in this table:
+- for the display driver: `CreateResourceOn`, `SetScanout`, `FlushResource`, `GetDisplay` (1.5),
+  `GetDisplayShare` (1.6), `FlushResourceAsync` (1.13);
+- shared memory: `CreateBlobBuffer`, `MapBlob`, `UnmapBlob` (1.9);
+- for a library that keeps one session for many programs: `SetSessionOwner` (1.29).
+
 Methods added in 1.3 and later are at the end of the interface: check the library's version
 (the one the method came with, e.g. 1.16 for `GetFeatures`) before calling them. Programs written for 1.2 run unchanged.
 
@@ -57,9 +63,9 @@ Methods added in 1.3 and later are at the end of the interface: check the librar
    RING_RESET.
 3. Status DRIVER_OK with RING_RESET negotiated (an earlier session: OS4's reboot does not
    reset the device): **takeover** without a device reset, because a guest-side device reset can
-   deadlock QEMU (all versions up to 11.2-rc1). Only the control queue is reset, then the
-   earlier session's contexts and resources are destroyed by id (resource ids are kept dense
-   for this; the scan stops after 256 unknown ids).
+   deadlock QEMU (seen up to 11.2-rc1; the code in 11.2.0 is the same). Only the control queue is
+   reset, then the earlier session's contexts and resources are destroyed by id (resource ids are
+   kept dense for this; the scan stops after 256 unknown ids).
 4. Anything else: device reset (logged as a warning), then 2.
 
 Interrupts: an interrupt server on the device's INTx line (`MapInterrupt`), returning 0 so a
@@ -194,6 +200,8 @@ streams and shaders and checks what the host gives back. Each command prints PAS
 | `tex [size]` | a size x size texture with scatter-gather backing, drawn on an indexed quad, read back and checked texel by texel |
 | `leak` | closing a session frees everything it held (run other tests at the same time to check that sessions stay apart) |
 | `present [frames]` | frames presented into a window; prints the frame rate |
+| `directcheck [16\|32]` | a known picture presented straight into a screen without compositing, in several pieces around a covering window, read back and checked pixel by pixel; nothing beside it may change. With a depth it opens its own screen; without one it uses the Workbench (when that is composited, only the way the frame went is reported) |
+| `offcheck [16\|32]` | (1.29) a known picture written by the host GPU into a composited window's own bitmap and checked there; needs shared board memory (QEMU `blob=true,hostmem=`). Run it alone |
 | `presentprof [n [w h]]` | the time of each step of a present, in microseconds |
 | `presentasync [frames]` | as `present`, with `PresentToRastPortAsync`; the last picture is checked in the window after `PresentFinish` |
 | `asyncclose [n]` | n windows, each closed right after an asynchronous present (the picture may still be in flight): no blit into a closed window, no hang |

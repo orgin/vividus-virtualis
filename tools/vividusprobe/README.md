@@ -23,6 +23,8 @@ host GPU wrote (`ENV:Vividus/GpuDirect` 1) are counted apart ("into the screen v
 1.31, reported by vividus.library 1.25) or converted by the AmigaOS CPU, with the reason.
 1.5: "Via CPU (ENV:Vividus/GpuClut is 0)" when that setting has the CPU convert them (vividus.chip
 1.34 with vividus.library 1.26), and which part is too old when the variable is set but ignored.
+1.6: "the host memory reads far slower than RAM" as the reason why the board's memory is in RAM
+(vividus.chip 1.37 with vividus.library 1.29).
 mesa.library is never opened: its version
 comes from the library list or from its file. With vividus.library it opens one session (which
 starts the virtio-gpu if nothing has yet) to read the host's GPU name, and closes it again.
