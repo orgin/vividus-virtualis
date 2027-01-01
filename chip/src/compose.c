@@ -292,6 +292,7 @@ void vgc_ComposeScan(struct VGC *v) {
     uint32 panBpp = vgc_Bpp(v->panFormat);
     uint32 panBpr = v->panWidth * panBpp;
     IExec->MutexRelease(v->stateLock);
+    uint32 plain = 0;
     ULONG ib = IIntuition->LockIBase(0);
     for (struct Screen *scr = ((struct IntuitionBase *)IntuitionBase)->FirstScreen; scr; scr = scr->NextScreen) {
         struct Layer_Info *li = &scr->LayerInfo;
@@ -302,6 +303,7 @@ void vgc_ComposeScan(struct VGC *v) {
             w->gone = 0; /* still there (whether composited now or not) */
         }
         if (!(li->Flags & LIF_OFFSCREEN)) {
+            plain |= panBm != NULL && scr->RastPort.BitMap == panBm;
             continue;
         }
         if (!IExec->AttemptSemaphore(&li->Lock)) {
@@ -358,15 +360,24 @@ void vgc_ComposeScan(struct VGC *v) {
         }
     }
     v->composeWrapped = shown;
+    IExec->MutexObtain(v->stateLock);
+    v->composePlain = plain && v->panBitMap == panBm && v->panMem == panMem; /* (still the shown one) */
+    IExec->MutexRelease(v->stateLock);
 }
 
 /* the rectangles the compositor wrote since the last call: out[0] last time's area once more
-   (compose.task may still have been writing it then), out[1] the new one; empty: [2] < [0] */
-void vgc_TakeComposed(struct VGC *v, WORD out[2][4]) {
-    WORD *a = v->composeAgain;
+   (compose.task may still have been writing it then), out[1] the new one; empty: [2] < [0].
+   1.41: due 0: that area was taken less than a tick ago (the flush task looks again for an
+   update it put off): shown now, and kept to be shown once more; the new one waits its turn. */
+void vgc_TakeComposed(struct VGC *v, WORD out[2][4], int due) {
+    WORD *a = v->composeAgain, *n = v->composeNext;
     out[0][0] = a[0], out[0][1] = a[1], out[0][2] = a[2], out[0][3] = a[3];
-    a[0] = a[1] = 0;
-    a[2] = a[3] = -1;
+    if (due) {
+        vgc_Unite(out[0], n); /* (its second showing is this one's next: it may have been half written) */
+        a[0] = n[0], a[1] = n[1], a[2] = n[2], a[3] = n[3];
+        n[0] = n[1] = 0;
+        n[2] = n[3] = -1;
+    }
     v->IExec->Forbid();
     WORD *d = v->composeDirty;
     WORD *r = out[1];
@@ -374,9 +385,7 @@ void vgc_TakeComposed(struct VGC *v, WORD out[2][4]) {
     d[0] = d[1] = 0;
     d[2] = d[3] = -1;
     v->IExec->Permit();
-    if (r[2] >= r[0]) {
-        a[0] = r[0], a[1] = r[1], a[2] = r[2], a[3] = r[3];
-    }
+    vgc_Unite(due ? a : n, r);
 }
 
 /* the scan task: one scan at its start, then one per signal (vgc_ComposeScanLater) */

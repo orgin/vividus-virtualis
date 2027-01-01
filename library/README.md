@@ -182,6 +182,11 @@ the lock, until an update that is being made (`VGPUDisplayShare.updating`, writt
 host does not stop the program. Windows on a composited Workbench are not affected. Either half
 works with an older other half.
 
+**More of a full-screen program's frames shown (1.35):** a present straight into the screen hands the
+rectangles it changed to the display driver before it ends, not after. vividus.chip 1.41 can hold a
+screen update for that end when a refresh found nothing new, and then shows the new frame at once.
+Either half works with an older other half.
+
 **Checks on the host's work (1.29):** the GPU present is checked on the first frame for each board
 blob and session (a small texture of known bytes presented and compared; wrong: GPU presents off
 for the boot, `VGPU_WHY_TESTWRONG` in `GetFeatures`; not finished in 2 s: checked again at the next

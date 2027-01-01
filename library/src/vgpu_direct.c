@@ -14,8 +14,9 @@
    which takes the pointer off the screen (up to 1.33 this said it did not), to there the host must
    not read the screen: waitScanShown.
 
-   Then the same rectangles go to VGPUDisplayShare.dirty: the board copies them into the
-   scanout and flushes with its next update (1.7; a flush per frame cost the host as much as
+   The same rectangles go to VGPUDisplayShare.dirty (1.35: before the pointer's repair; the board
+   takes them once the present has ended): the board copies them into the scanout and flushes with
+   its next update (1.7; a flush per frame cost the host as much as
    the frame), without a full-screen upload.
 
    Synchronous up to the host's answer for the frame: the locks are held until the host has
@@ -57,6 +58,20 @@ static struct Res *blobHolding(const uint8 *p, uint32 len);
 static uint64 gpuPresent(struct Res *blob, struct Res *fr, const uint8 *rows, uint32 bpr,
                          const struct VGPUBox *box, uint32 w, uint32 h, uint32 lpf, int barrier);
 
+/* The rectangles a direct present changed (bitmap coordinates; the visible origin at sx0,sy0), for the
+   board's next update in scanout coordinates: its backing starts at the visible origin (1.7; was a
+   transfer and a flush per present). Mutex held. */
+static void directDirty(const struct Res *sc, const struct DRect *rect, int nr, int32 sx0, int32 sy0) {
+    for (int i = 0; i < nr; i++) {
+        int32 x0 = rect[i].x0 - sx0, y0 = rect[i].y0 - sy0, x1 = rect[i].x1 - sx0, y1 = rect[i].y1 - sy0;
+        x0 = x0 > 0 ? x0 : 0;
+        y0 = y0 > 0 ? y0 : 0;
+        x1 = x1 < (int32)sc->p.width - 1 ? x1 : (int32)sc->p.width - 1;
+        y1 = y1 < (int32)sc->p.height - 1 ? y1 : (int32)sc->p.height - 1;
+        shareDirty(x0, y0, x1, y1);
+    }
+}
+
 static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const struct VGPUBox *box,
                          struct RastPort *rp, int32 dx, int32 dy) {
     struct Layer *l = rp ? rp->Layer : NULL;
@@ -95,6 +110,7 @@ static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const
                                          TAG_DONE);
     uint64 tLock = usNow();
     int rc = DIRECT_NO, nr = 0, havePtr = 0;
+    int early = 0;       /* 1.35: this frame's rectangles went to the driver before presentingDone */
     uint64 gpuFence = 0; /* 1.24: the host GPU writes the pieces; waited for before the unlock */
     struct DRect rect[DIRECT_MAX], pb = {0, 0, -1, -1};
     int32 ox = 0, oy = 0, sx0 = 0, sy0 = 0;
@@ -221,6 +237,14 @@ static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const
         rc = commandBatch(q, n);
     }
 out:;
+    if (!gpuFence && rc == VGPU_OK && (nr || havePtr) && base->scanRes == sc && !(base->directMode & 1)) {
+        /* 1.35: handed over while the present still counts as going on: the driver takes them when it
+           has ended. After presentingDone, which wakes a driver whose update waits for it, the driver
+           found only what the frame before had left, and this frame's rectangles made it send the same
+           picture again. (Not with GpuDirect: its pixels are not there yet.) */
+        directDirty(sc, rect, nr, sx0, sy0);
+        early = 1;
+    }
     IExec->MutexRelease(base->mutex);
     if (gpuFence && waitFence(gpuFence, 2000) != VGPU_OK) {
         rc = VGPU_ERR_TIMEOUT;
@@ -246,17 +270,8 @@ out:;
     ILayers->UnlockLayer(l);
     uint64 tBlit = usNow();
     IExec->MutexObtain(base->mutex);
-    if (rc == VGPU_OK && (nr || havePtr) && base->scanRes == sc && !(base->directMode & 1)) {
-        /* the same rectangles (scanout coordinates: its backing starts at the visible origin)
-           for the board's next update (1.7; was a transfer and a flush per present) */
-        for (int i = 0; i < nr; i++) {
-            int32 x0 = rect[i].x0 - sx0, y0 = rect[i].y0 - sy0, x1 = rect[i].x1 - sx0, y1 = rect[i].y1 - sy0;
-            x0 = x0 > 0 ? x0 : 0;
-            y0 = y0 > 0 ? y0 : 0;
-            x1 = x1 < (int32)sc->p.width - 1 ? x1 : (int32)sc->p.width - 1;
-            y1 = y1 < (int32)sc->p.height - 1 ? y1 : (int32)sc->p.height - 1;
-            shareDirty(x0, y0, x1, y1);
-        }
+    if (!early && rc == VGPU_OK && (nr || havePtr) && base->scanRes == sc && !(base->directMode & 1)) {
+        directDirty(sc, rect, nr, sx0, sy0);
     }
     if (rc == VGPU_OK) {
         base->directPresents++;

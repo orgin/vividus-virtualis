@@ -111,6 +111,9 @@ static void SetPanning(struct BoardInfo *bi, APTR mem, UWORD width, WORD xOff, W
     bi->XOffset = xOff;
     bi->YOffset = yOff;
     lockState();
+    if (mem != v->panMem || bi->VisibleBitMap != v->panBitMap) {
+        v->composePlain = 0; /* 1.41: not known until the compose scan has looked */
+    }
     v->panMem = mem;
     v->panWidth = width;
     v->panX = xOff;

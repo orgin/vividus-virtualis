@@ -14,7 +14,11 @@ Kicklayout line exactly.
 Adding vividus.chip or vividus.library also removes the same parts under their names before
 2026-11-26 (virtualgpu.chip, virtiogpu.library), files and Kicklayout lines: two boards on one
 device would not work. -NAME removes module NAME the same way.
+
+OUT.zip may be IN.zip: the new zip is written beside it (OUT.zip.new) and takes its name once it is
+complete.
 """
+import os
 import sys
 import zipfile
 
@@ -23,6 +27,10 @@ OLD_NAMES = {"vividus.chip": "virtualgpu.chip", "vividus.library": "virtiogpu.li
 
 def main():
     src, dst, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
+    dst = os.path.realpath(dst)  # (a link stays one)
+    if os.path.exists(dst) and not os.access(dst, os.W_OK):
+        sys.exit(f"{dst} is write-protected")
+    new = dst + ".new"
     add, remove = {}, set()
     for p in pairs:
         if p.startswith("-"):
@@ -52,7 +60,7 @@ def main():
                     continue
                 at = next((a + j + 1 for j, l in enumerate(sec) if l.strip() == "MODULE Kickstart/pcigraphics.card"), b)
                 layout.insert(at, line)
-        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zo:
+        with zipfile.ZipFile(new, "w", zipfile.ZIP_DEFLATED) as zo:
             done = set()
             for info in zi.infolist():
                 if info.filename in remove:
@@ -67,6 +75,7 @@ def main():
             for member, data in add.items():
                 if member not in done:
                     zo.writestr(member, data, zipfile.ZIP_DEFLATED)
+    os.replace(new, dst)  # (after the source is closed: Windows does not replace an open file)
     print(dst, "with", ", ".join(add) + (" (removed: " + ", ".join(gone) + ")" if gone else ""))
 
 

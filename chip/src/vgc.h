@@ -31,11 +31,11 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 40
-#define VGC_DATE "31.12.2026"
+#define VGC_REVISION 41
+#define VGC_DATE "01.01.2027"
 #define VGC_STR_(x) #x
 #define VGC_STR(x) VGC_STR_(x)
-/* "1.40 (31.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
+/* "1.41 (01.01.2027)": both $VER strings, lib.c's and the board resident's (board.c) */
 #define VGC_VERSTRING VGC_STR(VGC_VERSION) "." VGC_STR(VGC_REVISION) " (" VGC_DATE ")"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -72,6 +72,7 @@ struct Alloc {
     uint32 off, size; /* sorted by off; size 0 = unused slot at the end */
 };
 
+#define VGC_DONESIGS 8 /* 1.41: signals for "the update was shown", used in turn after a timeout */
 #define VGC_BOXES 4 /* 1.39: rectangles one screen update sends at most (flush.c, addBox) */
 
 struct VGC {
@@ -108,6 +109,7 @@ struct VGC {
     int shareClutCpu;            /* 1.34, library 1.26: share->clutCpu exists (ENV:Vividus/GpuClut) */
     int sharePresSerial;         /* 1.36, library 1.28: share->presentingSerial exists */
     int shareUpdating;           /* 1.40, library 1.34: share->updating exists */
+    int shareEarly;              /* 1.41, library 1.35: a present straight into the screen hands its rectangles over before it ends */
     uint32 presSerialSeen, presStuckTold; /* 1.36: the serial while presenting stays set, and since when */
     uint64 presSerialSince;
     uint32 boardWhy, gpuWhy, compWhy; /* 1.12: why board memory is in RAM, GPU 2D / compositing off (VGPU_WHY_*) */
@@ -193,12 +195,15 @@ struct VGC {
     int asyncFlush;             /* library 1.13: FlushResourceAsync, one update in flight */
     uint32 flushBusy;           /* updates put off because the previous one was in flight */
     uint32 flushDoneSig;        /* flush task: the library signals an async update shown */
+    uint32 flushSigs[VGC_DONESIGS]; /* 1.41: used in turn as flushDoneSig after an update not answered in time */
+    uint32 flushSigAt;
     int flushInFlight;          /* an async update not yet shown */
     uint64 flushSentUs;         /* when it was sent */
     WORD pending[VGC_BOXES][4]; /* flush task: 1.39: rectangles to show with the next update (addBox) */
     int nPending;               /* how many of them are set */
     uint32 boxesSent;           /* 1.39: rectangles sent by updates (flushes: the updates) */
-    uint64 holdUntil;           /* flush task: no update before this (us): the host's time for the last one, again */
+    uint64 holdUntil;           /* flush task: no update before this (us): the flush task's own time for the last one, again */
+    uint64 paceFree;            /* flush task: 1.41: the host's time for the updates so far, twice, ends here (paceOpen) */
     /* 1.15: ticks made by another wake because timer.device answered late; for VGC_FLUSHSTATS the
        gaps between screen updates */
     uint32 earlyTicks;
@@ -212,6 +217,9 @@ struct VGC {
     int sharePresenters;        /* library 1.20: share->presenters lists every presenting task */
     WORD composeDirty[4];       /* what the compositor wrote since the flush task last looked (scanout coordinates) */
     WORD composeAgain[4];       /* flush task: the last compositor area, shown once more */
+    WORD composeNext[4];        /* 1.41: what was composed since that was taken (looks less than a tick apart) */
+    uint64 composeAgainUs, fullSentUs, mouseSentUs, ptrSentUs, mouseSinceUs; /* 1.41: since when the second showing is due (secondDue) */
+    int mouseTwice;             /* 1.41: the pointer's last change was shown once */
     WORD drawDirty[4];          /* what the 2D functions changed on the visible screen (blitter regime) */
     struct Task *volatile composeTask; /* compose.task (its WaitBlitter calls do not count while hooks are wrapped) */
     /* 1.31: 8-bit screens converted on the host GPU (clut.c) */
@@ -234,6 +242,8 @@ struct VGC {
     int palettePending;         /* flush task: a palette change still to show (GPU conversion) */
     volatile uint32 composeWrapped;    /* the shown screen's compose hook is wrapped */
     APTR composePan;            /* flush task: panMem when it last asked for a compose scan */
+    volatile uint32 composePlain;      /* 1.41: the compose scan has seen that the shown screen is not composited
+                                          (compose.task does not draw into it); 0: it is, or not known yet */
 };
 
 extern struct VGC *g_vgc;
@@ -334,6 +344,7 @@ struct TagItem;
 ULONG vgc_Composite(ULONG op, ULONG srcBm, ULONG dstBm, ULONG srec, ULONG drec, ULONG smrec, ULONG dmrec,
                     const struct TagItem *tags);
 void vgc_ComposeReset(void);
-void vgc_TakeComposed(struct VGC *v, WORD out[2][4]);
+void vgc_Unite(WORD *a, const WORD *b); /* flush.c: a grows to hold b (empty: [2] < [0]) */
+void vgc_TakeComposed(struct VGC *v, WORD out[2][4], int due);
 
 #endif
