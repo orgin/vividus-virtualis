@@ -39,9 +39,18 @@ been tried there.
   QEMU notices it only when it polls, about every 10 ms, and vividus.library nudges it sooner.
 - A QEMU display with OpenGL: `-display sdl,gl=on`, or `-display egl-headless` and a VNC
   viewer (`-vnc 127.0.0.1:10`).
-- Linux hosts are the best tested. Windows works with a QEMU build that has a working
-  `virtio-gpu-gl-pci`; many Windows builds have none. macOS is little tested, and vividus.chip has
-  not been tried there. `Vividus.guide` in the release has more on each.
+
+No special QEMU build is needed: any one with these features will do. Celeritas (below) is one such
+build, with some additions; it is not required.
+
+- **Linux** hosts are the best tested.
+- **Windows** works with a QEMU build that has a working `virtio-gpu-gl-pci`; many Windows builds have
+  none. MSYS2's package `mingw-w64-ucrt-x86_64-qemu` (QEMU 11.2.0) has it. AmigaOS and an OpenGL test
+  ran with it under Wine; it has not been tried on a Windows PC yet. Install
+  `mingw-w64-ucrt-x86_64-ncurses` with it: QEMU needs it, and the package does not bring it along.
+- **macOS** is little tested, and vividus.chip has not been tried there.
+
+`Vividus.guide` in the release has more on each.
 
 ## Building
 
