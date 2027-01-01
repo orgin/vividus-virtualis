@@ -93,6 +93,9 @@ The Shell tools in C/:
   - A QEMU display with OpenGL: -display sdl,gl=on, or -display
     egl-headless and a VNC viewer.
 
+No special QEMU build is needed: any one with these features will do.
+Celeritas is one such build, with some additions; it is not required.
+
 @{b}Per host system@{ub}
 
   Linux     Everything works, including the shared-memory option.
@@ -101,9 +104,12 @@ The Shell tools in C/:
             memory.
 
   Windows   Works with a QEMU build that has a working virtio-gpu-gl
-            (many Windows builds have none). The shared-memory option
-            works with some builds; if it does not with yours, leave it
-            out.
+            (many Windows builds have none). MSYS2's package
+            mingw-w64-ucrt-x86_64-qemu (QEMU 11.2.0) has it; install
+            mingw-w64-ucrt-x86_64-ncurses too, which QEMU needs and the
+            package does not bring along. It was tried under Wine, not
+            on a Windows PC yet. The shared-memory option works with
+            some builds; if it does not with yours, leave it out.
 
   macOS     Little tested. The usual QEMU builds have no virgl. Builds
             with virgl offer Apple's OpenGL 4.1 or ANGLE (OpenGL ES):
