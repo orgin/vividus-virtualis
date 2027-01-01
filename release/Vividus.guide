@@ -1,11 +1,11 @@
 @database Vividus.guide
-@$VER: Vividus.guide 1.3 (01.01.2027)
+@$VER: Vividus.guide 1.3.1 (01.01.2027)
 @author "the Vividus virtualis authors"
 @(c) "MIT licence"
 
 @node Main "Vividus"
 
-                              @{b}Vividus 1.3@{ub}
+                             @{b}Vividus 1.3.1@{ub}
 
    Drivers for AmigaOS 4 running in QEMU, on QEMU's virtio-gpu with
    virgl: the virtual graphics card whose drawing is done by the host
@@ -138,9 +138,11 @@ Then, on the host (unpack Vividus.lha there too):
 
 Updating from an earlier Vividus: do both parts again, Install here and
 @{" the Kickstart " link Kickstart} on the host. mkkick.py takes your present Kickstart
-zip, too: it replaces the two drivers in it. Then start QEMU with the
-new zip (a reboot inside AmigaOS keeps the old one) and check the
-versions with vividusprobe.
+zip, too: it replaces the two drivers in it. Give it a second name for
+the result, and the present zip stays as it is; give it the same name
+twice, and the zip is updated in place. Then start QEMU with the new zip
+(a reboot inside AmigaOS keeps the old one) and check the versions with
+vividusprobe.
 
 The Kickstart's vividus.library is in memory from the boot on, so the
 copy in LIBS: matters only on a system without vividus.chip, for example
@@ -165,6 +167,7 @@ the archive's Kickstart and Host drawers there. Then, with Python 3:
 mkkick.py stores the files as Kickstart/<name> in the new zip and adds a
 "MODULE Kickstart/<name>" line for each, after the line of
 pcigraphics.card in its Kicklayout. Your Kickstart.zip stays as it is.
+Keep it: it is the way back.
 
 By hand: put the two files into the Kickstart folder of a copy of your
 Kickstart.zip, and add these lines after the pcigraphics.card line of
@@ -501,6 +504,11 @@ OpenGL (Mesa's virgl driver): github.com/orgin/vividus-mesa
 @node History "History"
 
 @{b}History@{ub}
+
+1.3.1 (01.01.2027)
+  mkkick.py: with the same name for the old and the new Kickstart zip it
+  destroyed the zip. Now it updates it. The drivers are unchanged:
+  vividus.library 1.34, vividus.chip 1.40.
 
 1.3 (01.01.2027)
   vividus.library 1.34, vividus.chip 1.40: full-screen OpenGL programs
