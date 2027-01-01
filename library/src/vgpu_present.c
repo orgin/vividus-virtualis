@@ -278,6 +278,47 @@ static void shareDirty(int32 x0, int32 y0, int32 x1, int32 y1) {
     IExec->Permit();
 }
 
+/* 1.34: called after presentingBegin (the driver begins no update from then on) and before anything
+   takes the soft pointer off the screen, which both locking its bitmap and drawing into it do: waits
+   until the driver's update that is being made or on its way has been shown. The host reads the screen
+   for that update, and showed pictures without the pointer. At most SCAN_WAIT_MS for each half: a
+   stalled host does not stop the program. Mutex NOT held. */
+#define SCAN_WAIT_MS 100
+static int updateMade(void *a) { return base->share.updating == 0; }
+static int scanShown(void *a) { return base->scanFlight <= 0; }
+static void waitScanShown(void) {
+    /* in this order: the driver's update is counted in scanFlight before updating is cleared */
+    if (updateMade(NULL) && scanShown(NULL)) {
+        return;
+    }
+    int ok = waitUntil(updateMade, NULL, 0, SCAN_WAIT_MS); /* (nearly always over: the driver's task runs first) */
+    BYTE sig = IExec->AllocSignal(-1);
+    int slot = -1;
+    if (sig >= 0) {
+        IExec->Disable();
+        for (int i = 0; i < MAX_WAITERS && slot < 0; i++) {
+            if (base->waitTask[i] == NULL) {
+                slot = i;
+                base->waitMask[i] = 1UL << sig;
+                base->waitTask[i] = IExec->FindTask(NULL);
+            }
+        }
+        IExec->Enable();
+    }
+    ok &= waitUntil(scanShown, NULL, slot >= 0 ? 1UL << sig : 0, SCAN_WAIT_MS);
+    if (slot >= 0) {
+        IExec->Disable();
+        base->waitTask[slot] = NULL;
+        IExec->Enable();
+    }
+    if (sig >= 0) {
+        IExec->FreeSignal(sig);
+    }
+    if (!ok && base->scanLate++ < 3) {
+        LOG(1, "present: the display update before it was not shown within %ld ms\n", (int32)SCAN_WAIT_MS);
+    }
+}
+
 /* 1.6: on vividus.chip's screen (the one on scanout 0), a rectangle of the screen bitmap
    (bitmap coordinates, inclusive) that the caller just changed. The caller has set
    share.presenting, so the board does not upload the whole screen for it; 1.7: the
@@ -326,6 +367,10 @@ static void presentShow(struct VGPUSession *s, struct RastPort *rp, int32 dx, in
     int ours = base->scanRes != NULL;
     if (ours) {
         presentingBegin(me, 1); /* this blit's WaitBlitter calls are ours (not drawing to upload) */
+        struct Layer *l = rp->Layer;
+        if (l == NULL || !((l->Flags & LAYEROFFSCREEN) || (l->LayerInfo && (l->LayerInfo->Flags & LIF_OFFSCREEN)))) {
+            waitScanShown(); /* (a composited window's pixels go into its own bitmap, not into the screen) */
+        }
     }
     if (s->presentRam) {
         if (base->cacheOps) {

@@ -163,6 +163,11 @@ struct VGPUDisplayShare {
        the presenting task died inside its present (a crash: the Grim Reaper suspends it); the
        driver then stops putting its screen updates off for it (vividus.chip 1.36). */
     volatile uint32 presentingSerial;
+    /* 1.34: written by the driver (only with library 1.34 or newer): 1 while it makes a screen
+       update, from before its look at presenting until the update's flush is queued. A present
+       straight into the screen takes the soft pointer off it, so it waits until the host has
+       shown such an update (vividus.chip 1.40). */
+    volatile uint32 updating;
 };
 
 /* 1.16: GetFeatures(): what the library uses on this system and why not where something is

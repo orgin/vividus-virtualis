@@ -527,9 +527,17 @@ static int32 APICALL m_FlushResourceAsync(struct VividusIFace *Self, struct VGPU
             r->async = 1;
             r->waiter = notify; /* signalled by processUsed when the answer comes */
             r->sigmask = notify ? sigmask : 0;
+            IExec->Disable();
+            r->scan = res == base->scanRes; /* 1.34: before it is queued, the answer may come at once */
+            base->scanFlight += r->scan;
+            IExec->Enable();
             if (queueReq(r)) {
                 rc = VGPU_OK;
             } else {
+                IExec->Disable();
+                base->scanFlight -= r->scan;
+                r->scan = 0;
+                IExec->Enable();
                 discardReq(r);
             }
         }

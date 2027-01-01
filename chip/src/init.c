@@ -231,6 +231,8 @@ static BOOL openLibrary(struct VGC *v) {
     v->shareClutCpu = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 26);
     /* 1.36: the share's presentingSerial (a present that never ends no longer stops the screen) */
     v->sharePresSerial = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 28);
+    /* 1.40: the share's updating (a present straight into the screen waits for our update) */
+    v->shareUpdating = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 34);
     /* 1.13: updates without waiting for the host's answer (ENV is not readable this early) */
     v->asyncFlush = lib->lib_Version > 1 || lib->lib_Revision >= 13;
 #ifdef VGC_SYNCFLUSH
@@ -503,12 +505,14 @@ BOOL vgc_InitBoard(struct BoardInfo *bi) {
     /* board memory: with library 1.10 and QEMU's blob=true,hostmem=N, one mapped host buffer
        (the host GPU reaches it without transfers); else one locked,
        contiguous block of RAM. Either way every bitmap in it is one DMA range. */
-    if (!sharedMemory(v))
-    for (v->memSize = BOARD_MEM_SIZE; v->memSize >= 16 * 1024 * 1024 && v->mem == NULL; v->memSize /= 2) {
-        v->mem = IExec->AllocVecTags(v->memSize, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
-                                     AVT_Alignment, 4096, AVT_ClearWithValue, 0, TAG_DONE);
-        if (v->mem) {
-            break;
+    if (!sharedMemory(v)) {
+        v->memSize = IExec->AvailMem(MEMF_TOTAL) >= BOARD_RAM_MIN ? BOARD_MEM_SIZE : BOARD_MEM_SMALL;
+        for (; v->memSize >= 16 * 1024 * 1024 && v->mem == NULL; v->memSize /= 2) {
+            v->mem = IExec->AllocVecTags(v->memSize, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
+                                         AVT_Alignment, 4096, AVT_ClearWithValue, 0, TAG_DONE);
+            if (v->mem) {
+                break;
+            }
         }
     }
     if (v->mem == NULL) {

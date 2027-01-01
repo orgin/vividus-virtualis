@@ -31,11 +31,11 @@
 #define VGC_NAME "vividus.chip"
 #define VGC_BOARDNAME "Vividus"
 #define VGC_VERSION 1
-#define VGC_REVISION 39
-#define VGC_DATE "13.12.2026"
+#define VGC_REVISION 40
+#define VGC_DATE "31.12.2026"
 #define VGC_STR_(x) #x
 #define VGC_STR(x) VGC_STR_(x)
-/* "1.39 (13.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
+/* "1.40 (31.12.2026)": both $VER strings, lib.c's and the board resident's (board.c) */
 #define VGC_VERSTRING VGC_STR(VGC_VERSION) "." VGC_STR(VGC_REVISION) " (" VGC_DATE ")"
 
 /* virgl formats and binds (virgl_hw.h) */
@@ -51,7 +51,14 @@
 #define VIRGL_RESOURCE_FLAG_MAP_COHERENT (1 << 2)
 #define PIPE_TEXTURE_2D 2
 
-#define BOARD_MEM_SIZE (64 * 1024 * 1024)
+/* board memory in RAM (no shared host memory): 1.40: 128 MB, 64 up to 1.39 and where the machine has little
+   RAM. A composited Workbench keeps three bitmaps of the screen's size in it (the screen, the compositor's
+   back buffer, the backdrop), and a full-screen program's screen is the fourth: at 2560x1440 in 32 bits
+   14 MB each, which with the windows' bitmaps did not fit into 64 (AmigaOS then puts the program's screen
+   into other memory, which this board can't show: a blank display). */
+#define BOARD_MEM_SIZE (128 * 1024 * 1024)
+#define BOARD_MEM_SMALL (64 * 1024 * 1024)
+#define BOARD_RAM_MIN (700 * 1024 * 1024)
 #define BOARD_SHARED_MAX (256 * 1024 * 1024) /* board memory in the host-visible region: at most */
 /* OS4 holds about 120 AllocCardMem blocks during Workbench start. 1.23: 4096 (was 512): a Windows
    tester's 16-bit 1920x1200 Workbench used all 512 after a switch from 32 bits (then new bitmaps
@@ -100,6 +107,7 @@ struct VGC {
     int shareClut;               /* 1.31, library 1.25: share->clutGpu exists */
     int shareClutCpu;            /* 1.34, library 1.26: share->clutCpu exists (ENV:Vividus/GpuClut) */
     int sharePresSerial;         /* 1.36, library 1.28: share->presentingSerial exists */
+    int shareUpdating;           /* 1.40, library 1.34: share->updating exists */
     uint32 presSerialSeen, presStuckTold; /* 1.36: the serial while presenting stays set, and since when */
     uint64 presSerialSince;
     uint32 boardWhy, gpuWhy, compWhy; /* 1.12: why board memory is in RAM, GPU 2D / compositing off (VGPU_WHY_*) */

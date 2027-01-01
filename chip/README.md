@@ -16,7 +16,9 @@ describes how to build and install it.
   sends the host what changed, at most once per refresh, as rectangles.
 - **Board memory:**
   - with `-device virtio-gpu-gl-pci,blob=true,hostmem=...`, in memory shared with the host;
-  - otherwise in AmigaOS's RAM.
+  - otherwise in AmigaOS's RAM: 128 MB, or 64 MB when the machine has less than about 700 MB. A
+    composited Workbench keeps three bitmaps of the screen's size in it and a full-screen program
+    one more. A program's screen that no longer fits is not shown (the display goes blank).
 - **2D drawing (fills, copies, lines, templates):**
   - on the AmigaOS CPU by default;
   - large operations on the host's graphics card when board memory is shared;

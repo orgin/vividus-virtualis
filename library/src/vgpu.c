@@ -276,6 +276,7 @@ struct Req {
     uint32 sigmask;
     volatile uint32 done;
     uint32 async; /* reaped by anyone; nobody waits for it */
+    uint32 scan;  /* 1.34: an update of scanout 0 (counted in scanFlight until the host has answered) */
     /* pooled requests: buffers of fixed size, allocated once, physical addresses known */
     struct Req *poolNext;
     uint8 *poolBuf, *poolResp;
@@ -489,6 +490,11 @@ struct VGPUBase {
     struct { uint32 off, size; } maps[64]; /* mapped ranges, sorted by offset */
     uint32 offPresents;
     uint32 directPresents, directFallbacks;
+    /* 1.34: the driver's updates of scanout 0 (FlushResourceAsync) the host has not answered yet;
+       changed with interrupts off. Presents into the screen wait for them (waitScanShown); scanLate: how
+       many gave up waiting */
+    volatile int32 scanFlight;
+    uint32 scanLate;
     /* 1.16: for GetFeatures */
     uint32 pollWhy;            /* why pollMode: VGPU_WHY_SETTING or _NOINTSERVER */
     uint32 offeredLo, offeredHi; /* the device's feature bits */

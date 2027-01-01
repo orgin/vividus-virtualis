@@ -30,6 +30,10 @@ static void processUsed(void) {
             if (r->fence > base->doneFence) {
                 base->doneFence = r->fence; /* QEMU retires fences in order */
             }
+            if (r->scan) {
+                r->scan = 0;
+                base->scanFlight--;
+            }
             r->done = 1;
             if (r->waiter) {
                 IExec->Signal(r->waiter, r->sigmask);

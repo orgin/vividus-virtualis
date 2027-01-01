@@ -6,12 +6,13 @@
 
    With the window's layer and the screen bitmap locked, the host writes the frame into each
    visible ClipRect of the window (TRANSFER_FROM_HOST_3D with the screen rows as the
-   resource's backing for the moment): no CPU copy. The soft pointer is the exception: the
-   bitmap lock does not take it off the screen, so a write under it would erase it while
-   graphics.library thinks it is still drawn. So after the write, the pointer's square (the
-   display driver's bi->MouseRect, via VGPUDisplayShare) is copied out of the screen and put
-   back with WritePixelArray, which takes the pointer off (restoring the old pixels), writes
-   the new ones and draws the pointer again on top. No extra host command.
+   resource's backing for the moment): no CPU copy. The soft pointer is the exception:
+   graphics.library draws it into the screen and keeps the pixels under it, which the host's write
+   does not know. So after the write, the pointer's square (the display driver's bi->MouseRect,
+   via VGPUDisplayShare) is copied out of the screen and put back with WritePixelArray, which
+   leaves the pointer drawn on top of the new pixels. No extra host command. From the bitmap lock,
+   which takes the pointer off the screen (up to 1.33 this said it did not), to there the host must
+   not read the screen: waitScanShown.
 
    Then the same rectangles go to VGPUDisplayShare.dirty: the board copies them into the
    scanout and flushes with its next update (1.7; a flush per frame cost the host as much as
@@ -89,6 +90,7 @@ static int presentDirect(struct VGPUSession *s, uint32 ctx, uint32 handle, const
     uint32 bpr = 0, lpf = 0;
     struct Task *me = IExec->FindTask(NULL);
     presentingBegin(me, 0); /* the lock's WaitBlitter is ours (see VGPUDisplayShare) */
+    waitScanShown();        /* 1.34: the lock takes the soft pointer off the screen */
     APTR bml = IGraphics->LockBitMapTags(bm, LBM_BaseAddress, &addr, LBM_BytesPerRow, &bpr, LBM_PixelFormat, &lpf,
                                          TAG_DONE);
     uint64 tLock = usNow();
@@ -235,8 +237,8 @@ out:;
         IGraphics->UnlockBitMap(bml);
     }
     if (rc == VGPU_OK && havePtr) {
-        /* graphics.library takes the pointer off (its saved pixels are the old frame's), writes
-           the new pixels and draws the pointer again over them */
+        /* the same pixels again, through graphics.library: it knows them now as what is under the
+           pointer, and leaves the pointer drawn over them */
         IGraphics->WritePixelArray(s->ptrBuf, 0, 0, (pb.x1 - pb.x0 + 1) * bpp, lpf, rp, pb.x0 - l->bounds.MinX,
                                    pb.y0 - l->bounds.MinY, pb.x1 - pb.x0 + 1, pb.y1 - pb.y0 + 1);
     }

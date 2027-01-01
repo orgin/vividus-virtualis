@@ -173,6 +173,15 @@ works in user mode; an address it can't find keeps the mapping.
 window bitmap's rows) ends its `StartDMA` with `EndDMA` also when the block lies in more than one
 piece; 1.32 left such a block under DMA.
 
+**The mouse pointer on full-screen programs (1.34):** a present straight into the screen takes the
+soft pointer off it until its end (locking the screen's bitmap does that). The display driver's
+updates are asynchronous: the host reads the screen when it gets to them, so on slower machines it
+could read it just then, and showed pictures without the pointer. Such a present now waits, before
+the lock, until an update that is being made (`VGPUDisplayShare.updating`, written by vividus.chip
+1.40) or on its way (`FlushResourceAsync`) has been shown: at most 100 ms for each, so a stalled
+host does not stop the program. Windows on a composited Workbench are not affected. Either half
+works with an older other half.
+
 **Checks on the host's work (1.29):** the GPU present is checked on the first frame for each board
 blob and session (a small texture of known bytes presented and compared; wrong: GPU presents off
 for the boot, `VGPU_WHY_TESTWRONG` in `GetFeatures`; not finished in 2 s: checked again at the next

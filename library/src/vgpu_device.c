@@ -36,6 +36,7 @@ static int setUpQueue(void) {
     base->freeHead = 0;
     base->numFree = QSIZE;
     base->availIdx = base->lastUsed = 0;
+    base->scanFlight = 0; /* (their answers never come) */
     base->notifyPending = 0;
     put16(base->avail, base->pollMode ? 1 : 0); /* VIRTQ_AVAIL_F_NO_INTERRUPT in poll mode */
     wr16le(cc + CC_QSIZE, QSIZE);

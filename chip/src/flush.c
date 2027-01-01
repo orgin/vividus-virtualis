@@ -925,6 +925,9 @@ static void flushTask(void) {
     v->flushRunning = 1;
     IExec->DebugPrintF("[vividus.chip] flush task running\n");
     for (;;) {
+        if (v->shareUpdating) {
+            v->share->updating = 0; /* (its flush is queued, or there was nothing to send) */
+        }
         if (!timerOpen && tr && IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)tr, 0) == 0) {
             timerOpen = 1;
             findTimer(v);
@@ -1156,6 +1159,12 @@ static void flushTask(void) {
         }
         composeBusy = 0;
         composeWait = 0;
+        if (v->shareUpdating) {
+            /* 1.40: before the look at presenting: a present that begins from here on waits until
+               this update has been shown (it takes the soft pointer off the screen, which the host
+               has still to read). Cleared at the top of the loop, whichever way this pass ends. */
+            v->share->updating = 1;
+        }
         if (v->share && v->share->presenting && !presenterStuck(v)) {
             /* a direct present is between its write and the pointer's repair: the screen is
                not whole now. The library wakes us when it is (library 1.7), else next tick. */

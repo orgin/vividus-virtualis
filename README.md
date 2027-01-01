@@ -25,7 +25,8 @@ graphics card whose drawing is done by the host computer's graphics card.
     side: the virgl winsys for AmigaOS, and fixes for Mesa's virgl driver on big-endian CPUs.
   - `library/README.md` documents the interface.
 
-Status: work in progress. The newest release is tested on QEMU 11.2, with its AmigaOne machine
+The `main` branch holds the newest release and takes only fixes and documentation; work for the next
+version goes to `develop`. The newest release is tested on QEMU 11.2, with its AmigaOne machine
 (`-machine amigaone`). AmigaOS 4.1 also runs on QEMU's Pegasos II and Sam460ex; Vividus has not
 been tried there.
 
