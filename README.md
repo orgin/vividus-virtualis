@@ -32,7 +32,7 @@ been tried there.
 
 ## What you need
 
-- AmigaOS 4.1 Final Edition in QEMU.
+- AmigaOS 4.1 Final Edition, with the latest updates from Hyperion installed, in QEMU.
 - A QEMU built with virgl (virglrenderer) and OpenGL. `qemu-system-ppc -device help` must list
   `virtio-gpu-gl-pci`. QEMU 11 with virglrenderer 1.1.2 or newer is recommended: with an EGL
   display (egl-headless, or SDL on EGL) it reports the host's finished work at once. Otherwise

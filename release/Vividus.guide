@@ -77,9 +77,10 @@ The Shell tools in C/:
 
 @{b}What you need@{ub}
 
-  - AmigaOS 4.1 Final Edition in QEMU. Vividus is tested with QEMU's
-    AmigaOne machine (-machine amigaone). AmigaOS 4.1 also runs on
-    QEMU's Pegasos II and Sam460ex; Vividus has not been tried there.
+  - AmigaOS 4.1 Final Edition, with the latest updates from Hyperion
+    installed, in QEMU. Vividus is tested with QEMU's AmigaOne machine
+    (-machine amigaone). AmigaOS 4.1 also runs on QEMU's Pegasos II and
+    Sam460ex; Vividus has not been tried there.
 
   - A QEMU built with virgl (virglrenderer) and OpenGL. On the host:
 
