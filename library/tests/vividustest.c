@@ -16,6 +16,10 @@
  *                              default 320 x 240), in microseconds
  *   vividustest presentasync [frames]  as present, with PresentToRastPortAsync (1.3); the last
  *                              picture is checked in the window after PresentFinish
+ *   vividustest clutcheck         a known picture presented to 8-bit screens: to an own one with a known
+ *                              palette (every pen compared, also after a palette change and under
+ *                              another window), and to the Workbench when it has 8 bits (the colours
+ *                              compared, and its pens free again at the session's end) (1.36)
  *   vividustest asyncclose [n]    n rounds: a window, one asynchronous present, the window closed
  *                              at once (the picture may still be in flight), then PresentFinish
  *
@@ -43,7 +47,7 @@
 #include <math.h>
 #include <private/virgl_stream.h> /* the virgl command stream, shared with the library and the chip */
 
-static const char verstag[] __attribute__((used)) = "\0$VER: vividustest 1.0 (14.12.2026)\0";
+static const char verstag[] __attribute__((used)) = "\0$VER: vividustest 1.1 (02.01.2027)\0";
 
 struct Library *VividusBase;
 struct VividusIFace *IVividus;
@@ -825,8 +829,8 @@ static uint32 pat32(uint32 x, uint32 y) {
 static uint16 pat16(uint32 x, uint32 y) { return (uint16)(x * 37 + y * 101 + (x ^ y) * 7); }
 
 /* a screen of the Workbench's monitor and size with that depth (32: 24 or 32 planes); NULL
-   (said) when there is none */
-static struct Screen *openDepthScreen(struct Screen *wb, int depth, BOOL compositing, const char *title) {
+   (said) when there is none. pub: a public one with free pens */
+static struct Screen *openDepthScreen(struct Screen *wb, int depth, BOOL compositing, const char *title, BOOL pub) {
     uint32 wbId = IGraphics->GetVPModeID(&wb->ViewPort), id = INVALID_ID, m = INVALID_ID;
     while ((m = IGraphics->NextDisplayInfo(m)) != INVALID_ID && id == INVALID_ID) {
         struct DimensionInfo dims;
@@ -841,7 +845,9 @@ static struct Screen *openDepthScreen(struct Screen *wb, int depth, BOOL composi
     struct Screen *scr =
         id == INVALID_ID ? NULL
                          : IIntuition->OpenScreenTags(NULL, SA_DisplayID, id, SA_Depth, depth, SA_Compositing, compositing,
-                                                      SA_Title, title, SA_ShowTitle, TRUE, SA_Type, CUSTOMSCREEN, TAG_DONE);
+                                                      SA_Title, title, SA_ShowTitle, TRUE, SA_Type, pub ? PUBLICSCREEN : CUSTOMSCREEN,
+                                                      pub ? SA_PubName : TAG_IGNORE, "VIVIDUSTEST", pub ? SA_SharePens : TAG_IGNORE,
+                                                      TRUE, TAG_DONE);
     if (scr == NULL) {
         printf("FAIL: no %d-bit screen (mode 0x%08lx)\n", depth, (unsigned long)id);
         return NULL;
@@ -859,7 +865,7 @@ static int tDirectCheck(int depth) {
     }
     struct Screen *wb = IIntuition->LockPubScreen(NULL), *own = NULL, *scr = wb;
     if (depth == 16 || depth == 32) {
-        own = openDepthScreen(wb, depth, FALSE, "vividustest directcheck");
+        own = openDepthScreen(wb, depth, FALSE, "vividustest directcheck", FALSE);
         if (own == NULL) {
             IIntuition->UnlockPubScreen(NULL, wb);
             return 0;
@@ -1024,6 +1030,335 @@ static int tDirectCheck(int depth) {
     return ok;
 }
 
+/* ---- clutcheck (1.36): the host turns a frame into the pens of an 8-bit screen: a 6 x 6 x 6 cube,
+   ordered dither. The expected level of a channel, as the library's shader has it:
+   floor(v / 255 * 5 + (b + 0.25) / 64), b from the 8 x 8 pattern (here times 65280). */
+static const uint8 cbayer[8][8] = {{0, 32, 8, 40, 2, 34, 10, 42},  {48, 16, 56, 24, 50, 18, 58, 26},
+                                   {12, 44, 4, 36, 14, 46, 6, 38}, {60, 28, 52, 20, 62, 30, 54, 22},
+                                   {3, 35, 11, 43, 1, 33, 9, 41},  {51, 19, 59, 27, 49, 17, 57, 25},
+                                   {15, 47, 7, 39, 13, 45, 5, 37}, {63, 31, 55, 23, 61, 29, 53, 21}};
+static uint32 cubeOf(uint32 argb, uint32 x, uint32 y) {
+    uint32 b = 1020 * cbayer[y & 7][x & 7] + 255;
+    return (1280 * (argb >> 16 & 255) + b) / 65280 * 36 + (1280 * (argb >> 8 & 255) + b) / 65280 * 6 +
+           (1280 * (argb & 255) + b) / 65280;
+}
+
+/* pens 0-215: the cube in another order (pen = cube colour * mul + 3); the others: greys of none of its colours */
+static void cubePalette(struct Screen *scr, uint32 mul) {
+    static ULONG t[256 * 3 + 2];
+    t[0] = 256 << 16;
+    for (uint32 i = 0; i < 216; i++) {
+        uint32 p = (i * mul + 3) % 216;
+        t[1 + 3 * p] = (i / 36 * 51) * 0x01010101u;
+        t[2 + 3 * p] = (i / 6 % 6 * 51) * 0x01010101u;
+        t[3 + 3 * p] = (i % 6 * 51) * 0x01010101u;
+    }
+    for (uint32 p = 216; p < 256; p++) {
+        t[1 + 3 * p] = t[2 + 3 * p] = t[3 + 3 * p] = (25 + (p - 216) * 5) * 0x01010101u;
+    }
+    t[1 + 3 * 256] = 0;
+    IGraphics->LoadRGB32(&scr->ViewPort, t);
+}
+
+/* presents the picture to win and compares: mul: with the pens of cubePalette (0: the colours, within
+   tol of the cube's, each channel). cover: this window lies over it (its pixels are not compared). */
+static int clutRound(struct Window *win, struct Window *cover, uint32 mul, int tol, uint32 flags, int async) {
+    const uint32 rw = 347, rh = 229, w = 301, h = 197;
+    struct VGPUBox all = {0, 0, 0, rw, rh, 1}, box = {31, 17, 0, w, h, 1};
+    struct VGPUResourceParams p = {PIPE_TEXTURE_2D, FMT_B8G8R8A8, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, rw, rh, 1, 1,
+                                   0, 0, flags, rw * rh * 4};
+    uint32 rt = 0, bad = 0, seen = 0, far = 0;
+    int ok = check("CreateResource", IVividus->CreateResource(S, CTX, &p, &rt));
+    uint8 *t = ok ? IVividus->MapResource(S, rt) : NULL;
+    ok = ok && t;
+    for (uint32 y = 0; ok && y < rh; y++) {
+        for (uint32 x = 0; x < rw; x++) {
+            uint32 v = pat32(x, y);
+            t[4 * (y * rw + x)] = v;
+            t[4 * (y * rw + x) + 1] = v >> 8;
+            t[4 * (y * rw + x) + 2] = v >> 16;
+            t[4 * (y * rw + x) + 3] = v >> 24;
+        }
+    }
+    ok = ok && check("TransferToHost", IVividus->TransferToHost(S, CTX, rt, &all, 0, rw * 4, 0, 0));
+    struct RastPort *rp = win->RPort;
+    int32 x0 = win->BorderLeft + 3, y0 = win->BorderTop + 5;
+    /* first one pen all over (own screen: none of the picture's): what is not drawn is seen */
+    const uint32 fill = mul ? 250 : 1;
+    IGraphics->SetAPen(rp, fill);
+    IGraphics->RectFill(rp, win->BorderLeft, win->BorderTop, win->BorderLeft + 309, win->BorderTop + 204);
+    ok = ok && check(async ? "PresentToRastPortAsync" : "PresentToRastPort",
+                     async ? IVividus->PresentToRastPortAsync(S, CTX, rt, &box, rp, x0, y0)
+                           : IVividus->PresentToRastPort(S, CTX, rt, &box, rp, x0, y0));
+    if (async) {
+        IVividus->PresentFinish(S);
+    }
+    for (int32 y = -2; ok && y < (int32)h + 2; y++) { /* two pixels around it: still the one pen */
+        for (int32 x = -2; x < (int32)w + 2; x++) {
+            if (x < 0 || y < 0 || x >= (int32)w || y >= (int32)h) {
+                seen++;
+                bad += IGraphics->ReadPixel(rp, x0 + x, y0 + y) != (LONG)fill;
+            }
+        }
+    }
+    static ULONG pal[256 * 3];
+    IGraphics->GetRGB32(win->WScreen->ViewPort.ColorMap, 0, 256, pal);
+    struct RastPort *srp = &win->WScreen->RastPort; /* (read from the screen: the covering window too) */
+    for (uint32 y = 0; ok && y < h; y++) {
+        for (uint32 x = 0; x < w; x++) {
+            int32 X = win->LeftEdge + x0 + x, Y = win->TopEdge + y0 + y;
+            int over = cover && X >= cover->LeftEdge && X < cover->LeftEdge + cover->Width && Y >= cover->TopEdge &&
+                       Y < cover->TopEdge + cover->Height;
+            uint32 pen = IGraphics->ReadPixel(srp, X, Y), i = cubeOf(pat32(x + box.x, y + box.y), x, y), wrong;
+            if (over) {
+                wrong = pen != 1;
+            } else if (mul) {
+                wrong = pen != (i * mul + 3) % 216;
+            } else {
+                int d = 0, c[3] = {i / 36 * 51, i / 6 % 6 * 51, i % 6 * 51};
+                for (int k = 0; k < 3; k++) {
+                    int e = abs(c[k] - (int)(pal[3 * (pen & 255) + k] >> 24));
+                    d = e > d ? e : d;
+                }
+                far = (uint32)d > far ? (uint32)d : far;
+                wrong = d > tol;
+            }
+            seen++;
+            if (wrong && bad++ < 3) {
+                printf("  pixel %lu,%lu%s: pen %lu, cube colour %lu\n", (unsigned long)x, (unsigned long)y,
+                       over ? " (covered)" : "", (unsigned long)pen, (unsigned long)i);
+            }
+        }
+    }
+    if (rt) {
+        IVividus->DestroyResource(S, rt);
+    }
+    printf("flags %lu, %s%s: %lu of %lu pixels wrong", (unsigned long)flags, async ? "asynchronous" : "synchronous",
+           cover ? ", under a window" : "", (unsigned long)bad, (unsigned long)seen);
+    printf(mul ? "\n" : " (the farthest colour %lu of 255 away)\n", (unsigned long)far);
+    return ok && seen && bad == 0;
+}
+
+/* a public 8-bit screen scr: its free pens before, the picture twice, and after the session's end */
+static int clutPublic(struct Screen *scr, const char *name) {
+    struct PaletteExtra *pe = scr->ViewPort.ColorMap->PalExtra;
+    uint32 f0 = pe->pe_NFree;
+    struct Window *win = IIntuition->OpenWindowTags(NULL, WA_PubScreen, scr, WA_Left, 120, WA_Top, 90, WA_InnerWidth, 310,
+                                                    WA_InnerHeight, 205, WA_Title, "vividustest clutcheck", WA_DragBar,
+                                                    TRUE, WA_SmartRefresh, TRUE, WA_Activate, TRUE, TAG_DONE);
+    printf("%s: 8-bit, %lu pens free\n", name, (unsigned long)f0);
+    IDOS->Delay(25);
+    /* (how near the colours are depends on the pens that were free: reported; right: all within 51, one level) */
+    int ok = win != NULL && clutRound(win, NULL, 0, 51, 0, 0) && clutRound(win, NULL, 0, 51, 1, 1);
+    uint32 f1 = pe->pe_NFree;
+    IVividus->CloseSession(S);
+    S = NULL;
+    uint32 f2 = pe->pe_NFree;
+    if (win) {
+        IIntuition->CloseWindow(win);
+    }
+    printf("pens free with the pictures %lu, after the session's end %lu: %s\n", (unsigned long)f1, (unsigned long)f2,
+           f2 == f0 ? "all given back" : "NOT all given back");
+    return check("OpenSession", IVividus->OpenSession(&S)) &&
+           check("CreateContext", IVividus->CreateContext(S, "vividustest", &CTX)) && ok && f2 == f0;
+}
+
+/* public screens closed while the session holds pens of them: the library must not touch those any more, and
+   give back those of the next screen (often at the same address) */
+static int clutReopen(struct Screen *wb) {
+    int ok = 1;
+    for (int k = 0; ok && k < 3; k++) {
+        struct Screen *scr = openDepthScreen(wb, 8, FALSE, "vividustest clutcheck", TRUE);
+        if (scr == NULL) {
+            return 0;
+        }
+        IIntuition->PubScreenStatus(scr, 0);
+        struct PaletteExtra *pe = scr->ViewPort.ColorMap->PalExtra;
+        uint32 f0 = pe->pe_NFree;
+        struct Window *win = IIntuition->OpenWindowTags(NULL, WA_PubScreen, scr, WA_Left, 120, WA_Top, 90, WA_InnerWidth, 310,
+                                                        WA_InnerHeight, 205, WA_Title, "vividustest clutcheck", WA_DragBar,
+                                                        TRUE, WA_SmartRefresh, TRUE, WA_Activate, TRUE, TAG_DONE);
+        IDOS->Delay(10);
+        if (k == 1) { /* another program has most pens (greys): the cube gets 100 of its colours, no channel of them short */
+            while (pe->pe_NFree > 100 && IGraphics->ObtainPen(scr->ViewPort.ColorMap, -1, 0x66000000, 0x66000000, 0x66000000,
+                                                              PENF_EXCLUSIVE) >= 0) {
+            }
+            f0 = pe->pe_NFree;
+            printf("only %lu pens free:\n", (unsigned long)f0);
+        }
+        ok = win != NULL && clutRound(win, NULL, 0, k == 1 ? 102 : 51, 0, k & 1);
+        if (ok && k == 2) { /* the palette preferences change colours of the system's: not of the pens held */
+            IGraphics->SetRGB32(&scr->ViewPort, 2, 0xFFFFFFFF, 0x33333333, 0x33333333);
+            IGraphics->SetRGB32(&scr->ViewPort, 1, 0x80808080, 0x80808080, 0x80808080);
+            uint32 f = pe->pe_NFree;
+            ok = clutRound(win, NULL, 0, 51, 1, 1);
+            printf("two of the system's colours changed: %lu pens free, %lu after it\n", (unsigned long)f,
+                   (unsigned long)pe->pe_NFree);
+            ok = ok && f == pe->pe_NFree;
+        }
+        if (win) {
+            IIntuition->CloseWindow(win);
+        }
+        if (k == 2) { /* the last: the session ends first */
+            IVividus->CloseSession(S);
+            S = NULL;
+            printf("public screen %d at %p: %lu pens free before, %lu after the session's end: %s\n", k + 1, scr,
+                   (unsigned long)f0, (unsigned long)pe->pe_NFree, pe->pe_NFree == f0 ? "all given back" : "NOT all given back");
+            ok = ok && pe->pe_NFree == f0;
+        } else {
+            printf("public screen %d at %p closed with %lu of its pens obtained\n", k + 1, scr,
+                   (unsigned long)(f0 - pe->pe_NFree));
+        }
+        IIntuition->PubScreenStatus(scr, PSNF_PRIVATE);
+        IIntuition->CloseScreen(scr);
+    }
+    if (S == NULL) {
+        ok = check("OpenSession", IVividus->OpenSession(&S)) &&
+             check("CreateContext", IVividus->CreateContext(S, "vividustest", &CTX)) && ok;
+    }
+    return ok;
+}
+
+/* two sessions (two OpenGL programs) on one public screen: the second keeps its pens when the first ends
+   and another program takes what has become free; then programs that change pens they do not have: one,
+   and the whole palette and back (a fade) */
+static int clutShare(struct Screen *wb) {
+    struct Screen *scr = openDepthScreen(wb, 8, FALSE, "vividustest clutcheck", TRUE);
+    if (scr == NULL) {
+        return 0;
+    }
+    IIntuition->PubScreenStatus(scr, 0);
+    struct ColorMap *cm = scr->ViewPort.ColorMap;
+    struct PaletteExtra *pe = cm->PalExtra;
+    uint32 f0 = pe->pe_NFree, taken = 0;
+    struct Window *win = IIntuition->OpenWindowTags(NULL, WA_PubScreen, scr, WA_Left, 120, WA_Top, 90, WA_InnerWidth, 310,
+                                                    WA_InnerHeight, 205, WA_Title, "vividustest clutcheck", WA_DragBar,
+                                                    TRUE, WA_SmartRefresh, TRUE, WA_Activate, TRUE, TAG_DONE);
+    IDOS->Delay(10);
+    int ok = win != NULL && clutRound(win, NULL, 0, 51, 0, 0);
+    struct VGPUSession *first = S;
+    uint32 f1 = pe->pe_NFree;
+    S = NULL;
+    ok = ok && check("OpenSession", IVividus->OpenSession(&S)) &&
+         check("CreateContext", IVividus->CreateContext(S, "vividustest", &CTX)) && clutRound(win, NULL, 0, 51, 0, 1);
+    IVividus->CloseSession(first);
+    uint32 f2 = pe->pe_NFree;
+    while (pe->pe_NFree && IGraphics->ObtainPen(cm, -1, 0x66000000, 0x66000000, 0x66000000, PENF_EXCLUSIVE) >= 0) {
+        taken++;
+    }
+    printf("two sessions: %lu pens free, %lu with one's pictures, %lu when it has ended; those taken:\n", (unsigned long)f0,
+           (unsigned long)f1, (unsigned long)f2);
+    ok = ok && clutRound(win, NULL, 0, 0, 1, 1);
+    if (ok) {
+        static ULONG t[256 * 3 + 2], u[256 * 3 + 2];
+        IGraphics->GetRGB32(cm, 0, 256, t + 1);
+        t[0] = u[0] = 256 << 16;
+        t[1 + 256 * 3] = u[1 + 256 * 3] = 0;
+        for (uint32 i = 1; i <= 256 * 3; i++) {
+            u[i] = (t[i] >> 25) * 0x01010101u;
+        }
+        printf("the whole palette darker, then back, then one pen changed:\n");
+        IGraphics->LoadRGB32(&scr->ViewPort, u);
+        ok = clutRound(win, NULL, 0, 255, 0, 0);
+        IGraphics->LoadRGB32(&scr->ViewPort, t);
+        ok = ok && clutRound(win, NULL, 0, 0, 0, 0);
+        LONG pen = 0; /* (one of the picture's, not one of the system's) */
+        for (int32 x = 20; x < 300 && (pen < 8 || pen > 247); x++) {
+            pen = IGraphics->ReadPixel(win->RPort, win->BorderLeft + x, win->BorderTop + 100);
+        }
+        printf("(pen %ld)\n", (long)pen);
+        IGraphics->SetRGB32(&scr->ViewPort, pen, 0x12121212, 0x34343434, 0x56565656);
+        ok = ok && clutRound(win, NULL, 0, 51, 0, 1);
+    }
+    IVividus->CloseSession(S);
+    S = NULL;
+    uint32 f3 = pe->pe_NFree;
+    printf("%lu pens free after both have ended, and %lu taken: %s\n", (unsigned long)f3, (unsigned long)taken,
+           f3 + taken == f0 ? "all given back" : "NOT all given back");
+    ok = ok && f3 + taken == f0;
+    if (win) {
+        IIntuition->CloseWindow(win);
+    }
+    IIntuition->PubScreenStatus(scr, PSNF_PRIVATE);
+    IIntuition->CloseScreen(scr);
+    return check("OpenSession", IVividus->OpenSession(&S)) &&
+           check("CreateContext", IVividus->CreateContext(S, "vividustest", &CTX)) && ok;
+}
+
+static int tClutCheck(void) {
+    if ((IntuitionBase = IExec->OpenLibrary("intuition.library", 50)) == NULL ||
+        (IIntuition = (struct IntuitionIFace *)IExec->GetInterface(IntuitionBase, "main", 1, NULL)) == NULL ||
+        (GfxBase = IExec->OpenLibrary("graphics.library", 54)) == NULL ||
+        (IGraphics = (struct GraphicsIFace *)IExec->GetInterface(GfxBase, "main", 1, NULL)) == NULL) {
+        return 0;
+    }
+    if (VividusBase->lib_Version == 1 && VividusBase->lib_Revision < 36) {
+        printf("needs vividus.library 1.36 (this is 1.%u)\n", VividusBase->lib_Revision);
+        return 0;
+    }
+    struct Screen *wb = IIntuition->LockPubScreen(NULL);
+    int ok = 1;
+    if (IGraphics->GetBitMapAttr(wb->RastPort.BitMap, BMA_PIXELFORMAT) == PIXF_CLUT) {
+        ok = clutPublic(wb, "Workbench");
+    } else {
+        printf("Workbench: not 8-bit (that part left out)\n");
+    }
+    /* a public screen whose pens are free */
+    struct Screen *own = ok ? openDepthScreen(wb, 8, FALSE, "vividustest clutcheck", TRUE) : NULL;
+    ok = own != NULL;
+    if (own) {
+        IIntuition->PubScreenStatus(own, 0);
+        ok = clutPublic(own, "a public screen");
+        IIntuition->PubScreenStatus(own, PSNF_PRIVATE);
+        IIntuition->CloseScreen(own);
+        ok = ok && clutReopen(wb) && clutShare(wb);
+    }
+    /* an own screen with the program's palette */
+    own = ok ? openDepthScreen(wb, 8, FALSE, "vividustest clutcheck", FALSE) : NULL;
+    if (own) {
+        cubePalette(own, 7);
+        IDOS->Delay(5);
+        static ULONG c0[256 * 3], c1[256 * 3];
+        IGraphics->GetRGB32(own->ViewPort.ColorMap, 0, 256, c0);
+        struct Window *win = IIntuition->OpenWindowTags(NULL, WA_CustomScreen, own, WA_Left, 101, WA_Top, 81, WA_InnerWidth,
+                                                        310, WA_InnerHeight, 205, WA_Title, "vividustest clutcheck",
+                                                        WA_DragBar, TRUE, WA_SmartRefresh, TRUE, WA_Activate, TRUE, TAG_DONE);
+        ok = win != NULL;
+        printf("own 8-bit screen, the program's palette:\n");
+        for (int k = 0; ok && k < 4; k++) {
+            ok = clutRound(win, NULL, 7, 0, k & 1, k >> 1);
+        }
+        IGraphics->GetRGB32(own->ViewPort.ColorMap, 0, 256, c1);
+        int kept = memcmp(c0, c1, sizeof(c0)) == 0;
+        printf("its palette is %s\n", kept ? "as the program set it" : "CHANGED");
+        ok = ok && kept;
+        cubePalette(own, 11);
+        printf("another palette:\n");
+        ok = ok && clutRound(win, NULL, 11, 0, 0, 1);
+        struct Window *cover = ok ? IIntuition->OpenWindowTags(NULL, WA_CustomScreen, own, WA_Left, 181, WA_Top, 141, WA_Width,
+                                                               77, WA_Height, 53, WA_Borderless, TRUE, WA_SimpleRefresh, TRUE,
+                                                               TAG_DONE)
+                                  : NULL;
+        if (cover) {
+            IGraphics->SetAPen(cover->RPort, 1);
+            IGraphics->RectFill(cover->RPort, 0, 0, 76, 52);
+            ok = clutRound(win, cover, 11, 0, 0, 0) && clutRound(win, cover, 11, 0, 1, 1);
+            IIntuition->CloseWindow(cover);
+        } else {
+            ok = 0;
+        }
+        if (win) {
+            IIntuition->CloseWindow(win);
+        }
+        IIntuition->CloseScreen(own); /* before the session: the library must not touch its pens any more */
+    } else {
+        ok = 0;
+    }
+    IIntuition->UnlockPubScreen(NULL, wb);
+    printf("%s\n", ok ? "PASSED" : "FAILED");
+    return ok;
+}
+
 /* ---- offcheck [16|32] (review 12-13, A M1): a known picture presented by the host GPU into a
    composited window of odd width, read back from the window's own bitmap. At 16 bits, rows less
    than 2 x width + 4 bytes apart are written in two passes (1.29: where two rows share a word, one
@@ -1051,7 +1386,7 @@ static int tOffCheck(int depth) {
     }
     depth = depth == 32 ? 32 : 16;
     struct Screen *wb = IIntuition->LockPubScreen(NULL);
-    struct Screen *scr = openDepthScreen(wb, depth, TRUE, "vividustest offcheck");
+    struct Screen *scr = openDepthScreen(wb, depth, TRUE, "vividustest offcheck", FALSE);
     /* odd; layer bitmaps get rows padded to 32 pixels (seen 12-13: 640 bytes for 301), so 319 at
        16 bits gives 640 < 2 x 319 + 4: the library writes the rows in two passes */
     const uint32 w = 319, h = 157;
@@ -1216,6 +1551,9 @@ static int tAsyncClose(int rounds) {
     struct Screen *scr = IIntuition->LockPubScreen(NULL);
     uint32 pixf = IGraphics->GetBitMapAttr(scr->RastPort.BitMap, BMA_PIXELFORMAT);
     uint32 fmt = pixf == PIXF_R5G6B5PC ? 7 : pixf == PIXF_B8G8R8A8 ? 1 : pixf == PIXF_A8R8G8B8 ? 3 : 0;
+    if (pixf == PIXF_CLUT && (VividusBase->lib_Version > 1 || VividusBase->lib_Revision >= 36)) {
+        fmt = 1; /* (the host turns it into the screen's pens) */
+    }
     const uint32 w = 320, h = 240;
     struct VGPUResourceParams p = {PIPE_TEXTURE_2D, fmt, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, w, h, 1, 1, 0, 0, 0, 0};
     uint32 rt = 0, words[64];
@@ -2512,6 +2850,8 @@ int main(int argc, char **argv) {
             ok = tOffCheck(arg);
         } else if (strcmp(cmd, "directcheck") == 0) {
             ok = tDirectCheck(arg);
+        } else if (strcmp(cmd, "clutcheck") == 0) {
+            ok = tClutCheck();
         } else if (strcmp(cmd, "gpupresent") == 0) {
             ok = tGpuPresent();
         } else if (strcmp(cmd, "gpuswitch") == 0) {
@@ -2523,7 +2863,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(cmd, "presentprof") == 0) {
             ok = tPresentProf(arg > 0 ? arg : 100);
         } else {
-            printf("usage: vividustest status|caps|clear|tri|bad|stress [n]|tex [size]|leak|hold|present [frames]|directcheck [16|32]|offcheck [16|32]|presentprof [n [w h]]|presentasync [frames]|asyncclose [n]|blob [MB]|gpucopy [n]|expunge\n");
+            printf("usage: vividustest status|caps|clear|tri|bad|stress [n]|tex [size]|leak|hold|present [frames]|directcheck [16|32]|offcheck [16|32]|clutcheck|presentprof [n [w h]]|presentasync [frames]|asyncclose [n]|blob [MB]|gpucopy [n]|expunge\n");
             ok = 0;
         }
     }

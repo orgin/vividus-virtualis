@@ -9,6 +9,7 @@ static uint32 virglFormatOf(uint32 pixf) {
     case PIXF_R5G6B5PC: return 7;  /* B5G6R5_UNORM */
     case PIXF_R8G8B8A8: return 67; /* R8G8B8A8_UNORM */
     case PIXF_A8B8G8R8: return 121; /* A8B8G8R8_UNORM */
+    case PIXF_CLUT: return 64;      /* R8_UNORM: pens (1.36, presentClut) */
     }
     return 0;
 }
@@ -18,12 +19,12 @@ static uint32 virglFormatOf(uint32 pixf) {
    pixf. 1.20: mutex NOT held (graphics.library calls, see presentPrepare); made again for another
    pixel format (a 16-bit window after a 32-bit one: the old bitmap's rows were too short). */
 static int presentAlloc(struct VGPUSession *s, struct BitMap *dbm, uint32 pixf, uint32 bw, uint32 bh) {
-    int ram = s->presentRam != NULL; /* this session already found the board path missing */
+    int ram = s->presentRam != NULL || base->ramOnly; /* this session already found the board path missing */
     int other = s->presentAllocPixf != pixf;
     if ((s->presentBm == NULL && s->presentRam == NULL) || s->presentW < bw || s->presentH < bh || other) {
         if (other) {
             s->presentW = s->presentH = 0; /* sized for this format alone */
-            ram = 0;                        /* the board path is tried again for it */
+            ram = base->ramOnly;            /* the board path is tried again for it */
         }
         if (s->presentLock) {
             IGraphics->UnlockBitMapFromBoard(s->presentLock, TRUE);
@@ -364,7 +365,8 @@ static void scanoutUpdate(struct RastPort *rp, int32 x0, int32 y0, int32 x1, int
    vividus.chip's screen the changed rectangle goes to the board's next update. */
 static void presentShow(struct VGPUSession *s, struct RastPort *rp, int32 dx, int32 dy, uint32 w, uint32 h) {
     struct Task *me = IExec->FindTask(NULL);
-    int ours = base->scanRes != NULL;
+    int pens = s->presentRam && s->presentPixf == PIXF_CLUT; /* 1.36: drawn by the CPU: the driver sees to it, as to all drawing */
+    int ours = base->scanRes != NULL && !pens;
     if (ours) {
         presentingBegin(me, 1); /* this blit's WaitBlitter calls are ours (not drawing to upload) */
         struct Layer *l = rp->Layer;
@@ -376,7 +378,15 @@ static void presentShow(struct VGPUSession *s, struct RastPort *rp, int32 dx, in
         if (base->cacheOps) {
             IExec->CacheClearE(s->presentRam, s->presentBpr * h, CACRF_InvalidateD);
         }
-        IGraphics->WritePixelArray(s->presentRam, 0, 0, s->presentBpr, s->presentPixf, rp, dx, dy, w, h);
+        if (pens) {
+            int32 x0 = dx < 0 ? -dx : 0, y0 = dy < 0 ? -dy : 0; /* (its coordinates are unsigned) */
+            if (x0 < (int32)w && y0 < (int32)h) {
+                IGraphics->WriteChunkyPixels(rp, dx + x0, dy + y0, dx + w - 1, dy + h - 1,
+                                             (uint8 *)s->presentRam + y0 * s->presentBpr + x0, s->presentBpr);
+            }
+        } else {
+            IGraphics->WritePixelArray(s->presentRam, 0, 0, s->presentBpr, s->presentPixf, rp, dx, dy, w, h);
+        }
         base->showRam++;
     } else {
         IGraphics->BltBitMapRastPort(s->presentBm, 0, 0, rp, dx, dy, w, h, 0xC0);

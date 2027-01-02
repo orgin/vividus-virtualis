@@ -180,6 +180,8 @@ static void swapOut(struct Req **q, int *n, const struct Res *r) {
 static void unmapBlob(struct Res *r);
 static uint64 submitFenced(uint32 ctx, const uint32 *words, uint32 n);
 static int ctxAttach(uint32 ctx, uint32 id, int attach);
+static void clutForget(struct Res *r);
+static void clutFree(struct ClutPres *c);
 
 /* 1.10: does a resource's backing lie in this blob's mapping? (see BLOB_FIRST) Mutex held. */
 static int blobInUse(struct Res *b) {
@@ -208,6 +210,9 @@ static void destroyRes(struct Res *r) {
         }
         ctxAttach(base->pctx, r->id, 0);
         r->pview = 0;
+    }
+    if (r->cview || r->csurf) {
+        clutForget(r); /* 1.36 */
     }
     if (base->pctx && base->pBlob == r->id) {
         ctxAttach(base->pctx, r->id, 0);
@@ -259,6 +264,7 @@ static void destroyCtx(uint32 ctx) {
 struct PresentBits {
     APTR lock;
     struct BitMap *bm;
+    struct ClutPres *clut; /* 1.36: and its pens on an 8-bit screen */
 };
 static void presentBitsFree(struct PresentBits *b) {
     if (b->lock) {
@@ -267,8 +273,10 @@ static void presentBitsFree(struct PresentBits *b) {
     if (b->bm) {
         IGraphics->FreeBitMap(b->bm);
     }
+    clutFree(b->clut);
     b->lock = NULL;
     b->bm = NULL;
+    b->clut = NULL;
 }
 
 /* Mutex held. The present bitmap goes to keep (freed by the caller after the mutex), or is freed
@@ -296,7 +304,7 @@ static void closeSession(struct VGPUSession *s, struct PresentBits *keep) {
             destroyCtx(c);
         }
     }
-    struct PresentBits b = {s->presentLock, s->presentBm};
+    struct PresentBits b = {s->presentLock, s->presentBm, s->clut};
     if (keep) {
         *keep = b;
     } else {

@@ -261,8 +261,14 @@ static int32 APICALL m_PresentToRastPort(struct VividusIFace *Self, struct VGPUS
     if (!presentFinishOf(s, 1, PRESENT_WAIT_MS)) {
         return VGPU_ERR_BUSY;
     }
-    int d = presentDirect(s, ctx, handle, box, rp, dx, dy);
-    if (d == DIRECT_NO) {
+    /* 1.36: an 8-bit screen: the host makes the frame's pens, which go the 1.5 way */
+    struct VGPUBox cb;
+    int clut = presentClut(s, &ctx, &handle, &box, &cb, rp);
+    if (clut < 0) {
+        return -clut;
+    }
+    int d = clut ? DIRECT_NO : presentDirect(s, ctx, handle, box, rp, dx, dy);
+    if (d == DIRECT_NO && !clut) {
         d = presentOffscreen(s, ctx, handle, box, rp, dx, dy, 0);
     }
     if (d != DIRECT_NO) {
@@ -307,8 +313,14 @@ static int32 APICALL m_PresentToRastPortAsync(struct VividusIFace *Self, struct 
     if (!presentFinishOf(s, 0, PRESENT_WAIT_MS)) { /* 1.18: a damage call still to be made is updated, not waited for */
         return VGPU_ERR_BUSY;
     }
-    int d = presentDirect(s, ctx, handle, box, rp, dx, dy);
-    if (d == DIRECT_NO) {
+    /* 1.36: an 8-bit screen: the host makes the frame's pens, which go the 1.5 way */
+    struct VGPUBox cb;
+    int clut = presentClut(s, &ctx, &handle, &box, &cb, rp);
+    if (clut < 0) {
+        return -clut;
+    }
+    int d = clut ? DIRECT_NO : presentDirect(s, ctx, handle, box, rp, dx, dy);
+    if (d == DIRECT_NO && !clut) {
         d = presentOffscreen(s, ctx, handle, box, rp, dx, dy, 1);
     }
     if (d != DIRECT_NO) {
