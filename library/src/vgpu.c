@@ -41,6 +41,7 @@
 #include <interfaces/dos.h>
 #include <interfaces/expansion.h>
 #include <interfaces/graphics.h>
+#include <graphics/view.h>
 #include <interfaces/timer.h>
 #include <interfaces/utility.h>
 #include <interfaces/vividus.h>
@@ -299,6 +300,7 @@ struct Res {
     uint32 mapOffset, mapSize; /* 1.9: where MapBlob put it in the host memory region (mapSize 0: not mapped) */
     uint32 mapInfo;      /* 1.9: the host's caching of the mapping (RESOURCE_MAP_BLOB's answer) */
     uint32 pview;        /* 1.11: attached to the present context with a sampler view (gpuPresent) */
+    uint32 cview, csurf; /* 1.36: attached to the session's 8-bit context, with a sampler view / a surface (vgpu_clut.c) */
 };
 
 struct VGPUSession {
@@ -366,6 +368,7 @@ struct VGPUSession {
     uint32 dmgNext;              /* 1.28: where the helper's next look at dmg[] starts (round robin) */
     uint64 lastOffPresentUs; /* when presentOffscreen began the last time (for deferDamage) */
     uint32 presentAllocPixf;  /* 1.20: the pixel format the present bitmap / RAM copy was made for */
+    struct ClutPres *clut;    /* 1.36: presents to 8-bit screens (NULL: none yet) */
 };
 
 struct Capset {
@@ -469,6 +472,7 @@ struct VGPUBase {
     /* 1.17: usNow() from the CPU's time base (see there) */
     int tbState;               /* 0 not set up, 1 set up (checked after a second), 2 checked, -1 GetUpTime */
     uint64 tbSpeed, tb0, up0;  /* time base Hz; the time base and GetUpTime (us) at the set-up */
+    int ramOnly;     /* ENV:Vividus/PresentRam=1 (tests; 1.36): the 1.5 present through RAM, as on boards without bitmap locks */
     int noOffscreen; /* ENV:Vividus/Offscreen=0 (tests; 1.8): no presents into off-screen bitmaps */
     int noReadback;  /* ENV:Vividus/Readback=0 (measurements; 1.11): off-screen presents skip the transfer */
     /* 1.11: GL frames written by the host GPU into bitmaps in blob board memory (gpuPresent) */
@@ -501,6 +505,7 @@ struct VGPUBase {
     uint32 ringReset;          /* RING_RESET negotiated */
     uint32 gpuPresentFailed;   /* the GPU present's set-up failed (until one works) */
     uint32 offTransfers, showBoard, showRam, formatRefused;
+    uint32 clutPresents;       /* 1.36: frames turned into pens for 8-bit screens */
     /* 1.20 */
     int starting;              /* startDevice runs (it waits for the host with the mutex released) */
     int ringMapped;            /* StartDMA was done on the ring */
@@ -549,6 +554,7 @@ static void notifyDev(void);
 #include "vgpu_present.c"
 #include "vgpu_direct.c"
 #include "vgpu_gpupresent.c"
+#include "vgpu_clut.c"
 #include "vgpu_offscreen.c"
 
 static int32 APICALL m_GetStatus(struct VividusIFace *Self, struct VGPUStatus *st) {

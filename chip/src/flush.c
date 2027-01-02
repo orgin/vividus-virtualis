@@ -18,7 +18,7 @@
  * older regime (GRANTDIRECTACCESS: graphics.library draws everything with the CPU and only calls
  * WaitBlitter first), whole screens after each WaitBlitter. Each tick is the mode's refresh rate.
  *
- * Updates are paced: after one, none for as long as it took. QEMU's main thread copies each
+ * Updates are paced: they get at most half of the host's time (paceOpen). QEMU's main thread copies each
  * rectangle into the scanout, a flush may read the display back (stock egl-headless reads it
  * whole for every flush, Celeritas only the flushed box and only for a VNC client, SDL never),
  * and the GL work waits behind them in the same queue: updating at every change made Seascape
@@ -582,7 +582,7 @@ static int32 sendBox(struct VGC *v, uint32 x, uint32 y, uint32 w, uint32 h, int 
    (sendBox), then one flush of the box around them all (QEMU's display shows a flush's box;
    review 12-13, D M4: before 1.39 one transfer of that whole box). With library 1.13 the flush
    is not waited for and one update is in flight at most: FALSE when the previous one has not
-   been shown yet (nothing sent; the caller keeps what changed for the next tick). */
+   been shown yet (nothing sent; the caller keeps what changed and tries again after its answer). */
 static BOOL presentBoxes(struct VGC *v, WORD (*boxes)[4], int n, int indices) {
     WORD c[VGC_BOXES][4];
     int m = 0;
@@ -624,6 +624,15 @@ static BOOL presentBoxes(struct VGC *v, WORD (*boxes)[4], int n, int indices) {
             return FALSE; /* the host is still on the previous update (its answer signals us) */
         }
         v->flushInFlight = 0; /* no answer in half a second: do not stop showing updates */
+        /* 1.41: its answer, should it still come, is not the next update's: that one uses another
+           signal (it was taken for the next one's: two updates on their way from then on, each
+           booked with too little of the host's time). In turn: a signal comes round again only
+           after VGC_DONESIGS timeouts, half a second each, so a stall may last 4 s. */
+        v->flushSigAt = (v->flushSigAt + 1) % VGC_DONESIGS;
+        if (v->flushSigs[v->flushSigAt]) {
+            v->flushDoneSig = v->flushSigs[v->flushSigAt];
+            v->IExec->SetSignal(0, v->flushDoneSig);
+        }
         static int told;
         if (told++ < 3) {
             v->IExec->DebugPrintF("[vividus.chip] update not answered after 0.5 s\n");
@@ -748,7 +757,7 @@ static void timingNote(struct VGC *v, BOOL full, uint64 d) {
 }
 #endif
 
-static void unite(WORD *a, const WORD *b) {
+void vgc_Unite(WORD *a, const WORD *b) {
     if (b[2] < b[0]) {
         return; /* b empty */
     }
@@ -787,7 +796,7 @@ static void addBox(struct VGC *v, const WORD *r) {
         uint32 bestGrow = 0xFFFFFFFF, bestSum = 0;
         for (int i = 0; i < v->nPending; i++) {
             WORD u[4] = {v->pending[i][0], v->pending[i][1], v->pending[i][2], v->pending[i][3]};
-            unite(u, b);
+            vgc_Unite(u, b);
             uint32 sum = boxArea(v->pending[i]) + boxArea(b), ua = boxArea(u);
             uint32 grow = ua > sum ? ua - sum : 0;
             if (grow < bestGrow) {
@@ -800,12 +809,24 @@ static void addBox(struct VGC *v, const WORD *r) {
             p[0] = b[0], p[1] = b[1], p[2] = b[2], p[3] = b[3];
             return;
         }
-        unite(b, v->pending[best]);
+        vgc_Unite(b, v->pending[best]);
         v->nPending--;
         for (int k = 0; k < 4; k++) {
             v->pending[best][k] = v->pending[v->nPending][k];
         }
     }
+}
+
+#define TICK_SLACK_US 2000 /* 1.15: a tick this much past its deadline is made by any wake */
+static uint32 refreshPeriod(const struct VGC *v) { return v->refreshUs ? v->refreshUs : 16667; }
+
+/* Several things are shown in two updates, because they may still have been drawn while the first
+   one was read: up to 1.40 the second came a tick later, in most cases. 1.41: updates may follow
+   each other within a few milliseconds; the second showing counts only about a tick after the
+   first (at since). */
+static int secondDue(const struct VGC *v, uint64 now, uint64 since) {
+    /* (now 0: no timer.device yet, every wake is a tick) */
+    return now == 0 || now < since || now - since >= refreshPeriod(v) - TICK_SLACK_US;
 }
 
 /* The soft pointer: graphics.library draws it into the screen without calling the driver,
@@ -820,17 +841,22 @@ static void pointerTick(struct VGC *v) {
         img != v->mouseImage) {
         WORD now[4];
         empty(now);
-        unite(now, v->mouseRect);
-        unite(now, r);
+        vgc_Unite(now, v->mouseRect);
+        vgc_Unite(now, r);
         for (int i = 0; i < 4; i++) {
             v->mouseRect[i] = r[i];
         }
         v->mouseImage = img;
         addBox(v, now);
-        if (!v->mousePending) {
+        uint64 us = vgc_UsNow();
+        if (!v->mousePending && (!v->mouseTwice || secondDue(v, us, v->mouseSentUs) ||
+                                 us - v->mouseSinceUs >= 2 * refreshPeriod(v))) {
+            /* (1.41: while a change is still due its second showing the area grows, but not without
+               end: a pointer that moves on and on) */
             empty(v->mouseDirty);
+            v->mouseSinceUs = us;
         }
-        unite(v->mouseDirty, now);
+        vgc_Unite(v->mouseDirty, now);
         v->mousePending = 1;
     }
 }
@@ -839,16 +865,29 @@ static void pointerTick(struct VGC *v) {
    pointerTick), and after a full update the pointer's square, twice: the full update may have
    caught it taken off for drawing nearby (the host reads the screen later than we ask, while
    the CPU goes on drawing). */
-static void afterUpdate(struct VGC *v, BOOL full) {
+static void afterUpdate(struct VGC *v, BOOL full, uint64 now) {
     if (v->mousePending) {
         addBox(v, v->mouseDirty);
         v->mousePending = 0;
+        v->mouseTwice = 1;
+        v->mouseSentUs = now;
+    } else if (v->mouseTwice) {
+        /* 1.41: this update was the second one: a tick after the first, else once more */
+        if (secondDue(v, now, v->mouseSentUs)) {
+            v->mouseTwice = 0;
+        } else {
+            addBox(v, v->mouseDirty);
+        }
     }
     if (full) {
         v->ptrRepaint = 2;
+        v->ptrSentUs = now;
     }
     if (v->ptrRepaint) {
-        v->ptrRepaint--;
+        if (full || secondDue(v, now, v->ptrSentUs)) {
+            v->ptrRepaint--;
+            v->ptrSentUs = now;
+        }
         addBox(v, v->mouseRect);
     }
 }
@@ -882,7 +921,32 @@ static void takeShared(struct VGC *v) {
 #else
 #define VGC_STAT(f) ((void)0)
 #endif
-#define TICK_SLACK_US 2000 /* 1.15: a tick this much past its deadline is made by any wake */
+/* 1.41: when the next update may go (us). Two limits:
+   - none for as long as the CPU worked on the last one (holdUntil; 8-bit screens converted by the CPU);
+   - over time at most half of the host's time for updates: each books twice what the host needed
+     for it (paceFree: booked until then), and the next may go one refresh period before that ends.
+   Up to 1.40 a pause as long as the host's answer took followed every update, and a tick that fell
+   into it, or found the last update still on its way, was lost. A full-screen game's frame was often
+   ready just before the pause ended, and far fewer of its frames were shown than it drew. The limit
+   over time is the same now, but one late answer costs no tick, and an update put off goes as soon
+   as it may (owed, in flushTask).
+   holdUntil: with a library older than 1.13 the flush is waited for, and the task's own time is the
+   host's too. */
+static uint64 paceOpen(const struct VGC *v) {
+    uint32 period = refreshPeriod(v);
+    uint64 at = v->paceFree > period ? v->paceFree - period : 0;
+    return at > v->holdUntil ? at : v->holdUntil;
+}
+
+/* the host has answered an update sent at v->flushSentUs */
+static void paceCharge(struct VGC *v, uint64 now) {
+    if (v->flushSentUs == 0 || now < v->flushSentUs) {
+        return; /* sent before timer.device was there, or the clock changed (vgc_UsNow) */
+    }
+    uint64 from = v->paceFree > v->flushSentUs ? v->paceFree : v->flushSentUs;
+    v->paceFree = from + 2 * (now - v->flushSentUs);
+}
+
 /* 1.16: an update put off while compose.task was interrupted: tried again this soon, this many times */
 #define COMPOSE_RETRY_US 1000
 #define COMPOSE_BUSY_MAX 8
@@ -892,8 +956,12 @@ static void flushTask(void) {
     struct ExecIFace *IExec = v->IExec;
     BYTE sig = IExec->AllocSignal(-1);
     v->flushSig = sig >= 0 ? 1UL << sig : 0;
-    BYTE dsig = IExec->AllocSignal(-1);
-    v->flushDoneSig = dsig >= 0 ? 1UL << dsig : 0; /* library 1.13: an update was shown */
+    for (int i = 0; i < VGC_DONESIGS; i++) {
+        BYTE dsig = IExec->AllocSignal(-1);
+        v->flushSigs[i] = dsig >= 0 ? 1UL << dsig : 0;
+    }
+    v->flushSigAt = 0;
+    v->flushDoneSig = v->flushSigs[0]; /* library 1.13: an update was shown */
     struct MsgPort *port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
     struct TimeRequest *tr = port ? IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct TimeRequest),
                                                               ASOIOR_ReplyPort, port, TAG_DONE)
@@ -901,6 +969,7 @@ static void flushTask(void) {
     /* 1.16: a short wait after an update put off because compose.task was interrupted (below) */
     struct TimeRequest *rt = NULL; /* (a copy of tr once it is open) */
     int retryPending = 0, composeWait = 0, composeBusy = 0;
+    int owed = 0; /* 1.41: an update put off by the pause (its end: rt) or by the one in flight (its answer) */
     int timerOpen = 0, timerPending = 0;
     uint32 ticks = 0, lateTicks = 0;
     uint32 rescuesSeen = 0; /* 1.36: the vblank task's count at the last tick */
@@ -910,12 +979,13 @@ static void flushTask(void) {
 #endif
     uint64 nextTick = 0; /* 1.14: when the pending tick is due (vgc_UsNow) */
     uint64 lastTickDue = 0; /* 1.15: the deadline of the last tick made (by the timer or another wake) */
-    int deferred = 0; /* this tick's update waits for a present to end */
+    int deferred = 0; /* this tick's update waits for a present to end (1.41: or had nothing new, and waits for the next one's) */
     int afterCompose = 0; /* 1.15: a tick found the compositor writing: the update follows its end */
     v->mouseRect[2] = v->mouseRect[3] = -1;
     v->nPending = 0;
     v->composeDirty[2] = v->composeDirty[3] = -1;
     v->composeAgain[2] = v->composeAgain[3] = -1;
+    v->composeNext[2] = v->composeNext[3] = -1;
     v->drawDirty[2] = v->drawDirty[3] = -1;
     v->drawSeen = v->drawSerial - 1; /* a full present first */
     if (v->shareDirty && v->flushSig) {
@@ -976,12 +1046,14 @@ static void flushTask(void) {
             timerPending = 1;
         }
         uint32 got = IExec->Wait(v->flushSig | v->flushDoneSig | (timerOpen ? 1UL << port->mp_SigBit : 0));
+        int answered = 0;
         if ((got & v->flushDoneSig) && v->flushInFlight) {
-            /* the host has shown the update: none for as long as it took (its display updates
-               take turns with GL in QEMU's main thread; the waiting flush paced like this) */
+            /* the host has shown the update (its display updates take turns with GL in QEMU's
+               main thread: paceOpen) */
             uint64 now = vgc_UsNow();
             v->flushInFlight = 0;
-            v->holdUntil = now + (now - v->flushSentUs);
+            answered = 1;
+            paceCharge(v, now);
 #ifdef VGC_TIMING
             {
                 uint64 a = now - v->flushSentUs;
@@ -1098,9 +1170,12 @@ static void flushTask(void) {
             v->waitCompose = 0;
             VGC_STAT(afterCompose);
         } else if (deferred && !(v->share && v->share->presenting)) {
-            deferred = 0; /* the present this tick waited for has ended (the library woke us) */
+            deferred = 0; /* the present this tick waited for has ended (the library woke us), or another wake came */
         } else if (composeWait && retried) {
             composeWait = 0; /* 1.16: the update put off for compose.task, again */
+        } else if (owed && (retried || answered)) {
+            /* 1.41: the pause has ended, or the one in flight was shown: looked at again below (owed stays
+               set until an update goes: it may have to wait for a compose or a present first) */
         } else {
             continue; /* changes are presented at the next tick */
         }
@@ -1138,13 +1213,17 @@ static void flushTask(void) {
         }
         afterCompose = 0;
         v->waitCompose = 0;
-        if (v->composeTask && v->composeTask->tc_State == TS_READY && composeBusy < COMPOSE_BUSY_MAX) {
+        int composeReady = v->composeTask && v->composeTask->tc_State == TS_READY;
+        if (composeReady && !v->composePlain && composeBusy < COMPOSE_BUSY_MAX) {
             /* 1.16: compose.task was interrupted, by this task (which runs above it) or another: it may be
                writing the screen with the soft pointer taken off for it, outside a compose hook (the 1.11
                wait and the composing skip see only the hooks). An update now showed the pointer gone for
                one or two of the host's pictures, over every GL window (a 3D game: in 3-7% of the updates,
                the pointer flickered). Tried again in a millisecond, at most COMPOSE_BUSY_MAX times in a row
-               (a compositor starved by busier tasks does not stop the picture). */
+               (a compositor starved by busier tasks does not stop the picture). 1.41: not on a screen that
+               is not composited (a full-screen program's), which it does not draw into: the tick's own vblank
+               had just woken it, and most ticks there were lost (the retry's timer is answered late while the
+               host's main thread shows a picture or runs GL). */
             composeBusy++;
             composeWait = 1;
             VGC_STAT(composeBusySkips);
@@ -1188,16 +1267,32 @@ static void flushTask(void) {
         }
         {
             WORD composed[2][4];
-            vgc_TakeComposed(v, composed);
+            uint64 now = vgc_UsNow();
+            int due = secondDue(v, now, v->composeAgainUs);
+            if (due) {
+                v->composeAgainUs = now;
+            }
+            vgc_TakeComposed(v, composed, due);
             addBox(v, composed[0]);
             addBox(v, composed[1]);
         }
         takeDrawn(v);
         pointerTick(v);
-        uint64 t0 = vgc_UsNow();
-        if (t0 < v->holdUntil) {
+        uint64 t0 = vgc_UsNow(), open = paceOpen(v);
+        if (open > t0 + 2000000) { /* (longer than any pause: the clock changed) */
+            open = v->paceFree = v->holdUntil = 0;
+        }
+        if (t0 < open) {
             VGC_COUNT(16);
             VGC_STAT(holdSkips);
+            owed = 1; /* 1.41: sent when the pause ends, not at the next tick after it */
+            if (rt && !retryPending) {
+                rt->Request.io_Command = TR_ADDREQUEST;
+                rt->Time.Seconds = (uint32)((open - t0) / 1000000);
+                rt->Time.Microseconds = (uint32)((open - t0) % 1000000);
+                IExec->SendIO((struct IORequest *)rt);
+                retryPending = 1;
+            }
             continue;
         }
         /* (the whole screen once a second stays: programs that draw into a locked bitmap
@@ -1206,28 +1301,48 @@ static void flushTask(void) {
         BOOL full = v->fullPending > 0 || ticks - v->lastFull >= second;
         if (full) {
             if (!presentFull(v)) {
-                continue; /* the previous update is still on its way: next tick */
+                owed = 1; /* the previous update is still on its way: after its answer */
+                continue;
             }
-            if (v->fullPending) {
+            if (v->fullPending > 1) {
                 v->fullPending--;
+                v->fullSentUs = t0;
+            } else if (v->fullPending && secondDue(v, t0, v->fullSentUs)) {
+                v->fullPending = 0; /* (1.41: less than a tick after the first: one more) */
             }
             v->lastFull = ticks;
         } else if (v->nPending > 0) {
             VGC_COUNT(15);
             if (scanoutReady(v) && !presentBoxes(v, v->pending, v->nPending, 1)) {
+                owed = 1;
                 continue;
             }
         } else if (v->palettePending) {
             /* 1.31: only the palette changed (8-bit screen drawn by the host): 1 KB and a draw */
             if (scanoutReady(v) && v->clutIdx && !presentScreen(v, 0)) {
+                owed = 1;
                 continue;
             }
             v->palettePending = 0;
         } else {
+            owed = 0;
+            if (v->shareEarly && v->composePlain) {
+                /* 1.41: nothing new: the tick keeps its turn, and the next frame of a full-screen program is
+                   shown as soon as it is there (the library wakes us at the end of its present). A tick often
+                   falls between an update and the program's next frame; that frame then waited for the tick
+                   after, and a program about as fast as the display had drawn over it by then, so many of its
+                   frames were never shown. Still at most one update a tick. */
+                v->share->driverWaiting = 1;
+                deferred = 1;
+                if (v->share->dirty[2] >= v->share->dirty[0] && v->flushSig) {
+                    IExec->Signal(v->flushTask, v->flushSig); /* a present ended since takeShared: look again */
+                }
+            }
             continue;
         }
+        owed = 0;
         v->nPending = 0;
-        afterUpdate(v, full);
+        afterUpdate(v, full, t0);
         uint64 t1 = vgc_UsNow();
         v->holdUntil = t1 + (t1 - t0);
 #ifdef VGC_TIMING

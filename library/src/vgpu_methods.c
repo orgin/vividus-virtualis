@@ -120,7 +120,7 @@ static int reclaimDeadSessions(void) {
                 break;
             }
             int done = presentFinishOf(x, 1, 2000); /* the helper still has it: the next shortage */
-            struct PresentBits b = {NULL, NULL};
+            struct PresentBits b = {NULL, NULL, NULL};
             IExec->MutexObtain(base->mutex);
             if (done && sessionListed(x) && !x->shared && !x->closing) {
                 LOG(0, "closing the session of ended process %lu (its contexts and resources)\n", dead[i]);
@@ -169,7 +169,7 @@ static void APICALL m_CloseSession(struct VividusIFace *Self, struct VGPUSession
         return; /* closed by the reclaim */
     }
     presentFinishOf(s, 1, -1); /* the helper may still use the session: no time limit here */
-    struct PresentBits b = {NULL, NULL};
+    struct PresentBits b = {NULL, NULL, NULL};
     IExec->MutexObtain(base->mutex);
     closeSession(s, &b);
     reap();

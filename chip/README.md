@@ -13,7 +13,9 @@ describes how to build and install it.
   display reports (EDID; 60 Hz when QEMU passes none), with vertical blank for `WaitTOF` and
   `WaitVerticalSync`.
 - **Screen updates:** graphics.library draws into the screen bitmap in board memory. A flush task
-  sends the host what changed, at most once per refresh, as rectangles.
+  sends the host what changed, at most once per refresh, as rectangles. Updates get at most half
+  of the host's time. One that has to wait goes as soon as it may (1.41), and in front of a
+  full-screen program a refresh that finds nothing new waits for the program's next frame.
 - **Board memory:**
   - with `-device virtio-gpu-gl-pci,blob=true,hostmem=...`, in memory shared with the host;
   - otherwise in AmigaOS's RAM: 128 MB, or 64 MB when the machine has less than about 700 MB. A

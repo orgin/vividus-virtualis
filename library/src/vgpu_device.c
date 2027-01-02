@@ -207,6 +207,7 @@ static void readSessionSettings(void) {
         int m = readEnvFlag("Vividus/DirectMode");
         base->directMode = m < 0 ? 0 : m;
         base->cacheOps = readEnvFlag("Vividus/CacheOps") == 1;
+        base->ramOnly = readEnvFlag("Vividus/PresentRam") == 1;
         base->noOffscreen = readEnvFlag("Vividus/Offscreen") == 0;
         base->noReadback = readEnvFlag("Vividus/Readback") == 0;
         int gp = readEnvFlag("Vividus/GpuPresent");

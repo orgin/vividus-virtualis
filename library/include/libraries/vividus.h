@@ -119,7 +119,8 @@ struct VGPUDisplayShare {
        is updated at the driver's pace, not once per GL frame */
     volatile WORD dirty[4];
     /* 1.7, set by the driver: its update task waits for a present to end (its update fell
-       while presenting was set); the library signals it then */
+       while presenting was set; vividus.chip 1.41 also with no present running, when it found
+       nothing new on a full-screen program's screen); the library signals it then */
     struct Task *volatile driverTask;
     volatile uint32 driverSignal;
     volatile uint32 driverWaiting;

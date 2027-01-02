@@ -233,6 +233,9 @@ static BOOL openLibrary(struct VGC *v) {
     v->sharePresSerial = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 28);
     /* 1.40: the share's updating (a present straight into the screen waits for our update) */
     v->shareUpdating = v->share && (lib->lib_Version > 1 || lib->lib_Revision >= 34);
+    /* 1.41: a present straight into the screen hands over what it changed before it ends (and wakes us):
+       a tick that found nothing new can wait for it (flush.c) */
+    v->shareEarly = v->shareDirty && (lib->lib_Version > 1 || lib->lib_Revision >= 35);
     /* 1.13: updates without waiting for the host's answer (ENV is not readable this early) */
     v->asyncFlush = lib->lib_Version > 1 || lib->lib_Revision >= 13;
 #ifdef VGC_SYNCFLUSH
